@@ -219,6 +219,24 @@ export const businessAgentProfiles: AgentProfile[] = [
     ],
   },
   {
+    apiName: 'McDonalds',
+    terms: ['麦当劳', '麦乐送', '金拱门', '麦麦省', '巨无霸', '麦辣鸡腿堡', '麦旋风', '薯条',
+      'mcdonalds', 'mcdonald', 'mcdelivery', 'big mac'],
+    objects: ['McDonaldsDeliveryOrder', 'McDonaldsStore', 'McDonaldsCouponClaim'],
+    actions: ['ClaimMcDonaldsCoupons', 'PreviewMcDonaldsDelivery', 'SubmitMcDonaldsDelivery', 'RefreshMcDonaldsDeliveryStatus'],
+    functions: [
+      'readMcDonaldsCampaigns', 'listMcDonaldsAvailableCoupons', 'listMcDonaldsMyCoupons',
+      'listMcDonaldsNutritionFoods', 'listMcDonaldsDeliveryAddresses', 'listMcDonaldsMeals',
+      'readMcDonaldsMealDetail', 'readMcDonaldsDeliveryStatus', 'readMcDonaldsDelivery', 'readMcDonaldsCouponClaim',
+    ],
+    instructions: [
+      { action: 'PreviewMcDonaldsDelivery', text: 'Read saved McDelivery addresses and menu items from the original PA before previewing. Never invent storeCode, beCode, addressId or productCode. Present the calculated total and delivery fee on the original task.' },
+      { action: 'SubmitMcDonaldsDelivery', function: 'readMcDonaldsDelivery', text: 'Only submit an approved preview on the same authenticated PA task. Payment URLs stay on the PA. Recover uncertain submissions by reading the original order.' },
+      { action: 'RefreshMcDonaldsDeliveryStatus', function: 'readMcDonaldsDelivery', text: 'Refresh and read the original McDelivery order under its authorized PA connection.' },
+      { action: 'ClaimMcDonaldsCoupons', function: 'readMcDonaldsCouponClaim', text: 'Claiming coupons mutates the owner’s McDonald’s account and requires explicit PA confirmation.' },
+    ],
+  },
+  {
     apiName: 'Events',
     terms: ['luma', '报名', '活动', 'event registration', '讲座', '聚会', 'meetup'],
     actions: ['SearchLumaEvents', 'PrepareEventRegistration'],
