@@ -1686,3 +1686,26 @@ test('account linking invokes Auth0 grant revocation without blocking the merge 
     assert.deepEqual(lines, ['EIGOS account: Auth0 grant revocation failed: Auth0 grant revocation request failed with status 403']);
   } finally { await g.close(); await f.close(); }
 });
+
+test('the redesigned account portal and link interstitial stay self-contained under strict CSP', async () => {
+  const f = await fixture(), invite = await accountGateway(f, { signup: 'invite' });
+  try {
+    const landingRes = await fetch(invite.url + '/account');
+    const landing = await landingRes.text();
+    assert.match(landing, /prefers-reduced-motion:\s*reduce/);
+    assert.match(landing, /class="brand-mark"/);
+    assert.doesNotMatch(landing, /@import|<link\b|https:\/\/fonts\.|background-image:\s*url\(/i);
+
+    const carol = await invite.login('carol', 'carol@example.test');
+    const waiting = await invite.page(carol.cookie);
+    assert.match(waiting, /data-step-state="done"><span class="step-number" aria-hidden="true">01<\/span>/);
+    assert.match(waiting, /aria-current="step"><span class="step-number" aria-hidden="true">02<\/span>/);
+
+    const linkRes = await fetch(invite.url + '/account/link?' + new URLSearchParams({ state: 'ui-state', session_token: await linkToken() }), { redirect: 'manual' });
+    assert.doesNotMatch(linkRes.headers.get('content-security-policy')!, /script-src/);
+    const linkHtml = await linkRes.text();
+    assert.match(linkHtml, /class="interstitial-card"/);
+    assert.match(linkHtml, /prefers-reduced-motion:\s*reduce/);
+    assert.doesNotMatch(linkHtml, /@import|<link\b|https:\/\/fonts\.|background-image:\s*url\(/i);
+  } finally { await invite.close(); await f.close(); }
+});
