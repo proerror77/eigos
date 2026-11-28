@@ -6,7 +6,7 @@ import type { Config } from '../../packages/core/config.js';
 import { digest } from '../../packages/core/identity.js';
 import { Accounts, emailDigest, newAccountSecret, type Account } from '../../packages/runtime/accounts.js';
 import type { Auth0Management } from './auth0-management.js';
-import { betaAccountPage, type BetaStep } from './beta-account-page.js';
+import { betaAccountPage, portalInterstitialPage, type BetaStep } from './beta-account-page.js';
 import { rateLimit } from './rate-limit.js';
 import { seal, unseal } from './sealed-cookie.js';
 
@@ -86,9 +86,7 @@ function cookie(req: Request, key: string, shape: RegExp) {
   return value && shape.test(value) ? value : '';
 }
 
-const page = (heading: string, body: string) => `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EIGOS 账号</title>
-      <style>body{font:1rem system-ui;max-width:42rem;margin:7vh auto;padding:0 1.5rem;line-height:1.6}button,input,textarea,.button{font:inherit;padding:.35rem .6rem}.button{display:inline-block;border:1px solid;border-radius:.25rem;color:inherit;text-decoration:none}form{margin-block:1.3rem}dd{margin:0 0 .75rem;overflow-wrap:anywhere}</style>
-      <main><h1>${heading}</h1>${body}</main></html>`;
+const page = (heading: string, body: string) => portalInterstitialPage(heading, body);
 
 /**
  * The link context of a request from Auth0's paused login, or undefined unless it carries a fresh HS256 session token that
@@ -141,6 +139,9 @@ const copyPrompts = `for (const button of document.querySelectorAll('[data-copy-
     try {
       await navigator.clipboard.writeText(prompt.value);
       status.textContent = '已复制';
+      button.dataset.copied = 'true';
+      clearTimeout(button._copyTimer);
+      button._copyTimer = setTimeout(() => { delete button.dataset.copied; }, 2000);
     } catch {
       prompt.focus();
       prompt.select();
@@ -420,7 +421,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     const methodLabel = isGoogle ? 'Google 账号' : '邮箱密码';
     const buttonLabel = isGoogle ? '用 Google 账号登录' : '用邮箱密码登录';
     res.type('html').send(page('合并账号', `<p>这个邮箱已经有 EIGOS 账号。为了确认是你本人，请用原来的 ${methodLabel} 再登录一次，登录后两个登录方式会合并成一个账号。</p>
-      <p><a class="button" href="/account/link/continue">${buttonLabel}</a></p>`));
+      <p><a class="button primary" href="/account/link/continue">${buttonLabel}</a></p>`));
   });
   app.get('/account/link/continue', flowLimit, (req, res) => {
     const link = unseal(secret, 'link', cookie(req, linkCookie, sealedShape), linkSchema);
