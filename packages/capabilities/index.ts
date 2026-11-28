@@ -14,6 +14,7 @@ import { registerSchedulePlanDocument } from './documents.js';
 import { dianpingFunctions } from './dining/dianping.js';
 import { diningResearch } from './dining/research.js';
 import { diningReservationFunctions } from './dining/reservations.js';
+import { merchantAgentFunctions } from './merchant-agents.js';
 import { configuredFlightradar24 } from './flight/flightradar24.js';
 import { fliggyHotelFunctions } from './fliggy/hotel-booking.js';
 import { fliggyFlightBookingFunctions } from './fliggy/flight-booking.js';
@@ -126,7 +127,7 @@ export function createCapabilities(
     fr24?: string; fr24Entrypoint?: string; calendar?: string; calendarFetch?: typeof fetch; travelPA?: string; travelPAFetch?: typeof fetch;
     xiaohongshu?: string; xiaohongshuFetch?: typeof fetch; dianping?: string; dianpingFetch?: typeof fetch; diningWeb?: string; diningMiniProgram?: string;
     tableCheck?: string; meituanDining?: string; tableCheckFetch?: typeof fetch; meituanDiningFetch?: typeof fetch;
-    fliggyHotel?: string; fliggyHotelFetch?: typeof fetch; fliggyFlight?: string; fliggyFlightFetch?: typeof fetch } = {},
+    fliggyHotel?: string; fliggyHotelFetch?: typeof fetch; fliggyFlight?: string; fliggyFlightFetch?: typeof fetch; merchantAgentFetch?: typeof fetch } = {},
 ) {
   let sources: Sources;
   const amap = configuredAmap(connections.amap, connections.amapFetch);
@@ -148,6 +149,7 @@ export function createCapabilities(
     }),
     ...tableCheckReservationFunctions(db, connections.tableCheck, connections.tableCheckFetch),
     ...diningReservationFunctions(db, connections.diningWeb, connections.diningMiniProgram),
+    ...merchantAgentFunctions(db, connections.merchantAgentFetch),
     ...applicationFunctions(db),
     [registerDocumentFunction, registerSchedulePlanDocument],
     ...serviceFunctions(db, services, () => sources),

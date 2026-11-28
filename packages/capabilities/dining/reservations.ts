@@ -4,8 +4,10 @@ import { readPrivateSourceFile } from '../../core/private-source.js';
 import {
   diningBookingReceipt, diningMiniProgramCapabilities, diningMiniProgramSource, diningMiniProgramTerms,
   diningMiniProgramTestAttempt, diningMiniProgramTestLookup, diningMiniProgramTestRequest,
+  diningReservationCancelInput, diningReservationConfirmInput,
   diningReservationData, diningReservationRef, diningReservationType, diningWebQuery, diningWebSource, diningWebTerms,
 } from '../../ontology/dining-reservations.js';
+import { canonicalTermsDigest } from '../../ontology/network-federation.js';
 import type { Database, Sql } from '../../runtime/database.js';
 import { ExternalOperations, UnknownExternalOperation } from '../../runtime/external-operations.js';
 import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
@@ -55,10 +57,17 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
   async function update(raw: Record<string, unknown>, context: FunctionContext, submit: boolean) {
     if (!context.edit || !context.assertDispatch || context.objects.model.scenario)
       throw new Conflict('Apply a formal test reservation Action');
-    const { reservation } = diningReservationRef.parse(raw), owner = context.principal.owner;
+    const parsedInput = submit ? diningReservationConfirmInput.parse(raw) : diningReservationRef.parse(raw);
+    const { reservation } = parsedInput, owner = context.principal.owner;
     if (reservation.type !== diningReservationType) throw new Conflict('Reference the original reservation');
     const read = async (objects: Pick<Objects, 'read'>) => diningReservationData.parse((await objects.read(reservation)).properties);
     const record = await read(context.objects), binding = await resolveChannel(owner, record.channel);
+    if (submit) {
+      const { approval } = parsedInput as z.infer<typeof diningReservationConfirmInput>;
+      if (approval.termsDigest !== record.termsDigest) {
+        throw new Conflict('Approval termsDigest does not match the prepared dining reservation terms');
+      }
+    }
     context.objects.access.source(context.objects.model, sourceFor(record.channel));
     if (!binding || record.binding !== binding.identity || !match(record.terms, binding))
       throw new Conflict('The original test merchant connection is unavailable');
@@ -146,9 +155,48 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
       const latest = await graph.read(reservation), current = diningReservationData.parse(latest.properties);
       if (current.binding !== record.binding || digest(current.terms) !== digest(record.terms))
         throw new Conflict('The original reservation terms changed');
-      if (current.state === 'confirmed' || (!receipt && current.state === 'unknown')) return;
+      if (current.state === 'confirmed' || current.state === 'canceled' || (!receipt && current.state === 'unknown')) return;
+      const nextReceipts = receipt
+        ? [
+            ...current.receipts,
+            {
+              step: 'confirm' as const,
+              merchantRef: receipt.bookingId,
+              termsDigest: current.termsDigest,
+              observedAt: receipt.observedAt,
+              evidence: 'synthetic' as const,
+            },
+          ]
+        : current.receipts;
       await graph.edit(reservation, latest.revision, {
-        state: receipt ? 'confirmed' : 'unknown', receipt: receipt ?? null,
+        state: receipt ? 'confirmed' : 'unknown',
+        receipt: receipt ?? null,
+        receipts: nextReceipts,
+      });
+    });
+  }
+
+  async function cancel(raw: Record<string, unknown>, context: FunctionContext) {
+    if (!context.edit || context.objects.model.scenario)
+      throw new Conflict('Apply a formal test reservation cancellation Action');
+    const { reservation } = diningReservationCancelInput.parse(raw);
+    if (reservation.type !== diningReservationType) throw new Conflict('Reference the original reservation');
+    return context.edit(reservation, async graph => {
+      const latest = await graph.read(reservation), current = diningReservationData.parse(latest.properties);
+      if (current.state === 'canceled') return;
+      if (current.state === 'unknown') throw new Conflict('Reconcile an unknown reservation before canceling');
+      await graph.edit(reservation, latest.revision, {
+        state: 'canceled',
+        receipts: [
+          ...current.receipts,
+          {
+            step: 'cancel' as const,
+            merchantRef: current.receipt?.bookingId ?? reservation.id,
+            termsDigest: current.termsDigest,
+            observedAt: new Date().toISOString(),
+            evidence: 'synthetic' as const,
+          },
+        ],
       });
     });
   }
@@ -163,11 +211,17 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
       throw new Conflict('A matching test merchant is required');
     if (terms.date < dayIn(binding.timeZone)) throw new Conflict('Choose a current or future test date');
     const reservation = { type: diningReservationType, id: digest([context.principal.owner, context.operationId, diningReservationType]) };
+    const tDigest = canonicalTermsDigest(terms);
     return context.edit(reservation, async graph => {
       await binding.assertCurrent();
       await graph.create(reservation, diningReservationData.parse({
-        id: reservation.id, name: terms.restaurant, terms, environment: 'synthetic', channel, binding: binding.identity,
-        state: 'prepared', receipt: null,
+        id: reservation.id, name: terms.restaurant, terms,
+        restaurant: terms.restaurant, city: terms.city,
+        ...('branch' in terms && terms.branch ? { branch: terms.branch } : {}),
+        date: terms.date, time: terms.time, partySize: terms.partySize,
+        termsDigest: tDigest, receipts: [],
+        environment: 'synthetic', channel, binding: binding.identity,
+        state: 'offered', receipt: null,
       }));
     });
   };
@@ -191,6 +245,7 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
     ['prepareDiningTestReservation', prepare('web')],
     ['prepareDiningMiniProgramTestReservation', prepare('miniprogram')],
     ['submitDiningTestReservation', (raw, context) => update(raw, context, true)],
+    ['cancelDiningTestReservation', (raw, context) => cancel(raw, context)],
     ['refreshDiningTestReservation', (raw, context) => update(raw, context, false)],
     ['readDiningReservation', async (raw, context) => {
       const { reservation } = diningReservationRef.parse(raw);

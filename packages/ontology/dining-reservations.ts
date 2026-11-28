@@ -1,5 +1,12 @@
 import { sandboxAgentCapability } from './agent-profiles.js';
 import { z } from 'zod';
+import {
+  cancelCommitmentInput,
+  commitmentApproval,
+  commitmentContact,
+  observedReceipt,
+  termsDigest,
+} from './network-contract.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
 
@@ -34,10 +41,22 @@ export const diningBookingReceipt = z.strictObject({
   verifiedBy: z.enum(['confirmation-page', 'original-order-lookup']), evidence: z.literal('synthetic'),
 });
 export const diningReservationRef = z.strictObject({ reservation: objectRefSchema });
+export const diningReservationConfirmInput = diningReservationRef.extend({
+  approval: commitmentApproval,
+  contact: commitmentContact,
+});
+export const diningReservationCancelInput = diningReservationRef.extend({
+  reason: cancelCommitmentInput.shape.reason,
+});
+export const diningSyntheticReceipt = observedReceipt.extend({ evidence: z.literal('synthetic') });
 export const diningReservationData = z.strictObject({
   id: digest, name: venueName, terms: diningReservationTerms,
+  restaurant: venueName, city: venueName, branch: venueName.optional(),
+  date: z.iso.date(), time: localTime, partySize: z.number().int().min(1).max(8),
+  termsDigest,
+  receipts: z.array(diningSyntheticReceipt).max(20),
   environment: z.literal('synthetic'), channel: z.enum(['web', 'miniprogram']), binding: digest,
-  state: z.enum(['prepared', 'unknown', 'confirmed']), receipt: diningBookingReceipt.nullable(),
+  state: z.enum(['offered', 'unknown', 'confirmed', 'canceled']), receipt: diningBookingReceipt.nullable(),
 });
 
 export const diningMiniProgramTarget = z.strictObject({
@@ -79,16 +98,32 @@ const edit = (apiName: string, parameters: z.ZodType, description: string, exist
 const edits = [
   edit('PrepareDiningTestReservation', diningWebTerms, 'Prepare exact terms for an explicitly requested synthetic restaurant web reservation.'),
   edit('PrepareDiningMiniProgramTestReservation', diningMiniProgramTerms, 'Prepare exact terms for a synthetic WeChat mini-program reservation at the matching configured branch.'),
-  edit('SubmitDiningTestReservation', diningReservationRef, 'Submit a prepared synthetic reservation through its recorded channel. Look up its original reference if the response is lost.', true),
+  edit('SubmitDiningTestReservation', diningReservationConfirmInput, 'Submit a prepared synthetic reservation through its recorded channel with approval and contact. Look up its original reference if the response is lost.', true),
+  edit('CancelDiningTestReservation', diningReservationCancelInput, 'Cancel a synthetic reservation and record a synthetic cancellation receipt.', true),
   edit('RefreshDiningTestReservation', diningReservationRef, 'Look up an already attempted synthetic reservation using its original reference and record a verified receipt.', true),
 ];
 
+const identity = (names: readonly string[]) => Object.fromEntries(names.map(name => [name, name]));
+
 export const diningReservations: Pick<OntologyDocument, 'objectTypes' | 'functionTypes' | 'actionTypes'> = {
   objectTypes: [{
-    apiName: diningReservationType, typeClasses: [sandboxAgentCapability], displayName: '餐厅订位', primaryKey: 'id', titleProperty: 'name', interfaces: {},
+    apiName: diningReservationType, typeClasses: [sandboxAgentCapability], displayName: '餐厅订位', primaryKey: 'id', titleProperty: 'name',
+    interfaces: {
+      NetTableReservation: {
+        properties: identity(['state', 'termsDigest', 'receipts', 'restaurant', 'city', 'branch', 'date', 'time', 'partySize']),
+        links: {},
+        actions: {
+          confirm: { action: 'SubmitDiningTestReservation', parameters: { commitment: 'reservation', approval: 'approval', contact: 'contact' } },
+          cancel: { action: 'CancelDiningTestReservation', parameters: { commitment: 'reservation', reason: 'reason' } },
+          reconcile: { action: 'RefreshDiningTestReservation', parameters: { commitment: 'reservation' } },
+        },
+      },
+    },
     description: 'Exact dining reservation terms and merchant-confirmed outcome for the synthetic reservation pilot.',
     properties: Object.fromEntries(Object.entries(diningReservationData.shape).map(([name, schema]) =>
-      [name, { description: name, required: true, schema: json(schema) }])),
+      schema instanceof z.ZodOptional
+        ? [name, { description: name, required: false, schema: json(schema.unwrap() as z.ZodType) }]
+        : [name, { description: name, required: true, schema: json(schema) }])),
   }],
   functionTypes: [
     {

@@ -47,6 +47,28 @@ export const tableReservationTerms = z.strictObject({
   seating: z.enum(['hall', 'private_room']).optional(),
 });
 
+export const hotelStayTerms = z.strictObject({
+  hotelName: venueName,
+  city: venueName,
+  checkIn: z.iso.date(),
+  checkOut: z.iso.date(),
+  rooms: z.number().int().min(1).max(20),
+  guests: z.number().int().min(1).max(40),
+  roomType: venueName.optional(),
+  amountMinor: z.number().int().nonnegative().safe().optional(),
+  currency: z.string().regex(/^[A-Z]{3}$/).optional(),
+});
+
+export const rideCommitmentTerms = z.strictObject({
+  originName: venueName,
+  destinationName: venueName,
+  city: venueName,
+  pickupAt: time.optional(),
+  vehicleClass: venueName.optional(),
+  estimatedAmountMinor: z.number().int().nonnegative().safe().optional(),
+  currency: z.string().regex(/^[A-Z]{3}$/).optional(),
+});
+
 type Properties = OntologyDocument['interfaceTypes'][number]['properties'];
 const properties = (shape: Record<string, z.ZodType>, descriptions: Record<string, string>): Properties =>
   Object.fromEntries(Object.entries(shape).map(([name, schema]) => schema instanceof z.ZodOptional
@@ -60,7 +82,7 @@ const commitment = { state: commitmentState, termsDigest, expiresAt: time.option
 
 export const networkContract: OntologyDocument = {
   id: 'EigosNetwork',
-  version: '1',
+  version: '2',
   interfaceTypes: [
     {
       apiName: 'Commitment',
@@ -96,6 +118,42 @@ export const networkContract: OntologyDocument = {
         seating: 'Hall or private room, when requested.',
       }),
       optionalProperties: optional(tableReservationTerms.shape),
+      links: {},
+      actions: {},
+    },
+    {
+      apiName: 'HotelStay',
+      extends: ['Commitment'],
+      description: 'A hotel stay commitment for exact property, dates, rooms, and guest count.',
+      properties: properties(hotelStayTerms.shape, {
+        hotelName: 'Hotel property name.',
+        city: 'City of the hotel.',
+        checkIn: 'Local check-in date.',
+        checkOut: 'Local check-out date.',
+        rooms: 'Number of rooms.',
+        guests: 'Total number of guests.',
+        roomType: 'Room category or rate plan label.',
+        amountMinor: 'Quoted total amount in minor currency units.',
+        currency: 'ISO 4217 currency code.',
+      }),
+      optionalProperties: optional(hotelStayTerms.shape),
+      links: {},
+      actions: {},
+    },
+    {
+      apiName: 'RideCommitment',
+      extends: ['Commitment'],
+      description: 'A ride commitment for exact pickup, destination, and optional scheduled window.',
+      properties: properties(rideCommitmentTerms.shape, {
+        originName: 'Pickup point name.',
+        destinationName: 'Drop-off point name.',
+        city: 'City of the ride.',
+        pickupAt: 'Scheduled pickup instant when pre-booked.',
+        vehicleClass: 'Vehicle service class.',
+        estimatedAmountMinor: 'Quoted fare in minor currency units.',
+        currency: 'ISO 4217 currency code.',
+      }),
+      optionalProperties: optional(rideCommitmentTerms.shape),
       links: {},
       actions: {},
     },

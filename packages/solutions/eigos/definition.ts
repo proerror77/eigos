@@ -2,6 +2,7 @@ import { Ontology } from '../../ontology/model.js';
 import { geopointJsonSchema, geoshapeJsonSchema } from '../../ontology/geospatial.js';
 import { commitmentState, networkContract } from '../../ontology/network-contract.js';
 import { tableCheckReservations, tableCheckReservationType } from '../../ontology/tablecheck-reservations.js';
+import { merchantAgentBookingType, merchantAgentDefinition, merchantAgentStatus, merchantAgentType } from '../../ontology/merchant-agents.js';
 import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
 import { itineraryDefinition, itineraryType } from '../../ontology/itinerary-continuity.js';
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
@@ -59,7 +60,7 @@ const diningActivityFunction: OntologyDocument['functionTypes'][number] = {
 };
 /** Domain packages compose into one published authority, never independent task stores. */
 export const businessDefinition: OntologyDocument = {
-  id: ride.id, version: '53',
+  id: ride.id, version: '54',
   agentProfiles: businessAgentProfiles,
   decisionPolicies: [...(itineraryDecisionDefinition.decisionPolicies ?? [])],
   objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
@@ -146,6 +147,10 @@ businessDefinition.linkTypes.push(...tableCheckReservations.linkTypes);
 businessDefinition.interfaceTypes.push(...tableCheckReservations.interfaceTypes);
 businessDefinition.functionTypes.push(...tableCheckReservations.functionTypes);
 businessDefinition.actionTypes.push(...tableCheckReservations.actionTypes);
+businessDefinition.objectTypes.push(...merchantAgentDefinition.objectTypes);
+businessDefinition.linkTypes.push(...merchantAgentDefinition.linkTypes);
+businessDefinition.functionTypes.push(...merchantAgentDefinition.functionTypes);
+businessDefinition.actionTypes.push(...merchantAgentDefinition.actionTypes);
 
 businessDefinition.objectTypes.push(...petRideDefinition.objectTypes);
 businessDefinition.interfaceTypes.push(...petRideDefinition.interfaceTypes);
@@ -176,7 +181,7 @@ businessDefinition.objectTypes.find(type=>type.apiName==='RideRequest')!.propert
 businessDefinition.typeGroups=[
   {apiName:'Travel',displayName:'出行',description:'Places, routes and source-backed price estimates',objectTypes:[...ride.objectTypes.map(type=>type.apiName),petRideType]},
   {apiName:'Scheduling',displayName:'排程',description:'Resources, calendar availability and schedule plans',objectTypes:scheduling.objectTypes.map(type=>type.apiName)},
-  {apiName:'Services',displayName:'服务',description:'Provider-neutral service offerings',objectTypes:[...services.objectTypes,...luckin.objectTypes,...fliggy.objectTypes,...marketplace.objectTypes,...travelHandoffDefinition.objectTypes,...fliggyHotelDefinition.objectTypes,...fliggyFlightBookingDefinition.objectTypes,...diningReservations.objectTypes,...restaurantServices.objectTypes,...tableCheckReservations.objectTypes].map(type=>type.apiName)},
+  {apiName:'Services',displayName:'服务',description:'Provider-neutral service offerings',objectTypes:[...services.objectTypes,...luckin.objectTypes,...fliggy.objectTypes,...marketplace.objectTypes,...travelHandoffDefinition.objectTypes,...fliggyHotelDefinition.objectTypes,...fliggyFlightBookingDefinition.objectTypes,...diningReservations.objectTypes,...restaurantServices.objectTypes,...tableCheckReservations.objectTypes,...merchantAgentDefinition.objectTypes].map(type=>type.apiName)},
   { apiName: 'PersonalPlaces', displayName: '个人地点', description: 'Owner-confirmed locations', objectTypes: [personalPlaceType, personalPlaceVersionType, 'ProviderDeliveryAddress'] },
   ...localDeliveryProviders.map(provider => {
     const service = deliveryTradeServices[provider];
@@ -194,7 +199,7 @@ for(const group of businessDefinition.typeGroups)for(const name of group.objectT
 for(const fn of businessDefinition.functionTypes){
   if(fn.apiName==='embedTextLocal' || fn.apiName===geometryUploadCriterion){fn.dependencies={};continue;}
   if(travelHandoffDefinition.functionTypes.includes(fn) || restaurantServices.functionTypes.includes(fn) ||
-    tableCheckReservations.functionTypes.includes(fn))continue;
+    tableCheckReservations.functionTypes.includes(fn) || merchantAgentDefinition.functionTypes.includes(fn))continue;
   if(personalPlaceDefinition.functionTypes.includes(fn)||documents.functionTypes.includes(fn)||fliggy.functionTypes.includes(fn)||marketplace.functionTypes.includes(fn)||localDeliveryDefinition.functionTypes.includes(fn)||localDeliveryTradeDefinition.functionTypes.includes(fn)||fliggyHotelDefinition.functionTypes.includes(fn)||fliggyFlightBookingDefinition.functionTypes.includes(fn)||diningResearchFunctions.includes(fn)||dianpingResearchFunctions.includes(fn)||diningReservations.functionTypes.includes(fn)||petRideDefinition.functionTypes.includes(fn)||fn===diningActivityFunction)continue;
   if(fn === flightPositionFunction || journey.functionTypes.includes(fn) || flight.functionTypes.includes(fn) || payments.functionTypes.includes(fn) || deliveryFunctions.includes(fn) || locationFunctions.includes(fn) || mapFunctions.includes(fn) || luckin.functionTypes.includes(fn))continue;
   if(ride.functionTypes.some(item=>item.apiName===fn.apiName)){
@@ -385,6 +390,8 @@ addProcessLogs(businessDefinition, [
   { type: 'StripeLinkPaymentRequest', property: 'status' }, { type: 'SchedulePlan', property: 'state' }, { type: journeyType, property: 'state' }, { type: flightWatchType, property: 'state' },
   { type: diningReservationType, property: 'state' },
   { type: tableCheckReservationType, property: 'state' },
+  { type: merchantAgentType, property: 'status' },
+  { type: merchantAgentBookingType, property: 'state' },
   { type: pickupOrderType, property: 'state' },
   ...localDeliveryProviders.flatMap(provider => {
     const service = deliveryTradeServices[provider];
@@ -574,6 +581,33 @@ businessDefinition.objectTypes.find(type => type.apiName === 'FliggyFlightBookin
     {from:'payment_unverified',to:'awaiting_issuance'},
     {from:'payment_unverified',to:'issued'}, {from:'payment_unverified',to:'closed'},
     {from:'awaiting_issuance',to:'issued'},
+  ],
+};
+
+businessDefinition.objectTypes.find(type => type.apiName === 'MerchantAgentStatusLog')!.machinery = {
+  states: merchantAgentStatus.options.map(name => ({ name, terminal: name === 'suspended' })),
+  transitions: [
+    { from: null, to: 'pending_verification', action: 'RegisterMerchantAgent' },
+    { from: 'pending_verification', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'pending_verification', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'rejected', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'suspended' },
+  ],
+};
+
+businessDefinition.objectTypes.find(type => type.apiName === 'MerchantAgentBookingStateLog')!.machinery = {
+  states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
+  transitions: [
+    { from: null, to: 'offered', action: 'PrepareMerchantAgentBooking' },
+    { from: 'offered', to: 'held', action: 'HoldMerchantAgentBooking' },
+    { from: 'held', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'offered', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'held', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'confirmed', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'offered', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'unknown', to: 'confirmed', action: 'ReconcileMerchantAgentBooking' },
+    { from: 'unknown', to: 'canceled', action: 'ReconcileMerchantAgentBooking' },
   ],
 };
 

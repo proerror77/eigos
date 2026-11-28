@@ -27,18 +27,24 @@ test('a lost web confirmation reconciles the original test order and never repea
     const objects = new Objects(f.db, f.model, f.access);
     const reservation = await apply('PrepareDiningTestReservation', terms, 'prepare');
     const read = async () => diningReservationData.parse((await objects.read(reservation)).properties);
-    assert.equal((await read()).state, 'prepared');
+    const initial = await read();
+    assert.equal(initial.state, 'offered');
+    const confirmInput = {
+      reservation,
+      approval: { termsDigest: initial.termsDigest, approvedAt: '2026-11-28T10:00:00+08:00' },
+      contact: { name: 'Test User', phone: 'relay-5821' },
+    };
     await assert.rejects(apply('RefreshDiningTestReservation', { reservation }, 'before-submit'), /no original submission/);
 
     merchant.flags.formUnavailable = true;
-    await assert.rejects(apply('SubmitDiningTestReservation', { reservation }, 'first-submit'), /form is unavailable/);
+    await assert.rejects(apply('SubmitDiningTestReservation', confirmInput, 'first-submit'), /form is unavailable/);
     assert.equal(merchant.submissions, 0);
-    assert.equal((await read()).state, 'prepared');
+    assert.equal((await read()).state, 'offered');
     await assert.rejects(apply('RefreshDiningTestReservation', { reservation }, 'after-unavailable-form'), /no original submission/);
 
     merchant.flags.formUnavailable = false;
     merchant.flags.hideOrder = true;
-    assert.deepEqual(await apply('SubmitDiningTestReservation', { reservation }, 'first-submit'), reservation);
+    assert.deepEqual(await apply('SubmitDiningTestReservation', confirmInput, 'first-submit'), reservation);
     assert.equal(merchant.submissions, 1);
     assert.equal(merchant.lostReplies, 1);
     assert.deepEqual(merchant.lookups, [reservation.id]);
@@ -46,17 +52,17 @@ test('a lost web confirmation reconciles the original test order and never repea
     assert.equal((await read()).receipt, null);
 
     // Same Action request returns its prior result. A new request ID still refers to the same external operation.
-    await apply('SubmitDiningTestReservation', { reservation }, 'first-submit');
+    await apply('SubmitDiningTestReservation', confirmInput, 'first-submit');
     merchant.flags.hideOrder = false;
     merchant.flags.mismatched = true;
-    await apply('SubmitDiningTestReservation', { reservation }, 'new-submit-request');
+    await apply('SubmitDiningTestReservation', confirmInput, 'new-submit-request');
     assert.equal(merchant.submissions, 1);
     assert.equal((await read()).state, 'unknown');
 
     merchant.flags.mismatched = false;
     await Promise.all([
       apply('RefreshDiningTestReservation', { reservation }, 'original-readback'),
-      apply('SubmitDiningTestReservation', { reservation }, 'concurrent-submit'),
+      apply('SubmitDiningTestReservation', confirmInput, 'concurrent-submit'),
     ]);
     const confirmed = await read();
     assert.equal(confirmed.state, 'confirmed');
