@@ -7,6 +7,8 @@ import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependenc
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
 import { calendarJourneyDefinition as journey, journeyType } from '../../ontology/calendar-journey.js';
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
+import { decisionInterfaces } from '../../ontology/decision-definition.js';
+import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
 import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
 import { flightDefinition as flight, flightWatchType } from '../../ontology/flight.js';
@@ -56,11 +58,12 @@ const diningActivityFunction: OntologyDocument['functionTypes'][number] = {
 };
 /** Domain packages compose into one published authority, never independent task stores. */
 export const businessDefinition: OntologyDocument = {
-  id: ride.id, version: '51',
+  id: ride.id, version: '52',
   agentProfiles: businessAgentProfiles,
-  objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface],
-  linkTypes: [...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes, ...flight.linkTypes, ...payments.linkTypes,...luckin.linkTypes,...applications.linkTypes,...documents.linkTypes], functionTypes: [...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes, ...flight.functionTypes,flightPositionFunction, ...payments.functionTypes,...deliveryFunctions,...locationFunctions,...mapFunctions,...luckin.functionTypes,...applications.functionTypes,...documents.functionTypes,localEmbeddingDefinition],
-  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions], dataSources: [...ride.dataSources, ...scheduling.dataSources, ...services.dataSources],
+  decisionPolicies: [...(itineraryDecisionDefinition.decisionPolicies ?? [])],
+  objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
+  linkTypes: [...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes, ...flight.linkTypes, ...payments.linkTypes,...luckin.linkTypes,...applications.linkTypes,...documents.linkTypes,...itineraryDecisionDefinition.linkTypes], functionTypes: [...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes, ...flight.functionTypes,flightPositionFunction, ...payments.functionTypes,...deliveryFunctions,...locationFunctions,...mapFunctions,...luckin.functionTypes,...applications.functionTypes,...documents.functionTypes,localEmbeddingDefinition,...itineraryDecisionDefinition.functionTypes],
+  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions], dataSources: [...ride.dataSources, ...scheduling.dataSources, ...services.dataSources, ...itineraryDecisionDefinition.dataSources],
 };
 businessDefinition.objectTypes.push(...amapObservationDefinition.objectTypes);
 businessDefinition.interfaceTypes.push(...amapObservationDefinition.interfaceTypes);
@@ -365,6 +368,7 @@ businessDefinition.functionTypes.push(...rideWatchDefinition.functionTypes);
 businessDefinition.actionTypes.push(...rideWatchDefinition.actionTypes);
 addProcessLogs(businessDefinition, [
   { type: itineraryType, property: 'state' },
+  { type: itineraryDecisionType, property: 'state' },
   { type: rideWatchType, property: 'state' },
   { type: immediateRideType, property: 'state' },
   { type: 'DidiRideOrder', property: 'state' },
@@ -482,6 +486,22 @@ for (const provider of localDeliveryProviders) {
     ],
   };
 }
+
+businessDefinition.objectTypes.find(type => type.apiName === 'ItineraryContinuityDecisionStateLog')!.machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+  ],
+};
 
 businessDefinition.objectTypes.find(type => type.apiName === 'ItineraryContinuityStateLog')!.machinery = {
   states: [{ name: 'watching' }, { name: 'attention' }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],

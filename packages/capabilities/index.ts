@@ -56,6 +56,8 @@ import { assembleRuntime } from '../runtime/assembly.js';
 import { schedulingFunctions } from './scheduling/functions.js';
 import { transferDecisionFunctions, transferDecisionSupport, transferObservationProjection } from './scheduling/transfer-decisions.js';
 import { transferObservationSource } from '../ontology/hotel-transfer-decisions.js';
+import { itineraryDecisionFunctions, itineraryDecisionObservationProjection } from './scheduling/itinerary-decisions.js';
+import { itineraryDecisionObservationSource } from '../ontology/itinerary-decisions.js';
 import { serviceFunctions, serviceProjections } from './services/functions.js';
 import { configuredServices, unavailableServices, type ServiceResolver } from './services/sources.js';
 import type { Sources } from '../runtime/sources.js';
@@ -132,10 +134,11 @@ export function createCapabilities(
   const getFunctions = () => capabilities.functions;
   const notifications = configuredTravelNotifications(db, getFunctions, connections.travelPA, connections.travelPAFetch);
   const handlers = new Map([
-    ...schedulingFunctions(db),
+    ...schedulingFunctions(db, getFunctions),
     ...itineraryContinuityFunctions(db, () => capabilities.actions),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
+    ...itineraryDecisionFunctions(),
     ...diningResearch(connections.xiaohongshu, connections.xiaohongshuFetch),
     ...dianpingFunctions(connections.dianping, connections.dianpingFetch),
     ...restaurantFunctions(getFunctions, {
@@ -174,7 +177,12 @@ export function createCapabilities(
   const scenarioDecisions = db.sandboxEnabled ? transferDecisionSupport(db) : undefined;
   const capabilities = assembleRuntime(db, new Ontology(businessDefinition).resolvedDocument.functionTypes,
     new Map([...handlers, ...didi.handlers]),
-    new Map([...didi.projections, ...serviceProjections(services), [transferObservationSource, transferObservationProjection]]),
+    new Map([
+      ...didi.projections,
+      ...serviceProjections(services),
+      [transferObservationSource, transferObservationProjection],
+      [itineraryDecisionObservationSource, itineraryDecisionObservationProjection],
+    ]),
     { functions: [localEmbeddingVersion, ...(extensions.functions ?? [])],
       effects: new Map([...(extensions.effects ?? []), ...notifications.handlers]), sources: extensions.sources,
       componentSources: extensions.componentSources, componentModels: extensions.componentModels, scenarioDecisions },
