@@ -6,14 +6,17 @@ EIGOS 通过 PA 本机模式接入麦当劳中国官方 MCP（`https://mcp.mcd.c
 
 | Ontology 入口 | 麦当劳官方 MCP 工具 | 说明 |
 | --- | --- | --- |
-| `readMcDonaldsCampaigns` | `campaign-calender` | 查询指定日期或当前活动日历 |
-| `listMcDonaldsAvailableCoupons` | `available-coupons` | 查询当前可领优惠券 |
+| `readMcDonaldsCampaigns` | `campaign-calendar` | 查询指定日期或当前月营销活动日历 |
+| `listMcDonaldsAvailableCoupons` | `available-coupons` | 查询当前可领麦麦省优惠券 |
 | `listMcDonaldsMyCoupons` | `query-my-coupons` | 查询账号已持有的优惠券 |
+| `listMcDonaldsStoreCoupons` | `query-store-coupons` | 查询指定麦乐送门店可用优惠券 |
 | `listMcDonaldsNutritionFoods` | `list-nutrition-foods` | 查询官方餐品营养成分数据 |
-| `listMcDonaldsDeliveryAddresses` | `delivery-query-addresses` | 读取麦乐送收餐地址及 `storeCode`/`beCode`（手机号留在 PA 本机） |
-| `listMcDonaldsMeals`、`readMcDonaldsMealDetail` | `query-meals`、`query-meal-detail` | 查询门店菜单、商品编码及可选配料详情 |
+| `listMcDonaldsDeliveryAddresses` | `delivery-query-addresses` | 读取麦乐送收餐地址（手机号留在 PA 本机） |
+| `listMcDonaldsDeliveryStores` | `delivery-query-stores` | 按 `addressId` 查询可配送门店的 `storeCode` 与 `beCode` |
+| `listMcDonaldsMeals`、`readMcDonaldsMealDetail` | `query-meals`、`query-meal-detail` | 查询麦乐送门店菜单、商品编码及可选配料/套餐组成 |
+| `listMcDonaldsOrders` | `order-list` | 查询账号近期非商城历史订单 |
 | `ClaimMcDonaldsCoupons`、`readMcDonaldsCouponClaim` | `auto-bind-coupons` | 经 PA 人工明确确认后一键领券并记录 `McDonaldsCouponClaim` |
-| `PreviewMcDonaldsDelivery` | `calculate-price` | 调用官方价格试算，核对门店、地址与商品后记录 `McDonaldsDeliveryOrder` 预览及 `McDonaldsStore` 关联 |
+| `PreviewMcDonaldsDelivery` | `calculate-price` | 调用官方麦乐送价格试算（含配送费与打包费），核对门店与商品后记录 `McDonaldsDeliveryOrder` 预览及 `McDonaldsStore` 关联 |
 | `SubmitMcDonaldsDelivery` | `create-order` | 在原任务经 PA 复核预览、二次校验价格后提交一次订单；支付链接留在 PA 本机 |
 | `readMcDonaldsDelivery`、`readMcDonaldsDeliveryStatus`、`RefreshMcDonaldsDeliveryStatus` | `query-order` | 读取原订单详情或回查官方状态，沿 `McDonaldsDeliveryOrderStateLog` 单向推进状态 |
 

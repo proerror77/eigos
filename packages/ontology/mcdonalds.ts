@@ -58,12 +58,32 @@ export const mcdonaldsNutritionList = z.strictObject({
 export const mcdonaldsAddress = z.strictObject({
   addressId: shortCode,
   address: text,
-  storeCode: shortCode,
-  beCode: shortCode,
+  storeCode: shortCode.optional(),
+  beCode: shortCode.optional(),
   storeName: text.optional(),
   contactName: text.optional(),
   city: text.optional(),
   isDefault: z.boolean().optional(),
+});
+
+export const mcdonaldsDeliveryStore = z.strictObject({
+  storeCode: shortCode,
+  beCode: shortCode,
+  name: text,
+  address: text.optional(),
+  businessStatus: z.boolean().optional(),
+  businessStartTime: text.optional(),
+  businessEndTime: text.optional(),
+  reservation: z.boolean().optional(),
+});
+
+export const mcdonaldsOrderSummary = z.strictObject({
+  orderId: mcdonaldsOrderId,
+  storeCode: shortCode.optional(),
+  storeName: text.optional(),
+  orderStatus: text,
+  realTotalMinor: minor.nullable(),
+  createTime: text.optional(),
 });
 
 export const mcdonaldsMeal = z.strictObject({
@@ -126,6 +146,7 @@ export const mcdonaldsDeliveryQuote = z.strictObject({
   })).min(1).max(20),
   productTotalMinor: minor,
   deliveryFeeMinor: minor,
+  packingFeeMinor: minor,
   discountMinor: minor,
   totalMinor: minor,
   originalTotalMinor: minor,
@@ -195,11 +216,21 @@ export const mcdonaldsReads = {
   listMcDonaldsMyCoupons: {
     capability: 'mcdonalds.coupons.mine',
     input: z.strictObject({
-      page: z.number().int().min(1).max(50).optional(),
-      pageSize: z.number().int().min(1).max(100).optional(),
+      page: z.number().int().min(1).max(5).optional(),
+      pageSize: z.number().int().min(1).max(200).optional(),
     }),
     result: mcdonaldsCouponList,
     description: 'Read coupons currently held by the authenticated PA’s McDonald’s China account.',
+  },
+  listMcDonaldsStoreCoupons: {
+    capability: 'mcdonalds.coupons.store',
+    input: z.strictObject({
+      storeCode: shortCode,
+      beCode: shortCode,
+      reservationDate: reservationDateString.optional(),
+    }),
+    result: mcdonaldsCouponList,
+    description: 'Read McDelivery coupons usable at a specific McDonald’s storeCode and beCode.',
   },
   listMcDonaldsNutritionFoods: {
     capability: 'mcdonalds.nutrition.list',
@@ -211,7 +242,13 @@ export const mcdonaldsReads = {
     capability: 'mcdonalds.addresses.list',
     input: z.strictObject({}),
     result: z.array(mcdonaldsAddress).max(50),
-    description: 'Read saved McDelivery addresses and their routing storeCode/beCode values from the authenticated PA. Phone numbers stay on the PA.',
+    description: 'Read saved McDelivery addresses from the authenticated PA. Phone numbers stay on the PA. Follow with listMcDonaldsDeliveryStores using addressId to resolve storeCode and beCode.',
+  },
+  listMcDonaldsDeliveryStores: {
+    capability: 'mcdonalds.stores.list',
+    input: z.strictObject({ addressId: shortCode }),
+    result: z.array(mcdonaldsDeliveryStore).max(50),
+    description: 'Resolve deliverable McDonald’s stores (storeCode and beCode) for a saved McDelivery addressId.',
   },
   listMcDonaldsMeals: {
     capability: 'mcdonalds.meals.list',
@@ -219,6 +256,7 @@ export const mcdonaldsReads = {
       storeCode: shortCode,
       beCode: shortCode,
       query: text.optional(),
+      reservationDate: reservationDateString.optional(),
     }),
     result: z.array(mcdonaldsMeal).max(150),
     description: 'Read available McDelivery meals and product codes for a selected storeCode and beCode.',
@@ -229,9 +267,16 @@ export const mcdonaldsReads = {
       storeCode: shortCode,
       beCode: shortCode,
       productCode: shortCode,
+      reservationDate: reservationDateString.optional(),
     }),
     result: mcdonaldsMealDetail,
     description: 'Read detailed composition and customizable options for a specific McDonald’s productCode.',
+  },
+  listMcDonaldsOrders: {
+    capability: 'mcdonalds.orders.list',
+    input: z.strictObject({}),
+    result: z.array(mcdonaldsOrderSummary).max(50),
+    description: 'Read recent non-mall McDonald’s orders from the authenticated PA account.',
   },
   readMcDonaldsDeliveryStatus: {
     capability: 'mcdonalds.delivery.status',

@@ -19,25 +19,28 @@ import type { ObjectRef } from '../packages/ontology/schema.js';
 
 const testToken = 'mcdonalds-test-token-without-access';
 const storeCode = '1450001';
-const beCode = '145000101';
+const beCode = '145000102';
 const addressId = 'addr-sh-001';
-const bigMacCode = 'PROD-BIGMAC-01';
+const bigMacCode = '9900016704';
 const originalOrder = 'MCD202611280001';
 const payUrl = 'https://pay.mcd.cn/h5/checkout?token=keep-on-pa';
 const privatePhone = '13800138000';
 
 const availableTools = {
-  'campaign-calender': ['specifiedDate'],
-  'available-coupons': [],
-  'auto-bind-coupons': [],
-  'query-my-coupons': ['page', 'pageSize'],
-  'list-nutrition-foods': [],
-  'delivery-query-addresses': [],
-  'query-meals': ['storeCode', 'beCode'],
-  'query-meal-detail': ['storeCode', 'beCode', 'productCode'],
-  'calculate-price': ['storeCode', 'beCode', 'addressId', 'items', 'reservationDate'],
-  'create-order': ['storeCode', 'beCode', 'addressId', 'items', 'reservationDate', 'couponCodes'],
-  'query-order': ['orderId'],
+  'campaign-calendar': { keys: ['specifiedDate'], required: [] },
+  'available-coupons': { keys: [], required: [] },
+  'auto-bind-coupons': { keys: [], required: [] },
+  'query-my-coupons': { keys: ['page', 'pageSize'], required: [] },
+  'query-store-coupons': { keys: ['storeCode', 'beCode', 'orderType', 'beType', 'reservationDate'], required: ['orderType', 'beType', 'storeCode'] },
+  'list-nutrition-foods': { keys: [], required: [] },
+  'delivery-query-addresses': { keys: [], required: [] },
+  'delivery-query-stores': { keys: ['addressId', 'beType'], required: ['beType', 'addressId'] },
+  'query-meals': { keys: ['storeCode', 'beCode', 'orderType', 'beType', 'reservationDate'], required: ['storeCode', 'orderType', 'beType'] },
+  'query-meal-detail': { keys: ['storeCode', 'beCode', 'orderType', 'beType', 'code', 'reservationDate'], required: ['storeCode', 'orderType', 'beType', 'code'] },
+  'calculate-price': { keys: ['storeCode', 'beCode', 'orderType', 'beType', 'items', 'reservationDate', 'needTableware'], required: ['storeCode', 'orderType', 'beType'] },
+  'create-order': { keys: ['storeCode', 'beCode', 'orderType', 'beType', 'addressId', 'items', 'reservationDate', 'remark'], required: ['storeCode', 'orderType', 'beType'] },
+  'order-list': { keys: [], required: [] },
+  'query-order': { keys: ['orderId'], required: ['orderId'] },
 } as const;
 
 function provider() {
@@ -45,7 +48,8 @@ function provider() {
   let raisePrice = false;
   let changePreview = false;
   let echoToken = false;
-  let orderStatus: string = 'WAIT_PAY';
+  let orderStatus = '待支付';
+  let statusCode = '10';
   const calls: { name: string; input: Record<string, unknown> }[] = [];
 
   const transport: typeof fetch = async (input, init) => {
@@ -64,9 +68,13 @@ function provider() {
       };
     } else if (envelope.method === 'tools/list') {
       result = {
-        tools: Object.entries(availableTools).map(([name, keys]) => ({
+        tools: Object.entries(availableTools).map(([name, spec]) => ({
           name,
-          inputSchema: { type: 'object', properties: Object.fromEntries(keys.map(key => [key, {}])) },
+          inputSchema: {
+            type: 'object',
+            properties: Object.fromEntries(spec.keys.map(key => [key, {}])),
+            ...(spec.required.length ? { required: [...spec.required] } : {}),
+          },
         })),
       };
     } else if (envelope.method === 'tools/call') {
@@ -79,180 +87,150 @@ function provider() {
           result: { content: [{ type: 'text', text: `leaked ${testToken}` }] },
         });
       }
-      if (name === 'campaign-calender') {
-        result = {
-          content: [{ type: 'text', text: '## 麦当劳活动日历\n- 麦麦省周五免费薯条\n- 1+1随心配 13.9元起' }],
-        };
+      const ok = (data: unknown) => ({
+        structuredContent: { success: true, code: 200, message: '请求成功', data },
+        content: [{ type: 'text', text: 'raw upstream markdown' }],
+      });
+      if (name === 'campaign-calendar') {
+        result = ok({
+          currentTime: '2026-11-29 07:00:00',
+          dailyList: [{
+            date: '2026-11-29',
+            dateText: '2026年11月29日 今日',
+            today: true,
+            events: [{
+              activityCode: 't9zp',
+              activityTitle: '',
+              articleDto: { title: '全新海陆双全堡，三件 26.9 元', content: '限时尝鲜活动' },
+            }],
+          }],
+        });
       } else if (name === 'available-coupons') {
-        result = {
-          content: [{ type: 'text', text: '- 巨无霸单品买一送一券\n- 麦辣鸡翅满减券' }],
-        };
+        result = ok([
+          { couponName: '巨无霸单品买一送一券', couponStatus: 'CAN_GET', label: '可领取' },
+          { couponName: '麦辣鸡翅满减券', couponStatus: 'CAN_GET', label: '可领取' },
+        ]);
       } else if (name === 'auto-bind-coupons') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                claimedCount: 2,
-                summary: '成功领取 2 张优惠券',
-                coupons: [
-                  { couponId: 'CPN-1', title: '巨无霸单品买一送一券', status: 'claimed' },
-                  { couponId: 'CPN-2', title: '麦辣鸡翅满减券', status: 'claimed' },
-                ],
-              },
-            }),
-          }],
-        };
+        result = ok({
+          claimedCount: 2,
+          summary: '成功领取 2 张优惠券',
+          coupons: [
+            { couponId: 'CPN-1', couponName: '巨无霸单品买一送一券', couponStatus: 'claimed' },
+            { couponId: 'CPN-2', couponName: '麦辣鸡翅满减券', couponStatus: 'claimed' },
+          ],
+        });
       } else if (name === 'query-my-coupons') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                coupons: [{ couponId: 'CPN-1', title: '巨无霸单品买一送一券', validUntil: '2026-12-31' }],
-              },
-            }),
-          }],
-        };
+        assert.equal(typeof args.page, 'string');
+        assert.equal(typeof args.pageSize, 'string');
+        result = ok({
+          coupons: [{ couponId: 'CPN-1', couponName: '巨无霸单品买一送一券', expireTime: '2026-12-31' }],
+          totalCount: 1,
+        });
+      } else if (name === 'query-store-coupons') {
+        assert.equal(args.orderType, 2);
+        assert.equal(args.beType, 2);
+        result = ok([{ couponId: 'SCPN-1', couponName: '满39免配送费券', couponStatus: 'AVAILABLE' }]);
       } else if (name === 'list-nutrition-foods') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                foods: [
-                  { name: '巨无霸', energyKcal: 530, proteinGrams: 27, fatGrams: 28, carbohydrateGrams: 42, sodiumMg: 980 },
-                  { name: '麦辣鸡腿汉堡', energyKcal: 570, proteinGrams: 25, fatGrams: 30, carbohydrateGrams: 50, sodiumMg: 1120 },
-                ],
-              },
-            }),
-          }],
-        };
+        result = ok(
+          '[2]{productName,nutritionDescription,energyKj,energyKcal,protein,fat,carbohydrate,sodium,calcium}:\n' +
+          '  巨无霸,null,2218,530,27,28,42,980,210\n' +
+          '  麦辣鸡腿汉堡,null,2385,570,25,30,50,1120,180',
+        );
       } else if (name === 'delivery-query-addresses') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: [{
-                addressId,
-                fullAddress: '上海市静安区南京西路测试大厦 10 楼',
-                storeCode,
-                beCode,
-                storeName: '麦当劳静安测试餐厅',
-                contactName: '测试用户',
-                phone: privatePhone,
-                city: '上海市',
-                isDefault: true,
-              }],
-            }),
+        result = ok({
+          addresses: [{
+            addressId,
+            fullAddress: '上海市静安区南京西路测试大厦 10 楼',
+            contactName: '测试用户',
+            phone: privatePhone,
           }],
-        };
+        });
+      } else if (name === 'delivery-query-stores') {
+        assert.equal(args.beType, 2);
+        result = ok([{
+          storeCode,
+          beCode,
+          storeName: '麦当劳静安测试餐厅',
+          reservation: true,
+          businessStatus: true,
+          businessStartTime: '07:00',
+          businessEndTime: '22:00',
+        }]);
       } else if (name === 'query-meals') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                categories: [{
-                  name: '经典汉堡',
-                  meals: [
-                    { productCode: bigMacCode, name: '巨无霸', price: '26.50', originalPrice: '28.50', available: true },
-                    { productCode: 'PROD-FRIES-M', name: '中薯条', price: '13.50', available: true },
-                  ],
-                }],
-              },
-            }),
+        assert.equal(args.orderType, 2);
+        assert.equal(args.beType, 2);
+        result = ok({
+          categories: [{
+            name: '经典汉堡',
+            meals: [{ code: bigMacCode, tags: ['人气'] }, { code: '507368', tags: [] }],
           }],
-        };
+          meals: {
+            [bigMacCode]: { name: '巨无霸', currentPrice: '26.5', originalPrice: '28.5', productType: 1 },
+            '507368': { name: '麦咖啡美式', currentPrice: '11.9', originalPrice: '19', productType: 3 },
+          },
+        });
       } else if (name === 'query-meal-detail') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                productCode: bigMacCode,
-                name: '巨无霸',
-                description: '双层百分百纯牛肉饼配经典巨无霸酱',
-                price: '26.50',
-                components: [{
-                  groupName: '配料调整',
-                  options: [{ productCode: 'OPT-NO-PICKLE', name: '去酸黄瓜', surcharge: '0', selected: false }],
-                }],
-              },
-            }),
+        assert.equal(args.orderType, 2);
+        assert.equal(args.beType, 2);
+        assert.equal(args.code, bigMacCode);
+        result = ok({
+          code: bigMacCode,
+          name: '巨无霸',
+          rounds: [{
+            id: 1,
+            name: '配料调整',
+            choices: [{ code: 'OPT-CHEESE', name: '双层吉士', diffPrice: '+ ¥2.5', isDefault: 1 }],
           }],
-        };
+        });
       } else if (name === 'calculate-price') {
-        const payable = changePreview ? 3650 : 3450;
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                storeCode,
-                beCode,
-                storeName: '麦当劳静安测试餐厅',
-                storeAddress: '上海市静安区测试路 88 号',
-                addressId,
-                deliveryAddress: '上海市静安区南京西路测试大厦 10 楼',
-                items: [{ productCode: bigMacCode, name: '巨无霸', quantity: 1, price: 2650 }],
-                productPrice: 2650,
-                deliveryPrice: 900,
-                originalPrice: 3550,
-                discountPrice: changePreview ? 0 : 100,
-                price: payable,
-                couponCodes: ['CPN-KEEP-ON-PA'],
-              },
-            }),
-          }],
-        };
+        assert.equal(args.orderType, 2);
+        assert.equal(args.beType, 2);
+        const payable = changePreview ? 3890 : 3690;
+        result = ok({
+          productOriginalPrice: 2650,
+          productPrice: 2650,
+          deliveryOriginalPrice: 900,
+          deliveryPrice: 900,
+          packingOriginalPrice: 140,
+          packingPrice: 140,
+          originalPrice: 3690,
+          discount: changePreview ? 0 : 0,
+          price: payable,
+          productList: [
+            { productCode: bigMacCode, productName: '巨无霸', quantity: 1, originalSubtotal: 2650, subtotal: 2650 },
+            { productCode: '920174', productName: '打包服务费', quantity: 14, originalSubtotal: 140, subtotal: 0 },
+          ],
+        });
       } else if (name === 'create-order') {
+        assert.equal(args.orderType, 2);
+        assert.equal(args.beType, 2);
         if (failCreate) throw new Error('Fixture lost reply after dispatch');
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                orderId: originalOrder,
-                needPay: true,
-                price: raisePrice ? 3650 : 3450,
-                h5PayUrl: payUrl,
-              },
-            }),
+        result = ok({
+          orderId: originalOrder,
+          needPay: true,
+          price: raisePrice ? 3890 : 3690,
+          h5PayUrl: payUrl,
+        });
+      } else if (name === 'order-list') {
+        result = ok({
+          list: [{
+            orderId: originalOrder,
+            orderType: '2',
+            beType: '2',
+            storeCode,
+            storeName: '麦当劳静安测试餐厅',
+            orderStatus: '已完成',
+            realTotalAmount: '36.9',
+            createTime: '2026-11-29 07:00:00',
           }],
-        };
+        });
       } else if (name === 'query-order') {
-        result = {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              code: 0,
-              success: true,
-              data: {
-                orderId: originalOrder,
-                orderStatus,
-                statusDesc: orderStatus,
-                pickupCode: 'M208',
-              },
-            }),
-          }],
-        };
+        result = ok({
+          orderId: originalOrder,
+          orderStatus,
+          status: statusCode,
+          pickupCode: 'M208',
+        });
       } else {
         assert.fail('Unexpected tool ' + name);
       }
@@ -268,7 +246,7 @@ function provider() {
     raisePrice: () => { raisePrice = true; },
     changePreview: () => { changePreview = true; },
     echoToken: () => { echoToken = true; },
-    setStatus: (status: string) => { orderStatus = status; },
+    setStatus: (label: string, code: string) => { orderStatus = label; statusCode = code; },
   };
 }
 
@@ -282,7 +260,9 @@ class McDonaldsAgent implements AgentDriver {
     if (this.mode === 'reads') {
       const addresses = await call('evaluate_function', { function: 'listMcDonaldsDeliveryAddresses', input: {} });
       if ('waitingForPA' in (addresses as object)) return;
-      const campaigns = await call('evaluate_function', { function: 'readMcDonaldsCampaigns', input: { specifiedDate: '2026-11-28' } });
+      const stores = await call('evaluate_function', { function: 'listMcDonaldsDeliveryStores', input: { addressId } });
+      if ('waitingForPA' in (stores as object)) return;
+      const campaigns = await call('evaluate_function', { function: 'readMcDonaldsCampaigns', input: { specifiedDate: '2026-11-29' } });
       if ('waitingForPA' in (campaigns as object)) return;
       await call('complete_with_function', { function: 'listMcDonaldsMeals', input: { storeCode, beCode, query: '巨无霸' } });
       return;
@@ -334,7 +314,6 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
   const client = new OntologyClient({ baseUrl: 'http://127.0.0.1:' + listening.port, token });
 
   try {
-    // Direct Action outside authenticated PA task is rejected.
     await assert.rejects(
       client.apply({
         action: 'PreviewMcDonaldsDelivery',
@@ -356,7 +335,8 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
         assert.equal(quote.store.storeCode, storeCode);
         assert.equal(quote.items[0]?.name, '巨无霸');
         assert.equal(quote.deliveryFeeMinor, 900);
-        assert.equal(quote.totalMinor, 3450);
+        assert.equal(quote.packingFeeMinor, 140);
+        assert.equal(quote.totalMinor, 3690);
         return true;
       },
       confirmClaim: async ({ reason }) => {
@@ -366,10 +346,10 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
       },
     });
 
-    // 1. Read-only flow: addresses (phone stripped), Markdown campaign calendar, filtered menu.
+    // 1. Read-only flow: addresses (phone stripped) -> delivery stores -> campaign calendar -> filtered menu.
     driver.mode = 'reads';
-    const readTask = await f.tasks.submit(principal, { requestId: 'mcd-reads', message: '查麦当劳配送地址、活动日历和巨无霸菜单' });
-    for (let step = 0; step < 3; step++) {
+    const readTask = await f.tasks.submit(principal, { requestId: 'mcd-reads', message: '查麦当劳配送地址、门店、活动日历和巨无霸菜单' });
+    for (let step = 0; step < 4; step++) {
       assert(await f.worker.runOne());
       await pa.answer(readTask.id);
     }
@@ -382,7 +362,7 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
     assert.equal(mealsResult.data[0]?.productCode, bigMacCode);
     assert.equal(mealsResult.data[0]?.priceMinor, 2650);
 
-    // 2. Direct SDK read checks for nutrition, coupons and meal detail.
+    // 2. Direct SDK read checks for TOON nutrition, coupons, meal detail and order list.
     const nutrition = await supply.client.nutritionFoods({ query: '巨无霸' }, AbortSignal.timeout(5000));
     assert.equal(nutrition.items.length, 1);
     assert.equal(nutrition.items[0]?.energyKcal, 530);
@@ -390,8 +370,12 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
     assert.equal(available.coupons.length, 2);
     const mine = await supply.client.myCoupons({ page: 1, pageSize: 10 }, AbortSignal.timeout(5000));
     assert.equal(mine.coupons[0]?.couponId, 'CPN-1');
+    const storeCoupons = await supply.client.storeCoupons({ storeCode, beCode }, AbortSignal.timeout(5000));
+    assert.equal(storeCoupons.coupons[0]?.couponId, 'SCPN-1');
     const detail = await supply.client.mealDetail({ storeCode, beCode, productCode: bigMacCode }, AbortSignal.timeout(5000));
-    assert.equal(detail.components[0]?.options[0]?.productCode, 'OPT-NO-PICKLE');
+    assert.equal(detail.components[0]?.options[0]?.surchargeMinor, 250);
+    const orders = await supply.client.orders(AbortSignal.timeout(5000));
+    assert.equal(orders[0]?.realTotalMinor, 3690);
 
     // 3. Coupon claim requires explicit claim mode + confirmation.
     driver.mode = 'claim';
@@ -430,9 +414,10 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
     assert.deepEqual(supply.calls[2]!.input, {
       storeCode,
       beCode,
+      orderType: 2,
+      beType: 2,
       addressId,
       items: [{ productCode: bigMacCode, quantity: 1 }],
-      couponCodes: ['CPN-KEEP-ON-PA'],
     });
     assert(await f.worker.runOne());
     const terminal = await f.tasks.get(principal, orderTask.id);
@@ -442,8 +427,8 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.properties.merchantOrderId, originalOrder);
     assert.equal(rows[0]?.properties.state, 'awaiting_payment');
-    assert.equal(rows[0]?.properties.merchantAmountMinor, 3450);
-    assert.doesNotMatch(JSON.stringify([terminal.result, rows, placement.continuation]), /keep-on-pa|h5PayUrl|CPN-KEEP-ON-PA/);
+    assert.equal(rows[0]?.properties.merchantAmountMinor, 3690);
+    assert.doesNotMatch(JSON.stringify([terminal.result, rows, placement.continuation]), /keep-on-pa|h5PayUrl/);
     assert.deepEqual((await f.db.query(`SELECT (SELECT count(*)::int FROM ${f.db.schema}.scenarios) scenarios,
       (SELECT count(*)::int FROM ${f.db.schema}.scheduled_actions) scheduled`)).rows[0], { scenarios: 0, scheduled: 0 });
     assert.equal((await supply.client.status(originalOrder, AbortSignal.timeout(5000))).pickupCode, null);
@@ -457,9 +442,9 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
     // 5. Status refresh advances forward only and records Machinery state logs.
     driver.mode = 'refresh';
     driver.followUp = order;
-    const refresh = async (status: string) => {
-      supply.setStatus(status);
-      const followUp = await f.tasks.submit(principal, { requestId: `mcd-status-${status}`, message: '查询原麦乐送订单状态' });
+    const refresh = async (label: string, code: string) => {
+      supply.setStatus(label, code);
+      const followUp = await f.tasks.submit(principal, { requestId: `mcd-status-${code}`, message: '查询原麦乐送订单状态' });
       assert(await f.worker.runOne());
       const pending = (await f.tasks.get(principal, followUp.id)).result as { capability: string; input: unknown };
       assert.equal(pending.capability, 'mcdonalds.delivery.status');
@@ -469,12 +454,12 @@ test('McDonald’s McDelivery confirms on PA, pins merchant receipt, keeps payme
       assert.equal((await f.tasks.get(principal, followUp.id)).state, 'completed');
       return followUp.id;
     };
-    const preparing = await refresh('PREPARING');
-    const delivering = await refresh('DELIVERING');
+    const preparing = await refresh('制作中', '30');
+    const delivering = await refresh('配送中', '35');
     assert.equal((await supply.client.status(originalOrder, AbortSignal.timeout(5000))).pickupCode, 'M208');
-    await refresh('PLACED'); // Stale backwards provider status must be ignored.
+    await refresh('已下单', '20'); // Stale backwards provider status must be ignored.
     assert.equal((await graph.read(order)).properties.state, 'delivering');
-    const completed = await refresh('COMPLETED');
+    const completed = await refresh('已完成', '40');
     assert.equal((await graph.read(order)).properties.state, 'completed');
 
     const logs = await graph.follow(order, 'stateLogs');
@@ -538,7 +523,6 @@ test('PA never retries a lost McDonald’s create-order response, replays saved 
   const healthy = await mkdtemp(join(tmpdir(), 'eigos-test-mcd-replay-'));
   const distinct = await mkdtemp(join(tmpdir(), 'eigos-test-mcd-drift-'));
   try {
-    // Lost create-order reply locks the local journal and never retries.
     const lost = provider(), waiting = await localApproval(lost, directory);
     lost.loseCreate();
     await assert.rejects(waiting.call(), /could not be verified/);
@@ -546,21 +530,18 @@ test('PA never retries a lost McDonald’s create-order response, replays saved 
     assert.equal(lost.calls.filter(c => c.name === 'create-order').length, 1);
     assert.equal(waiting.responses.length, 0);
 
-    // Lost EIGOS reply replays the exact saved receipt with a single create-order dispatch.
     const ok = provider(), saved = await localApproval(ok, healthy);
     const first = await saved.call(), second = await saved.call();
     assert.equal(first.paymentLink, second.paymentLink);
     assert.deepEqual(saved.responses[0], saved.responses[1]);
     assert.equal(ok.calls.filter(c => c.name === 'create-order').length, 1);
 
-    // Pre-dispatch price drift aborts without calling create-order.
     const willChange = provider(), review = await localApproval(willChange, distinct);
     willChange.changePreview();
     await review.call();
     assert.equal(willChange.calls.filter(c => c.name === 'create-order').length, 0);
     assert.deepEqual((review.responses[0] as { response: unknown }).response, { status: 'changed' });
 
-    // Token echo from upstream is rejected.
     const leaky = provider();
     leaky.echoToken();
     await assert.rejects(leaky.client.availableCoupons(AbortSignal.timeout(5000)), /could not be verified/);
@@ -581,7 +562,7 @@ test('a McDonald’s price change reported after creation preserves the original
     assert.equal(result.paymentLink, undefined);
     const sent = (waiting.responses[0] as { response: { data: { orderId: string; totalMinor: number } } }).response.data;
     assert.equal(sent.orderId, originalOrder);
-    assert.equal(sent.totalMinor, 3650);
+    assert.equal(sent.totalMinor, 3890);
     assert.equal(supply.calls.filter(c => c.name === 'create-order').length, 1);
   } finally {
     await rm(directory, { recursive: true, force: true });

@@ -226,11 +226,12 @@ export const businessAgentProfiles: AgentProfile[] = [
     actions: ['ClaimMcDonaldsCoupons', 'PreviewMcDonaldsDelivery', 'SubmitMcDonaldsDelivery', 'RefreshMcDonaldsDeliveryStatus'],
     functions: [
       'readMcDonaldsCampaigns', 'listMcDonaldsAvailableCoupons', 'listMcDonaldsMyCoupons',
-      'listMcDonaldsNutritionFoods', 'listMcDonaldsDeliveryAddresses', 'listMcDonaldsMeals',
-      'readMcDonaldsMealDetail', 'readMcDonaldsDeliveryStatus', 'readMcDonaldsDelivery', 'readMcDonaldsCouponClaim',
+      'listMcDonaldsStoreCoupons', 'listMcDonaldsNutritionFoods', 'listMcDonaldsDeliveryAddresses',
+      'listMcDonaldsDeliveryStores', 'listMcDonaldsMeals', 'readMcDonaldsMealDetail',
+      'listMcDonaldsOrders', 'readMcDonaldsDeliveryStatus', 'readMcDonaldsDelivery', 'readMcDonaldsCouponClaim',
     ],
     instructions: [
-      { action: 'PreviewMcDonaldsDelivery', text: 'Read saved McDelivery addresses and menu items from the original PA before previewing. Never invent storeCode, beCode, addressId or productCode. Present the calculated total and delivery fee on the original task.' },
+      { action: 'PreviewMcDonaldsDelivery', text: 'Read saved McDelivery addresses, resolve deliverable stores with listMcDonaldsDeliveryStores, and read menu items from the original PA before previewing. Never invent storeCode, beCode, addressId or productCode. Present the calculated total, delivery fee and packing fee on the original task.' },
       { action: 'SubmitMcDonaldsDelivery', function: 'readMcDonaldsDelivery', text: 'Only submit an approved preview on the same authenticated PA task. Payment URLs stay on the PA. Recover uncertain submissions by reading the original order.' },
       { action: 'RefreshMcDonaldsDeliveryStatus', function: 'readMcDonaldsDelivery', text: 'Refresh and read the original McDelivery order under its authorized PA connection.' },
       { action: 'ClaimMcDonaldsCoupons', function: 'readMcDonaldsCouponClaim', text: 'Claiming coupons mutates the owner’s McDonald’s account and requires explicit PA confirmation.' },

@@ -110,15 +110,22 @@ export class McDonaldsPA {
           return provider.availableCoupons(signal);
         case mcdonaldsReads.listMcDonaldsMyCoupons.capability:
           return provider.myCoupons(mcdonaldsReads.listMcDonaldsMyCoupons.input.parse(request.input), signal);
+        case mcdonaldsReads.listMcDonaldsStoreCoupons.capability:
+          return provider.storeCoupons(mcdonaldsReads.listMcDonaldsStoreCoupons.input.parse(request.input), signal);
         case mcdonaldsReads.listMcDonaldsNutritionFoods.capability:
           return provider.nutritionFoods(mcdonaldsReads.listMcDonaldsNutritionFoods.input.parse(request.input), signal);
         case mcdonaldsReads.listMcDonaldsDeliveryAddresses.capability:
           mcdonaldsReads.listMcDonaldsDeliveryAddresses.input.parse(request.input);
           return provider.addresses(signal);
+        case mcdonaldsReads.listMcDonaldsDeliveryStores.capability:
+          return provider.deliveryStores(mcdonaldsReads.listMcDonaldsDeliveryStores.input.parse(request.input), signal);
         case mcdonaldsReads.listMcDonaldsMeals.capability:
           return provider.meals(mcdonaldsReads.listMcDonaldsMeals.input.parse(request.input), signal);
         case mcdonaldsReads.readMcDonaldsMealDetail.capability:
           return provider.mealDetail(mcdonaldsReads.readMcDonaldsMealDetail.input.parse(request.input), signal);
+        case mcdonaldsReads.listMcDonaldsOrders.capability:
+          mcdonaldsReads.listMcDonaldsOrders.input.parse(request.input);
+          return provider.orders(signal);
         case mcdonaldsReads.readMcDonaldsDeliveryStatus.capability:
           return provider.status(mcdonaldsReads.readMcDonaldsDeliveryStatus.input.parse(request.input).orderId, signal);
         case mcdonaldsPreviewCapability: {

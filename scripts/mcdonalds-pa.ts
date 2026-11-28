@@ -37,13 +37,14 @@ const pa = new McDonaldsPA({
     const lines = quote.items.map(item => `${item.quantity} × ${item.name}（${item.productCode}）`);
     const payable = (quote.totalMinor / 100).toFixed(2);
     const deliveryFee = (quote.deliveryFeeMinor / 100).toFixed(2);
+    const packingFee = (quote.packingFeeMinor / 100).toFixed(2);
     try {
       const answer = await terminal.question([
         '麦当劳麦乐送下单确认',
         `${quote.store.name}${quote.deliveryAddress ? ` · 配送至 ${quote.deliveryAddress}` : ` · 地址 ID ${quote.addressId}`}`,
         ...(quote.reservationDate ? [`预约送达：${quote.reservationDate}`] : []),
         ...lines,
-        `配送费 ¥${deliveryFee} · 应付 ¥${payable} · 有效至 ${new Date(expiresAt).toLocaleTimeString('zh-CN')}`,
+        `配送费 ¥${deliveryFee}${quote.packingFeeMinor ? ` · 打包费 ¥${packingFee}` : ''} · 应付 ¥${payable} · 有效至 ${new Date(expiresAt).toLocaleTimeString('zh-CN')}`,
         '确认创建此订单，请输入「确认下单」\n',
       ].join('\n'), { signal });
       return answer.trim() === '确认下单';
