@@ -62,7 +62,7 @@ export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'func
   objectTypes: [{
     apiName: fliggyHotelBookingType, displayName: 'Fliggy hotel booking',
     description: 'An exact distribution rate, purchaser approval and independently read original order state.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {},
+    primaryKey: 'id', titleProperty: 'name', bitemporal: true, interfaces: {},
     properties: {
       ...Object.fromEntries(Object.entries(storedFacts).map(([name, schema]) =>
         [name, { description: name, required: true, schema: json(schema) }])),

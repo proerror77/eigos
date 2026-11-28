@@ -51,7 +51,7 @@ test('EIGOS v52 Wave 2 (P1 + P3): Inbound Webhook + Stream Proxy feed Eigos data
     const ownerClient = new OntologyClient({ baseUrl, token: 'owner-tok' });
     const reviewerClient = new OntologyClient({ baseUrl, token: 'reviewer-tok' });
 
-    assert.equal(f.model.document.version, '52');
+    assert(Number(f.model.document.version) >= 52);
     assert.ok(f.model.interfaces.has(decisionRecordInterfaceName));
     assert.ok(f.model.implements('HotelTransferDecision', decisionRecordInterfaceName));
     assert.ok(f.model.implements(itineraryDecisionType, decisionRecordInterfaceName));

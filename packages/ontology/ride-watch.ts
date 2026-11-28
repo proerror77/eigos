@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
 
@@ -54,6 +55,7 @@ export const rideWatchFields = observation.extend({
   id: z.string(), name: z.string(),
   scheduleId: z.string().min(1), sourceAuthority: z.string().min(1),
   notifyArrival: z.boolean(), failures: z.number().int().min(0).max(3),
+  trackSeries: geotemporalSeriesRefSchema.optional(),
 });
 export const rideWatchRead = observation.extend({
   watch: ref, order: ref, revision: z.number().int().positive(),
@@ -73,8 +75,16 @@ export const rideWatchDefinition: OntologyDocument = {
     apiName: rideWatchType, displayName: 'DiDi ride tracking',
     description: 'Bounded, read-only observations of an original DiDi order.',
     primaryKey: 'id', titleProperty: 'name', interfaces: {},
-    properties: Object.fromEntries(Object.entries(rideWatchFields.shape).map(([name, schema]) =>
-      [name, { description: name, required: true, schema: json(schema) }])),
+    properties: {
+      ...Object.fromEntries(Object.entries(rideWatchFields.shape)
+        .filter(([name]) => name !== 'trackSeries')
+        .map(([name, schema]) => [name, { description: name, required: true, schema: json(schema) }])),
+      trackSeries: {
+        description: 'Independent geotemporal trajectory series reference (explicit CRS) for driver telemetry.',
+        required: false,
+        schema: geotemporalSeriesRefJsonSchema,
+      },
+    },
   }],
   linkTypes: [{
     apiName: 'RideWatchOrder', description: 'The original verified provider order for this tracking process.',

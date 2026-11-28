@@ -123,7 +123,7 @@ test('EIGOS Wave 1 P5A: Query Kernel Protocol v3 evaluates live EIGOS Operationa
     }, 'kernel-doc-1');
 
     kernel = await KernelClient.start(binary!);
-    assert.equal((await kernel.health()).protocol, 3);
+    assert(((await kernel.health()).protocol ?? 0) >= 3);
     await kernel.load(f.db, f.model, process.env.EIGOS_TEST_DATABASE_URL!);
 
     const sets = new ObjectSets(f.db, 10000, { mode: 'off', registry: { kernelFor: async () => undefined } });

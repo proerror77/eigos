@@ -1,10 +1,10 @@
 {
-  "version": "0.5.0",
-  "source": "19532ce8d8ff6618ab4507ed9455a972bd7b627a",
+  "version": "0.6.0",
+  "source": "f9910b156129d42338d7352a0390d33937c962b1",
   "artifacts": {
-    "mdn-foundry-engine-0.5.0.tgz": "e56b1a9cb59a84d239b2c6847c7c425c2e1bef000cf6680ff27f5301fb581eaf",
-    "mdn-foundry-sdk-0.5.0.tgz": "3ad79113e6f4bc8ebed9eb8ef9800e00588c27c44d0013af60166506e4548ba3",
-    "mdn-foundry-native-src-0.5.0.tar.gz": "be4fe328dd8953191741cc15a7147f2cc68ab67f65e7e97daeaee5e6064094e2"
+    "mdn-foundry-engine-0.6.0.tgz": "6e78ec6b43cfd24c7fd219f5b35855e892ea88cb550315664242544db3b1aa1d",
+    "mdn-foundry-sdk-0.6.0.tgz": "b14b3ba94ba65ee89cdf796df073052c6ee64ce14228c6155fe2a5c55038ea31",
+    "mdn-foundry-native-src-0.6.0.tar.gz": "82b2b90a964efae6c503b94500c7de98d78fc757bf5bc6a497129101ab33e262"
   },
   "repository": "proerror77/MDN-Man-Do-Nothing-Foundry"
 }

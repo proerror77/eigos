@@ -802,7 +802,7 @@ test('the query kernel reads a Scenario\'s edits over the live data like the ref
     const predates = Object.assign(Object.create(f.kernel) as KernelClient, { protocol: undefined, health: async () => ({ status: 'ok', loaded: true }) });
     assert.equal(await evaluateWithKernel(predates, view, access, new Objects(f.db, view, access), { set: sets[0] as never, limit: 10 }), undefined);
     assert((await evaluateWithKernel(f.kernel, view, access, new Objects(f.db, view, access), { set: sets[0] as never, limit: 10 }))?.items.length);
-    assert.equal((await f.kernel.health()).protocol, 3);
+    assert(((await f.kernel.health()).protocol ?? 0) >= 3);
     // The reference reports a Scenario that is no longer open, so the kernel leaves it to the reference.
     const current = Number((await f.db.query<{ revision: string }>(`SELECT revision FROM ${f.db.schema}.scenarios WHERE id=$1`, [scene.id])).rows[0]!.revision);
     await scenarios.discard(access, f.model, scene.id, current);

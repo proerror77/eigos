@@ -1,4 +1,5 @@
 import { Ontology } from '../../ontology/model.js';
+import { geopointJsonSchema, geoshapeJsonSchema } from '../../ontology/geospatial.js';
 import { commitmentState, networkContract } from '../../ontology/network-contract.js';
 import { tableCheckReservations, tableCheckReservationType } from '../../ontology/tablecheck-reservations.js';
 import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
@@ -58,7 +59,7 @@ const diningActivityFunction: OntologyDocument['functionTypes'][number] = {
 };
 /** Domain packages compose into one published authority, never independent task stores. */
 export const businessDefinition: OntologyDocument = {
-  id: ride.id, version: '52',
+  id: ride.id, version: '53',
   agentProfiles: businessAgentProfiles,
   decisionPolicies: [...(itineraryDecisionDefinition.decisionPolicies ?? [])],
   objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
@@ -289,6 +290,10 @@ const placeType = businessDefinition.objectTypes.find(type => type.apiName === '
 placeType.classificationProperty = 'locationClassification';
 placeType.properties.locationClassification = { description: 'Data classification of a private DiDi point observation',
   schema: jsonSchema(classificationSchema), required: false };
+placeType.properties.location = { description: 'Native geospatial point with explicit coordinate reference system (WGS84 or GCJ-02)',
+  schema: geopointJsonSchema, required: false };
+placeType.properties.serviceArea = { description: 'Optional native geospatial polygon/multipolygon/linestring with explicit CRS',
+  schema: geoshapeJsonSchema, required: false };
 routeType.classificationProperty = 'locationClassification';
 routeType.properties.locationClassification = { description: 'Data classification of a route using a personal place',
   schema: jsonSchema(classificationSchema), required: false };
