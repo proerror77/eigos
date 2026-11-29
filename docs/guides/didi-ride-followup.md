@@ -22,7 +22,15 @@ Action 发单前按原起终点和所选车型向滴滴重新估价。价格变�
 
 从 `DidiImmediateRide` 可以沿 `route`、`order` 和 `approval` 回查路线、原单和 PA 输入审批。Machinery 可从即时叫车日志下钻到审批和原单，再沿 `watches` 查看跟单过程。
 
-该 Action 复用原 Task、PA 请求、来源读回和外部操作回执。即时叫车不需要创建定时行程。[Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints) · [滴滴 MCP](https://mcp.didichuxing.com/api)
+### 原单核对
+
+通过 `DidiImmediateRide.state` 分别查看供应商已受理待核验的 `submitted`、结果未知的 `unknown` 和已独立回查的 `ordered`。原 Task 的终态记录执行任务的结果。司机到达与行程完成继续看 `DidiRideOrder.watches`。已接受补参或观察回复时，`ActionConfirmation` 的 `confirmed` 记录本轮输入已接收。确认叫车使用独立的 `authorization` 请求，批准摘要和有效期显示在 `approvedQuote`。
+
+`ReconcileDidiImmediateRide` 接受原叫车对象 `{ ride }` 或原任务 `{ originalTaskId }`。平台连接在实际派发前登记有截止时间的回查排程。Worker 读已保存的原回执，按其订单号回查并更新同一对象及其 Machinery 历史。后续回查沿用原任务关联和当前权限。暂时缺少可关联的订单号时，操作保持未知。
+
+个人 PA 可通过同一 Action 核对原任务，使用 `DidiPA.answer` 响应 `didi.reconcile_order`。SDK 读取同一私有目录保存的原回执，或使用原 PA 已经传回的受理凭据，再按确切编号查询。缺少受理凭据时，请在原滴滴账号人工核实。PA 核对只需要原连接上的订单查询权限。
+
+该 Action 复用原 Task、PA 请求、来源读回和外部操作回执。即时叫车使用现有 Action 和回查排程。[Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints) · [滴滴 MCP](https://mcp.didichuxing.com/api)
 
 ## 取消已发订单
 
@@ -55,9 +63,9 @@ Worker 校验调用者、原任务、方法、输入摘要、结果摘要、类�
 
 1. 用户明确要求即时叫车时，原 PA 调用 `ImmediateRideBooking.book` 或 `bookWithEndpoints`。任务先发出 `didi.authorize` 请求。PA 已接通个人滴滴 MCP 时，确认所需工具并回传该连接的随机引用。缺连接时，PA 展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)，保留原请求。用户在滴滴开通 Key 并存在 PA 私有配置里，回到原对话后由 PA 通过 `respond_to_task` 继续。
 2. 同一个连接用于解析地址和询价。PA 展示起终点、车型、价格和有效期，用户确认一项后才应答 `ride.confirm_immediate_order`。
-3. Worker 记录唯一发单请求后发出 `didi.place_order`。PA 执行器重查原任务，以同一连接验价并使用新报价的 traceId。若车型和价格仍匹配，才从 PA 调用滴滴发单。PA 在私有目录持久化派发与回执。无法确定是否发单时保留未知状态，避免重复叫车。
-4. PA 通过同一个 `respond_to_task` 返回下单回执和单独查询到的原订单状态。EIGOS 将准确订单号、状态和证据 `pa_reported` 写入原任务和本体。收到确认号但是原单读回未完成时，结果显示 `submitted`。
+3. Worker 记录唯一发单请求后发出带 `dispatchProtocol: "server-claim-v1"` 的 `didi.place_order`。PA 用原连接重新验价。车型和价格仍匹配时，PA 在调用滴滴前通过 `claim_task_dispatch` 或 `POST /tasks/:id/pa-dispatch-claim` 领取派发权。EIGOS 复核原任务、发布版本、原 PA 身份、当前权限和报价有效期，只向一个执行器返回 `dispatchToken`。PA 在私有目录持久化原单回执及回传凭据。领取后出现断线或结果不明时，只核对原操作。
+4. 持有派发权的 PA 通过 `respond_to_task` 返回下单回执、单独查询到的原订单状态及外层 `dispatchToken`。EIGOS 将准确订单号、状态和证据 `pa_reported` 写入原任务和本体。收到确认号但是原单读回未完成时，结果显示 `submitted`。
 
 生产开通需要 Gateway 和 Worker 同时设置 `EIGOS_DIDI_PA_ORDERS_ENABLED=true`。对单个已开通账号运行 `npm run account -- grant-didi-pa-orders <owner|email>`，为其安装滴滴交易授权。原 PA 使用该用户自己的滴滴连接和发单权限。已有全组授权命令适用于获准的整个测试批次。原任务之外的主动跟单、取消和付款使用各自的授权。
 
-PA 主机可以接入 `DidiPA` SDK，复用发起任务时的 EIGOS 客户端。对支持 HTTP 的 PA，构建后可运行 `node dist/scripts/didi-pa.js <taskId>`。用 PA 主机的私有配置提供 `EIGOS_PA_URL`、原 EIGOS 客户端的 `EIGOS_PA_TOKEN`、个人滴滴 Key 文件路径 `EIGOS_PA_DIDI_KEY_FILE`、稳定私有目录 `EIGOS_PA_DIDI_DIRECTORY` 和 64 位十六进制本地连接标识 `EIGOS_PA_DIDI_CONNECTION`。原 PA 自己处理用户确认。只对收到用户确认后生成的 `didi.place_order` 请求使用 `--dispatch-approved-order`。同一 PA 安装应使用同一个目录保存派发记录。
+PA 主机可以接入 `DidiPA` SDK，复用发起任务时的 EIGOS 客户端。对支持 HTTP 的 PA，构建后可运行 `node dist/scripts/didi-pa.js <taskId>`。用 PA 主机的私有配置提供 `EIGOS_PA_URL`、原 EIGOS 客户端的 `EIGOS_PA_TOKEN`、个人滴滴 Key 文件路径 `EIGOS_PA_DIDI_KEY_FILE`、稳定私有目录 `EIGOS_PA_DIDI_DIRECTORY` 和 64 位十六进制本地连接标识 `EIGOS_PA_DIDI_CONNECTION`。原 PA 自己处理用户确认。只对收到用户确认后生成的 `didi.place_order` 请求使用 `--dispatch-approved-order`。PA 在升级前后的同一安装内继续复用私有目录，以便恢复已保存的回执。切换发布版本前先处理旧的在途任务。新 SDK 对旧派发待办只恢复已保存的回执。带 `server-claim-v1` 的待办需要新版 SDK。

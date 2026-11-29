@@ -1,22 +1,26 @@
-import { deliveryAddressNames, deliveryAddressType } from './delivery-addresses.js';
+import {
+  deliveryAddressNames, deliveryAddressType, localDeliverySearchAddressLink, personalDeliveryAddressLink,
+} from './delivery-addresses.js';
 import { personalPlaceType, savePersonalPlace } from './personal-places.js';
-import { localDeliveryProviders } from './local-delivery.js';
-import { deliveryTradeServices } from './local-delivery-trade.js';
+import {
+  localDeliveryAddressedSearchAction, localDeliveryAddressedSearchRead, localDeliveryInquiryInterface,
+  localDeliveryProviders, localDeliverySearchAction, localDeliverySearchRead, localDeliverySearchType,
+} from './local-delivery.js';
+import {
+  deliveryTradeServices, localDeliveryCartChangeType, localDeliveryCartCheckoutLink,
+  localDeliveryCartEditingInterface, localDeliveryCheckoutOrderLink, localDeliveryCheckoutType,
+  localDeliveryOrderType, localDeliveryOrderingInterface, localDeliverySearchCartLink,
+  localDeliveryTradeActions, localDeliveryTradeReads,
+} from './local-delivery-trade.js';
 import { bookWithEndpoints, estimateWithEndpoints, immediateRideRouteLink } from './didi-ride-endpoints.js';
-import { bookImmediateRideAction, immediateRideInterface, immediateRideType } from './didi-immediate-ride.js';
+import { bookImmediateRideAction, immediateRideInterface, immediateRideType, reconcileImmediateRideAction } from './didi-immediate-ride.js';
 import { amapRide } from './amap-ride.js';
-import { amapObservations } from './amap-observations.js';
+import {
+  amapDrivingEstimateType, amapObservations, amapPointType, observeAmapDrivingAction,
+} from './amap-observations.js';
 import type { OntologyDocument } from './schema.js';
 
-export const sandboxAgentCapability = { kind: 'agent-capability', name: 'sandbox' } as const;
-
-// Releases before the capability tag use these same published API names.
-export const historicalAgentSandboxResources = {
-  actions: ['CreateStripeSandboxOrder', 'RecoverStripeSandboxOrder', 'PrepareStripeLinkPayment',
-    'HandoffStripeLinkPayment', 'RefreshStripeLinkPayment', 'PrepareDiningTestReservation',
-    'PrepareDiningMiniProgramTestReservation', 'SubmitDiningTestReservation', 'RefreshDiningTestReservation'],
-  objects: ['StripeSandboxOrder', 'StripeLinkPayment', 'DiningReservation'],
-};
+export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
 export type AgentProfile = NonNullable<OntologyDocument['agentProfiles']>[number];
 
 /** Tool discovery profiles shipped in the EIGOS definition. Terms only preload definitions. */
@@ -25,9 +29,9 @@ export const businessAgentProfiles: AgentProfile[] = [
     apiName: 'AmapTransport',
     terms: ['高德路线', '公交', '地铁', '骑行', '测距', '距离测量', '路况', '地理编码', '地址转坐标',
       'cycling route', 'transit route', 'traffic conditions', 'measure distance', 'geocode'],
-    objects: Object.values(amapObservations).map(item => item.type),
-    interfaces: Object.values(amapObservations).map(item => item.iface),
-    actions: Object.values(amapObservations).map(item => item.action),
+    objects: [...Object.values(amapObservations).map(item => item.type), amapPointType, amapDrivingEstimateType],
+    interfaces: [...Object.values(amapObservations).map(item => item.iface), 'Location', 'DrivingEstimate'],
+    actions: [...Object.values(amapObservations).map(item => item.action), observeAmapDrivingAction],
     functions: ['readAmapObservation'],
     instructions: [
       { action: 'ResolveAmapAddress', function: 'readAmapObservation',
@@ -38,6 +42,8 @@ export const businessAgentProfiles: AgentProfile[] = [
         text: 'Use MapDistanceMeasurement.measure for multiple origin points and one chosen destination. Report the requested distance mode.' },
       { action: 'InspectAmapTraffic', function: 'readAmapObservation',
         text: 'Use MapTrafficInspection.inspect for a known geographic rectangle. Preserve the observation time and unknown traffic status.' },
+      { action: observeAmapDrivingAction, function: 'readAmapObservation',
+        text: 'Use DrivingEstimate.observe on AmapDrivingEstimate for driving duration and distance between verified Location endpoints with explicit GCJ-02 or WGS-84 coordinates.' },
     ],
   },
   {
@@ -45,7 +51,7 @@ export const businessAgentProfiles: AgentProfile[] = [
     terms: ['高德打车', '高德叫车', '高德车费', '高德估价', 'amap ride', 'amap taxi', 'gaode taxi'],
     objects: [amapRide.object], interfaces: [amapRide.interface], actions: [amapRide.action], functions: [amapRide.read],
     instructions: [{ action: amapRide.action, function: amapRide.read, text:
-      'When the user requests an Amap fare or wants to see Amap options, use complete_with_action with AmapRideInquiry.estimate on AmapRidePlan and readAmapRideEstimate (resultParameter: plan). Pass both named places and their full administrative city names. For place_required, show the candidates and request a specific address before asking Amap again. Report observed fare ranges and their source time. This Action only quotes and never places an order.' }],
+      'When the user requests an Amap fare or wants to see Amap options, use complete_with_action with RidePlanInquiry.estimate on AmapRidePlan and readAmapRideEstimate (resultParameter: plan). Pass both named places and their full administrative city names. For place_required, show the candidates and request a specific address before asking Amap again. Report observed fare ranges and their source time. This Action only quotes and never places an order.' }],
   },
   {
     apiName: 'RideQuote',
@@ -84,9 +90,11 @@ export const businessAgentProfiles: AgentProfile[] = [
     terms: ['取消滴滴', '取消订单', '取消打车', '取消叫车', '滴滴订单', '滴滴司机', 'cancel ride', 'cancel taxi', 'didi order'],
     objects: ['DidiRideOrder', 'DidiRideWatch', 'EventTrip', immediateRideType],
     interfaces: ['RideOrder', 'CancelableRideOrder'],
-    actions: ['CancelDidiRideOrder', 'RefreshDidiRideOrder', 'StartDidiRideWatch', 'StopDidiRideWatch'],
-    functions: ['readDidiRideOrder', 'readDidiRideWatch', 'readDidiDriverPosition'],
+    actions: [reconcileImmediateRideAction, 'CancelDidiRideOrder', 'RefreshDidiRideOrder', 'StartDidiRideWatch', 'StopDidiRideWatch'],
+    functions: ['readDidiImmediateRide', 'readDidiRideOrder', 'readDidiRideWatch', 'readDidiDriverPosition'],
     instructions: [
+      { action: reconcileImmediateRideAction, function: 'readDidiImmediateRide',
+        text: 'For an immediate booking marked submitted or unknown, read the original ride and apply ReconcileDidiImmediateRide with that ride reference, then readDidiImmediateRide (resultParameter: ride). Report unknown if the original order cannot be identified.' },
       { function: 'readDidiRideWatch', text: 'For pickup and journey progress follow the original DidiRideOrder.watches link and read the matching watch. Report its observedAt and reason. Stopped or expired tracking does not establish ride completion or settlement.' },
       { action: 'CancelDidiRideOrder', function: 'readDidiRideOrder', text: 'Identify the exact linked original DiDi order. Cancellation is submitted directly by the authenticated PA through CancelableRideOrder.cancel with confirmCancellation=true after user approval. Read the original cancellation outcome before reporting success. An unresolved attempt permits readback only.' },
     ],
@@ -173,31 +181,45 @@ export const businessAgentProfiles: AgentProfile[] = [
     ],
   },
   ...localDeliveryProviders.map(provider => {
-    const service = deliveryTradeServices[provider], { search, names, read } = service;
+    const service = deliveryTradeServices[provider], { read } = service;
     const taobao = provider === 'TaobaoInstantDelivery', address = deliveryAddressNames(provider);
     return {
       apiName: provider,
       terms: taobao ? ['淘宝闪购', '闪购', '淘宝外卖', 'taobao instant delivery'] : ['盒马', '盒马鲜生', 'hema', 'freshippo'],
-      objects: [search.object, service.cartChangeType, service.checkoutType, service.orderType, deliveryAddressType, personalPlaceType],
-      interfaces: [search.inquiry, service.cartContract, service.orderContract],
-      actions: [search.action, address.search, address.bind, names.change, names.preview, names.submit, names.preparePayment, names.refresh,
-        names.stopObservation, taobao ? names.pay : names.selectWindow],
-      links: [service.searchCartLink, service.cartCheckoutLink, service.checkoutOrderLink, address.searchLink, address.personalLink],
-      functions: [search.read, address.readSearch, address.list, ...Object.values(read)],
+      objects: [
+        localDeliverySearchType, localDeliveryCartChangeType, localDeliveryCheckoutType, localDeliveryOrderType,
+        deliveryAddressType, personalPlaceType,
+      ],
+      interfaces: [localDeliveryInquiryInterface, localDeliveryCartEditingInterface, localDeliveryOrderingInterface],
+      actions: [
+        localDeliverySearchAction, localDeliveryAddressedSearchAction, address.bind,
+        localDeliveryTradeActions.change, localDeliveryTradeActions.preview, localDeliveryTradeActions.submit,
+        localDeliveryTradeActions.preparePayment, localDeliveryTradeActions.refresh,
+        localDeliveryTradeActions.stopObservation,
+        taobao ? localDeliveryTradeActions.pay : localDeliveryTradeActions.selectWindow,
+      ],
+      links: [
+        localDeliverySearchCartLink, localDeliveryCartCheckoutLink, localDeliveryCheckoutOrderLink,
+        localDeliverySearchAddressLink, personalDeliveryAddressLink,
+      ],
+      functions: [
+        localDeliverySearchRead, localDeliveryAddressedSearchRead, address.list,
+        localDeliveryTradeReads.cartChange, localDeliveryTradeReads.checkout, ...Object.values(read),
+      ],
       instructions: [
-        { action: address.search, function: address.readSearch, text:
-          'Use complete_with_action with ' + search.inquiry + '.searchAt and ' + address.readSearch + ' (resultParameter: search). For delivery to home or work, query PersonalPlace by role with select [id, name, role] and supply destination source personal with its reference. Use source selected only when the account’s selected address is appropriate for the request. For a request to deliver to the user here, ask them to confirm the actual delivery address in the supplier account before using the selected address. An unlinked or changed address requires review. Preserve the resulting deliveryAddress reference and original search for later operations.' },
+        { action: localDeliveryAddressedSearchAction, function: localDeliveryAddressedSearchRead, text:
+          'Use complete_with_action with ' + localDeliveryInquiryInterface + '.searchAt on ' + localDeliverySearchType + ' (provider: ' + provider + ') and ' + localDeliveryAddressedSearchRead + ' (resultParameter: search). For delivery to home or work, query PersonalPlace by role with select [id, name, role] and supply destination source personal with its reference. Use source selected only when the account’s selected address is appropriate for the request. For a request to deliver to the user here, ask them to confirm the actual delivery address in the supplier account before using the selected address. An unlinked or changed address requires review. Preserve the resulting deliveryAddress reference and original search for later operations.' },
         { action: address.bind, function: address.list, text:
           'Read this supplier account’s delivery addresses. Bind an address to a PersonalPlace only after the user reviews and confirms that exact address and role. Use its addressKey and the current PersonalPlace revision.' },
-        { action: search.action, function: search.read, text: taobao
-          ? 'For an account-selected legacy search, use the Taobao Instant Delivery account for dishes, nearby stores or menus. A Hema merchant returned by this source is a Taobao Instant Delivery observation.'
-          : 'For an account-selected legacy search, use the direct Hema account and its selected delivery groups. Report listed prices, checked SKU stock, unknown quantities and verification requirements.' },
-        { action: names.submit, function: read.checkout,
-          text: 'Use ' + service.cartContract + '.change and ' + service.orderContract +
-            '.submit with complete_with_action. Pass the original search reference when changing the cart. Preserve the original checkout and PA approval from this service.' },
+        { action: localDeliverySearchAction, function: localDeliverySearchRead, text: taobao
+          ? 'For an account-selected legacy search, use provider TaobaoInstantDelivery for dishes, nearby stores or menus. A Hema merchant returned by this source is a Taobao Instant Delivery observation.'
+          : 'For an account-selected legacy search, use provider Hema for the direct Hema account and its selected delivery groups. Report listed prices, checked SKU stock, unknown quantities and verification requirements.' },
+        { action: localDeliveryTradeActions.submit, function: localDeliveryTradeReads.checkout,
+          text: 'Use ' + localDeliveryCartEditingInterface + '.change on ' + localDeliveryCartChangeType + ' and ' + localDeliveryOrderingInterface +
+            '.submit on ' + localDeliveryCheckoutType + ' with complete_with_action. Pass the original search reference when changing the cart. Preserve the original checkout and PA approval from this provider.' },
         taobao
-          ? { action: names.pay, text: 'Obtain separate approval for the original Taobao Instant Delivery amount, then refresh its independent payment state.' }
-          : { action: names.preparePayment, text: 'Hand off only the original Hema order to the Hema official app for payment.' },
+          ? { action: localDeliveryTradeActions.pay, text: 'Use LocalDeliveryOrdering.pay to obtain separate approval for the original Taobao Instant Delivery amount, then refresh its independent payment state.' }
+          : { action: localDeliveryTradeActions.preparePayment, text: 'Use LocalDeliveryOrdering.selectWindow when a Hema delivery window is required, and hand off only the original Hema order to the Hema official app for payment.' },
       ],
     };
   }),
@@ -230,6 +252,25 @@ export const businessAgentProfiles: AgentProfile[] = [
       { action: 'PreviewLuckinPickup', text: 'For explicitly requested pickup terms, have the original PA confirm the store, exact SKUs and quantities. Present the preview in the original task and preserve its confirmation and supplier receipt.' },
       { action: 'RefreshLuckinPickupStatus', function: 'readLuckinPickup', text: 'For pickup follow-up, refresh and read the original pickup order under its authorized PA connection.' },
       { action: 'SubmitLuckinPickup', text: 'Recover an uncertain submission by reading the original order. Report payment only when the provider confirms it.' },
+    ],
+  },
+  {
+    apiName: 'McDonalds',
+    terms: ['麦当劳', '麦乐送', '金拱门', '麦麦省', '巨无霸', '麦辣鸡腿堡', '麦旋风', '薯条',
+      'mcdonalds', 'mcdonald', 'mcdelivery', 'big mac'],
+    objects: ['McDonaldsDeliveryOrder', 'McDonaldsStore', 'McDonaldsCouponClaim'],
+    actions: ['ClaimMcDonaldsCoupons', 'PreviewMcDonaldsDelivery', 'SubmitMcDonaldsDelivery', 'RefreshMcDonaldsDeliveryStatus'],
+    functions: [
+      'readMcDonaldsCampaigns', 'listMcDonaldsAvailableCoupons', 'listMcDonaldsMyCoupons',
+      'listMcDonaldsStoreCoupons', 'listMcDonaldsNutritionFoods', 'listMcDonaldsDeliveryAddresses',
+      'listMcDonaldsDeliveryStores', 'listMcDonaldsMeals', 'readMcDonaldsMealDetail',
+      'listMcDonaldsOrders', 'readMcDonaldsDeliveryStatus', 'readMcDonaldsDelivery', 'readMcDonaldsCouponClaim',
+    ],
+    instructions: [
+      { action: 'PreviewMcDonaldsDelivery', text: 'Read saved McDelivery addresses, resolve deliverable stores with listMcDonaldsDeliveryStores, and read menu items from the original PA before previewing. Never invent storeCode, beCode, addressId or productCode. Present the calculated total, delivery fee and packing fee on the original task.' },
+      { action: 'SubmitMcDonaldsDelivery', function: 'readMcDonaldsDelivery', text: 'Only submit an approved preview on the same authenticated PA task. Payment URLs stay on the PA. Recover uncertain submissions by reading the original order.' },
+      { action: 'RefreshMcDonaldsDeliveryStatus', function: 'readMcDonaldsDelivery', text: 'Refresh and read the original McDelivery order under its authorized PA connection.' },
+      { action: 'ClaimMcDonaldsCoupons', function: 'readMcDonaldsCouponClaim', text: 'Claiming coupons mutates the owner’s McDonald’s account and requires explicit PA confirmation.' },
     ],
   },
   {

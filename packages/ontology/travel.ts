@@ -1,6 +1,18 @@
 import { z } from 'zod';
+import {
+  currencyCode,
+  defineLink,
+  defineObject,
+  defineProperties,
+  evidenceOf,
+  identityMap,
+  isoTimestamp as time,
+  jsonSchema as json,
+  serviceEvidence as evidence,
+  sha256Digest,
+  shortText,
+} from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
-import { json, time, shortText, evidence } from './service-contracts.js';
 
 export const driveInput = z.strictObject({ origin: ref, destination: ref });
 export const tripInput = z.strictObject({
@@ -13,7 +25,7 @@ export const tripInput = z.strictObject({
 });
 export const tripRef = z.strictObject({ trip: ref });
 export const didiOrderRef = z.strictObject({ order: ref });
-export const didiOrderEvidence = z.enum(['live', 'provider_mock', 'synthetic', 'pa_reported']);
+export const didiOrderEvidence = evidenceOf(['live', 'provider_mock', 'synthetic', 'pa_reported']);
 export const cancelRideInput = didiOrderRef.extend({
   confirmCancellation: z.literal(true),
   reason: z.string().trim().min(1).max(500).optional(),
@@ -36,7 +48,7 @@ export const didiOrderRead = z.strictObject({
 export const permitSchema = z.strictObject({
   category: shortText,
   maxEstimateMinor: z.string().regex(/^(0|[1-9]\d{0,11})$/),
-  currency: z.string().regex(/^[A-Z]{3}$/),
+  currency: currencyCode,
   earliestCall: time,
   latestCall: time,
   acceptVariableFinalFare: z.literal(true),
@@ -61,33 +73,13 @@ export const registrationReply = z.discriminatedUnion('status', [
     amountMinor: z.literal('0'),
     independentRead: z.literal(true),
     observedAt: time,
-    proofDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    proofDigest: sha256Digest,
   }),
   z.strictObject({ status: z.enum(['unsupported', 'unavailable', 'denied', 'unknown']), reason: shortText }),
 ]);
-const props = (shape: Record<string, z.ZodType>) =>
-  Object.fromEntries(
-    Object.entries(shape).map(([name, schema]) => [
-      name,
-      { description: name, schema: json(schema), required: !schema.isOptional() },
-    ]),
-  );
 const base = { id: z.string(), name: z.string() };
-const object = (apiName: string, shape: Record<string, z.ZodType>, description: string) => ({
-  apiName,
-  displayName: apiName,
-  description,
-  primaryKey: 'id',
-  titleProperty: 'name',
-  properties: props({ ...base, ...shape }),
-  interfaces: {},
-});
-const link = (apiName: string, from: string, name: string, to: string, reverse: string, many = false) => ({
-  apiName,
-  description: apiName,
-  from: { type: from, name, cardinality: many ? ('many' as const) : ('one' as const) },
-  to: { type: to, name: reverse, cardinality: 'many' as const },
-});
+const object = (apiName: string, shape: Record<string, z.ZodType>, description: string) =>
+  defineObject({ apiName, description, shape: { ...base, ...shape } });
 const functions = [
   ['observeDidiDrivingTime', driveInput, 'Read current DiDi driving duration for provider-resolved endpoints.', 'Didi'],
   ['planEventTrip', tripInput, 'Reserve travel and attendance time in a scenario using a fresh driving observation.'],
@@ -171,8 +163,6 @@ export const travelDefinition: OntologyDocument = {
         eventBindingId: z.string(),
         sourceAuthority: z.string(),
         venueAddress: z.string(),
-        hotelBooking: ref.optional(),
-        pendingHotelDependencyReview: ref.nullable().optional(),
         nextCheckAt: time.nullable(),
       },
       'A plan linking an event, calendar allocation, travel estimate and authorized timed ride.',
@@ -206,7 +196,7 @@ export const travelDefinition: OntologyDocument = {
         observedAt: time,
         contentDigest: z.string(),
         bindingId: z.string(),
-        sourceAuthority: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        sourceAuthority: sha256Digest.optional(),
         cancellationReceipt: rideCancellationReceipt.optional(),
       },
       'The exact original ride order and latest independent status report. Creation does not mean arrival or completion.',
@@ -216,7 +206,7 @@ export const travelDefinition: OntologyDocument = {
     {
       apiName: 'AttendableEvent',
       description: 'An event that can be selected for participant registration and travel planning.',
-      properties: props({
+      properties: defineProperties({
         name: z.string(),
         start: time,
         end: time,
@@ -242,7 +232,7 @@ export const travelDefinition: OntologyDocument = {
     {
       apiName: 'DrivingEstimate',
       description: 'Provider-neutral road travel duration and endpoints; choose a concrete routing implementation.',
-      properties: props({
+      properties: defineProperties({
         name: z.string(),
         durationSeconds: z.number().int(),
         distanceMeters: z.number().int(),
@@ -266,7 +256,7 @@ export const travelDefinition: OntologyDocument = {
     {
       apiName: 'RideOrder',
       description: 'Original ride order identity and observed status, independent of supplier.',
-      properties: props({
+      properties: defineProperties({
         name: z.string(),
         orderId: z.string(),
         status: z.string(),
@@ -281,15 +271,15 @@ export const travelDefinition: OntologyDocument = {
     },
   ],
   linkTypes: [
-    link('DrivingOrigin', 'DidiDrivingEstimate', 'origin', 'Place', 'drivingOrigins'),
-    link('DrivingDestination', 'DidiDrivingEstimate', 'destination', 'Place', 'drivingDestinations'),
-    link('TripEvent', 'EventTrip', 'event', 'LumaEvent', 'trips'),
-    link('TripPlan', 'EventTrip', 'plan', 'SchedulePlan', 'trips'),
-    link('TripTravel', 'EventTrip', 'travel', 'DidiDrivingEstimate', 'trips'),
-    link('TripActivities', 'EventTrip', 'activities', 'ScheduledActivity', 'trip', true),
-    link('RegistrationEvent', 'EventRegistration', 'event', 'LumaEvent', 'registrations'),
-    link('TripRegistration', 'EventTrip', 'registration', 'EventRegistration', 'trips'),
-    link('TripOrder', 'EventTrip', 'order', 'DidiRideOrder', 'trips'),
+    defineLink({ apiName: 'DrivingOrigin', from: { type: 'DidiDrivingEstimate', name: 'origin' }, to: { type: 'Place', name: 'drivingOrigins' } }),
+    defineLink({ apiName: 'DrivingDestination', from: { type: 'DidiDrivingEstimate', name: 'destination' }, to: { type: 'Place', name: 'drivingDestinations' } }),
+    defineLink({ apiName: 'TripEvent', from: { type: 'EventTrip', name: 'event' }, to: { type: 'LumaEvent', name: 'trips' } }),
+    defineLink({ apiName: 'TripPlan', from: { type: 'EventTrip', name: 'plan' }, to: { type: 'SchedulePlan', name: 'trips' } }),
+    defineLink({ apiName: 'TripTravel', from: { type: 'EventTrip', name: 'travel' }, to: { type: 'DidiDrivingEstimate', name: 'trips' } }),
+    defineLink({ apiName: 'TripActivities', from: { type: 'EventTrip', name: 'activities', cardinality: 'many' }, to: { type: 'ScheduledActivity', name: 'trip', cardinality: 'one' } }),
+    defineLink({ apiName: 'RegistrationEvent', from: { type: 'EventRegistration', name: 'event' }, to: { type: 'LumaEvent', name: 'registrations' } }),
+    defineLink({ apiName: 'TripRegistration', from: { type: 'EventTrip', name: 'registration' }, to: { type: 'EventRegistration', name: 'trips' } }),
+    defineLink({ apiName: 'TripOrder', from: { type: 'EventTrip', name: 'order' }, to: { type: 'DidiRideOrder', name: 'trips' } }),
   ],
   functionTypes: [
     ...functions.map(([apiName, input, description, source]) => ({
@@ -322,7 +312,7 @@ export const travelDefinition: OntologyDocument = {
   actionTypes: functions.map(([name, input, description]) => {
     const objectParameters: Record<string, string> =
       name === 'observeDidiDrivingTime'
-        ? { origin: 'Place', destination: 'Place' }
+        ? { origin: 'Location', destination: 'Location' }
         : name === 'planEventTrip'
           ? { plan: 'SchedulePlan', event: 'AttendableEvent', travel: 'DrivingEstimate' }
           : name === 'prepareEventRegistration'
@@ -342,26 +332,18 @@ export const travelDefinition: OntologyDocument = {
   dataSources: [],
 };
 travelDefinition.objectTypes.find((type) => type.apiName === 'DidiDrivingEstimate')!.interfaces.DrivingEstimate = {
-  properties: Object.fromEntries(
-    ['name', 'durationSeconds', 'distanceMeters', 'observedAt', 'expiresAt', 'evidence'].map((n) => [n, n]),
-  ),
+  properties: identityMap(['name', 'durationSeconds', 'distanceMeters', 'observedAt', 'expiresAt', 'evidence']),
   links: { origin: 'origin', destination: 'destination' },
   actions: {
     observe: { action: 'ObserveDidiDrivingTime', parameters: { origin: 'origin', destination: 'destination' } },
   },
 };
-travelDefinition.objectTypes.find((type) => type.apiName === 'DidiRideOrder')!.interfaces.RideOrder = {
-  properties: Object.fromEntries(
-    ['name', 'orderId', 'status', 'state', 'observedAt', 'independentRead', 'evidence'].map((n) => [n, n]),
-  ),
-  links: {},
-  actions: {},
-};
 
 const didiRideOrder = travelDefinition.objectTypes.find(type => type.apiName === 'DidiRideOrder')!;
-const rideOrderInterface = travelDefinition.interfaceTypes.find(type => type.apiName === 'RideOrder')!;
+// CancelableRideOrder extends RideOrder; compileTypes() derives DidiRideOrder.interfaces.RideOrder automatically.
 didiRideOrder.interfaces.CancelableRideOrder = {
-  ...structuredClone(didiRideOrder.interfaces.RideOrder!),
+  properties: identityMap(['name', 'orderId', 'status', 'state', 'observedAt', 'independentRead', 'evidence']),
+  links: {},
   actions: {
     cancel: { action: 'CancelDidiRideOrder', parameters: {
       order: 'order', confirmCancellation: 'confirmCancellation', reason: 'reason',
@@ -383,9 +365,12 @@ const cancelDidiRideOrder = {
 };
 export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'functionTypes' | 'actionTypes'> = {
   interfaceTypes: [{
-    ...structuredClone(rideOrderInterface),
     apiName: 'CancelableRideOrder',
+    extends: ['RideOrder'],
     description: 'Original ride order that the PA can explicitly ask its supplier to cancel.',
+    properties: {},
+    optionalProperties: [],
+    links: {},
     actions: {
       cancel: { parameters: json(cancelRideInput), objectParameters: { order: 'CancelableRideOrder' }, required: true },
     },

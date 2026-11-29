@@ -4,7 +4,7 @@ import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
 
 export const amapRide = {
-  source: 'AmapRide', object: 'AmapRidePlan', interface: 'AmapRideInquiry',
+  source: 'AmapRide', object: 'AmapRidePlan', interface: 'RidePlanInquiry',
   action: 'EstimateAmapRide', prepare: 'prepareAmapRideEstimate', read: 'readAmapRideEstimate',
 } as const;
 

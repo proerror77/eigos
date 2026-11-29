@@ -1,6 +1,6 @@
 import { z } from 'zod';
+import { isoTimestamp as time, jsonSchema as json } from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
 import { coordinates } from './location.js';
 
 export const didiAppLinkInput = z.strictObject({ request: ref, estimate: ref.optional() });

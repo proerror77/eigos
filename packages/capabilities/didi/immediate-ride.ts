@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { Conflict, NotFound, digest } from '../../core/identity.js';
+import { Conflict, NotFound, SourceReadFailure, digest } from '../../core/identity.js';
 import {
   bookImmediateRideAction, immediateApprovalLink, immediateFare, immediateOrderLink, immediateRideApprovalCapability, immediateRideConfirmation,
-  immediateRideRecord, immediateRideRef, immediateRideTerms, immediateRideType,
+  immediateRideApproval, immediateRideRecord, immediateRideRef, immediateRideTerms, immediateRideType, reconcileImmediateRideAction, reconcileImmediateRideFunction, reconcileImmediateRideInput,
 } from '../../ontology/didi-immediate-ride.js';
 import { bookWithEndpoints, bookWithEndpointsFunction, immediateRideRouteLink, resolvedRideEndpoints,
   type ResolvedRideEndpoints } from '../../ontology/didi-ride-endpoints.js';
@@ -11,10 +11,11 @@ import { privateLocation } from '../../ontology/personal-places.js';
 import { json } from '../../ontology/service-contracts.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import { actionConfirmationRef } from '../../runtime/action-confirmation.js';
-import { ActionPARequestRequired, PARequestRequired } from '../../runtime/clarification.js';
 import type { Database } from '../../runtime/database.js';
 import { ExternalOperations, UnknownExternalOperation } from '../../runtime/external-operations.js';
 import type { Functions, FunctionContext, FunctionHandler } from '../../runtime/functions.js';
+import { OrderObservation } from '../../runtime/order-observation.js';
+import { PermissionDenied } from '../../runtime/access.js';
 import { Objects } from '../../runtime/objects.js';
 import { PARequests } from '../../runtime/pa.js';
 import type { Sources } from '../../runtime/sources.js';
@@ -22,7 +23,7 @@ import type { DidiSource, SourceResolver, SourceResult } from './functions.js';
 import { prepareRideInquiry } from './inquiry.js';
 import { rideOrderSchema, type RideOrder } from './operations.js';
 import { authorizeDidiPA, didiPAConnection } from './pa-read.js';
-import { completeDidiPAOrder, didiPAOrderInput, didiPAOrderInstruction, didiPAOrderTools, savedDidiPAOrder, type DidiPAOrderInput } from './pa-order.js';
+import { completeDidiPAOrder, didiPAOrderInput, didiPAOrderInstruction, didiPAOrderTools, reconcileDidiPAOrder, savedDidiPAOrder, type DidiPAOrderInput } from './pa-order.js';
 
 const offerLifetime = 300_000;
 const coordinates = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) });
@@ -30,9 +31,10 @@ const dispatchReceipt = z.strictObject({
   bindingId: z.string(), sourceAuthority: immediateRideRecord.shape.sourceAuthority.unwrap(),
   pickup: immediateRideTerms.shape.pickup, destination: immediateRideTerms.shape.destination,
   fare: immediateFare, order: rideOrderSchema, endpoints: resolvedRideEndpoints.optional(),
+  approvedQuote: immediateRideApproval.optional(),
 });
 type DispatchReceipt = z.infer<typeof dispatchReceipt>;
-type Fields = Pick<z.infer<typeof immediateRideRecord>, 'pickup' | 'destination' | 'state' | 'selectedFare' | 'updatedEstimateMinor' | 'sourceAuthority'>;
+type Fields = Pick<z.infer<typeof immediateRideRecord>, 'pickup' | 'destination' | 'state' | 'selectedFare' | 'updatedEstimateMinor' | 'sourceAuthority' | 'approvedQuote'>;
 type Reader = FunctionContext['objects'];
 const presentLocation = (row: ObjectData) => immediateRideTerms.shape.pickup.parse({
   name: row.properties.name, address: row.properties.address, city: row.properties.city,
@@ -55,38 +57,36 @@ async function readRide(objects: Reader, ride: ObjectRef) {
 }
 
 async function requestApproval(
-  context: FunctionContext, terms: z.infer<typeof immediateRideTerms>, quote: SourceResult, sourceAuthority: string,
+  context: FunctionContext, terms: z.infer<typeof immediateRideTerms>, quote: SourceResult, sourceAuthority: string, endpoints: ResolvedRideEndpoints,
 ) {
   const { task, tasks } = interactiveTask(context);
-  const quoteDigest = digest([task.id, terms, quote.receipt.inputDigest, quote.receipt.resultDigest, sourceAuthority]);
-  try {
-    const raw = await new PARequests(tasks).request(task, quoteDigest, immediateRideApprovalCapability, {
+  const quoteDigest = digest([task.id, context.operationId, terms, endpoints, quote.receipt.inputDigest, quote.receipt.resultDigest, sourceAuthority]);
+  const raw = await new PARequests(tasks).requestActionInput(task, context.operationId!, quoteDigest,
+    immediateRideApprovalCapability, 'authorization', {
       ...terms, quoteDigest, evidence: quote.evidence,
       message: '请向用户展示起终点、车型和人民币预估价。收到用户对车型和预估价的明确确认后再回传。实际车费可能随行程变化。',
     }, json(immediateRideConfirmation));
-    const approval = immediateRideConfirmation.parse(raw);
-    if (approval.quoteDigest !== quoteDigest) throw new Conflict('Confirmation does not match the original ride quote');
-    if (approval.decision === 'cancel') return null;
-    const fare = terms.fares.find(item => item.category === approval.category &&
-      item.amountMinor === approval.amountMinor && item.currency === approval.currency);
-    if (!fare) throw new Conflict('Confirm one exact vehicle and estimate from the original quote');
-    return { fare, quoteDigest };
-  } catch (error) {
-    if (error instanceof PARequestRequired) throw new ActionPARequestRequired(error.message, error.choices, error.permissions);
-    throw error;
-  }
+  const approval = immediateRideConfirmation.parse(raw);
+  if (approval.quoteDigest !== quoteDigest) throw new Conflict('Confirmation does not match the original ride quote');
+  if (approval.decision === 'cancel') return null;
+  const fare = terms.fares.find(item => item.category === approval.category &&
+    item.amountMinor === approval.amountMinor && item.currency === approval.currency);
+  if (!fare) throw new Conflict('Confirm one exact vehicle and estimate from the original quote');
+  return { fare, quoteDigest };
 }
 
 export function immediateDidiRideFunctions(
   db: Database, resolve: SourceResolver, sources: () => Sources, functions: () => Functions,
 ): ReadonlyMap<string, FunctionHandler> {
   const operations = new ExternalOperations(db);
+  const followup = new OrderObservation(db, reconcileImmediateRideAction, 'originalTaskId');
   const finishPA = async (context: FunctionContext, ride: ObjectRef, input: DidiPAOrderInput,
     guard?: Parameters<typeof completeDidiPAOrder>[3]) => {
     const result = await completeDidiPAOrder(db, context, input, guard);
     return save(context, ride, {
       state: result.state, pickup: input.pickup, destination: input.destination, selectedFare: input.fare,
       updatedEstimateMinor: result.amount ?? null, sourceAuthority: result.bindingId,
+      approvedQuote: { quoteDigest: input.quoteDigest, expiresAt: input.expiresAt, requestId: context.operationId! },
     }, result.order, input.endpoints);
   };
   const resolveBooking = (actionName: string, linkedRoute: boolean) => prepareRideInquiry(
@@ -127,10 +127,11 @@ export function immediateDidiRideFunctions(
     if (Date.now() >= expiry) return record({ ...fields, state: 'quote_expired' });
     await orders?.assertAvailable();
     const terms = immediateRideTerms.parse({ pickup, destination: dropoff, expiresAt: new Date(expiry).toISOString(), fares });
-    const approved = await requestApproval(context, terms, quote, sourceAuthority);
+    const approved = await requestApproval(context, terms, quote, sourceAuthority, endpoints);
     if (!approved) return record({ ...fields, state: 'declined' });
     const { fare, quoteDigest } = approved;
-    if (Date.now() >= expiry) return record({ ...fields, selectedFare: fare, state: 'quote_expired' });
+    const approvedQuote = { quoteDigest, expiresAt: terms.expiresAt, requestId: context.operationId! };
+    if (Date.now() >= expiry) return record({ ...fields, approvedQuote, selectedFare: fare, state: 'quote_expired' });
     const guard = async (objects: Reader) => {
       await source.assertCurrent();
       assertFresh();
@@ -154,7 +155,8 @@ export function immediateDidiRideFunctions(
     await guard(context.objects);
     if (paConnection) {
       const dispatch = didiPAOrderInput.parse({
-        reference: immediateOperation(task.id), connectionRef: paConnection, quoteDigest, pickup, destination: dropoff,
+        reference: immediateOperation(task.id), connectionRef: paConnection, dispatchProtocol: 'server-claim-v1',
+        quoteDigest, pickup, destination: dropoff,
         fare, expiresAt: terms.expiresAt, arguments: confirmedRoute, ...(route ? { endpoints: route } : {}),
         instruction: didiPAOrderInstruction,
       });
@@ -164,12 +166,18 @@ export function immediateDidiRideFunctions(
     if (!orders) throw new Conflict('DiDi immediate ordering is unavailable for this account');
     const fresh = await orders.quote(confirmedRoute, fare.category, context.signal);
     if (fresh.category !== fare.category || fresh.amountMinor !== fare.amountMinor || fresh.currency !== fare.currency)
-      return record({ ...fields, selectedFare: fare, updatedEstimateMinor: fresh.amountMinor, state: 'price_changed' });
+      return record({ ...fields, approvedQuote, selectedFare: fare, updatedEstimateMinor: fresh.amountMinor, state: 'price_changed' });
     const key = immediateOperation(task.id);
     try {
       const receipt = await operations.run<DispatchReceipt>(task.owner, key, ride, async client => {
         await context.assertDispatch!(client);
         await guard(new Objects(db, context.objects.model, context.objects.access, client));
+        if (context.objects.model.actions.has(reconcileImmediateRideAction)) {
+          let allowed = true;
+          try { context.objects.access.action(context.objects.model, reconcileImmediateRideAction); }
+          catch (error) { if (!(error instanceof PermissionDenied)) throw error; allowed = false; }
+          if (allowed) await followup.enqueue(context, ride, client, { originalTaskId: task.id });
+        }
       }, async () => {
         const original = await orders.create(fresh, context.signal, async () => {
           await context.assertCurrent?.();
@@ -179,12 +187,12 @@ export function immediateDidiRideFunctions(
         });
         assertOrderEvidence(source, original);
         if (original.state !== 'created' || original.independentRead) throw new Conflict('DiDi did not acknowledge the original order');
-        return dispatchReceipt.parse({ bindingId, sourceAuthority, pickup, destination: dropoff, fare, order: original, ...(route ? { endpoints: route } : {}) });
+        return dispatchReceipt.parse({ bindingId, sourceAuthority, pickup, destination: dropoff, fare, approvedQuote, order: original, ...(route ? { endpoints: route } : {}) });
       }, context.objects, { requestId: context.operationId, taskId: task.id });
       return recordOrder(context, ride, receipt, source);
     } catch (error) {
       if (!(error instanceof UnknownExternalOperation)) throw error;
-      return record({ ...fields, selectedFare: fare, state: 'unknown' });
+      return record({ ...fields, approvedQuote, selectedFare: fare, state: 'unknown' });
     }
   });
 
@@ -224,6 +232,59 @@ export function immediateDidiRideFunctions(
   return new Map<string, FunctionHandler>([
     ['bookDidiImmediateRide', book(bookImmediateRideAction, false)],
     [bookWithEndpointsFunction, book(bookWithEndpoints, true)],
+    [reconcileImmediateRideFunction, async (raw, context) => {
+      if (context.objects.model.scenario) throw new Conflict('Reconciliation requires the live Ontology');
+      const input = reconcileImmediateRideInput.parse(raw);
+      const ride = 'ride' in input ? input.ride : immediateRef(input.originalTaskId);
+      const booking = await findRide(context.objects, ride);
+      const taskId = 'originalTaskId' in input ? input.originalTaskId : booking?.sourceTaskId;
+      if (!taskId || immediateRef(taskId).id !== ride.id) throw new Conflict('Reference the original DiDi ride or task');
+      const scheduled = followup.task(context, ride);
+      const pending = (graph: Objects) => scheduled && followup.advance(graph, scheduled, 'unavailable');
+      const unchanged = (mayRetry = false) => {
+        if (!booking && !scheduled) throw new Conflict('The original DiDi dispatch lacks a recoverable acknowledgement');
+        return context.edit!(ride, async graph => { if (mayRetry) await pending(graph); });
+      };
+      if (booking && booking.state !== 'submitted' && booking.state !== 'unknown') return unchanged();
+      if (context.principal.memberAccess) {
+        const recovered = await reconcileDidiPAOrder(db, context, taskId, immediateOperation(taskId));
+        if (!recovered) return unchanged();
+        const { input: terms, value, state, bindingId, requestId } = recovered;
+        return projectReconciliation(context, ride, taskId, {
+          pickup: terms.pickup, destination: terms.destination, selectedFare: terms.fare,
+          sourceAuthority: bindingId, state, updatedEstimateMinor: null,
+          approvedQuote: { quoteDigest: terms.quoteDigest, expiresAt: terms.expiresAt, requestId },
+        }, { value, bindingId }, terms.endpoints);
+      }
+      let recovered;
+      try {
+        recovered = await operations.recover<DispatchReceipt>(context.principal.owner,
+          immediateOperation(taskId), ride, context.objects);
+      } catch (error) {
+        if (error instanceof UnknownExternalOperation) return unchanged(true);
+        throw error;
+      }
+      if (!recovered) return unchanged();
+      const receipt = dispatchReceipt.parse(recovered);
+      let source: DidiSource;
+      try {
+        source = await resolve(context.principal.owner,
+          { bindingId: receipt.bindingId, orderId: receipt.order.orderId, readOnly: true });
+      } catch (error) {
+        if (scheduled && error instanceof SourceReadFailure) return unchanged(true);
+        throw error;
+      }
+      const checked = await readOriginalOrder(context, receipt, source);
+      return projectReconciliation(context, ride, taskId, {
+        state: checked ? 'ordered' : 'submitted', pickup: receipt.pickup, destination: receipt.destination,
+        selectedFare: receipt.fare, sourceAuthority: receipt.sourceAuthority, updatedEstimateMinor: null,
+        ...(receipt.approvedQuote ? { approvedQuote: receipt.approvedQuote } : {}),
+      }, { value: checked ?? receipt.order, bindingId: receipt.bindingId }, receipt.endpoints, async graph => {
+        if (!scheduled) return;
+        const latest = await findRide(graph, ride);
+        await followup.advance(graph, scheduled, latest?.state === 'ordered' ? 'terminal' : 'unavailable');
+      }, () => source.assertCurrent());
+    }],
     ['readDidiImmediateRide', async (raw, context) => {
       const { ride } = immediateRideRef.parse(raw);
       const { sourceAuthority: _authority, locationClassification: _location, ...record } = await readRide(context.objects, ride);
@@ -248,54 +309,99 @@ function assertOrderEvidence(source: DidiSource, order: RideOrder) {
     throw new Conflict('Original order evidence differs from the authorized environment');
 }
 
-async function recordOrder(context: FunctionContext, ride: ObjectRef, receipt: DispatchReceipt, source: DidiSource) {
+async function readOriginalOrder(context: FunctionContext, receipt: DispatchReceipt, source: DidiSource) {
   const orders = source.orders;
   if (!orders || source.bindingId !== receipt.bindingId || authority(source) !== receipt.sourceAuthority)
     throw new Conflict('Original order belongs to a different DiDi connection');
   const original = receipt.order;
-  let verified: RideOrder | undefined;
+  assertOrderEvidence(source, original);
   try {
     await source.assertCurrent();
     const check = rideOrderSchema.parse(await (orders.queryAfterCreate
       ? orders.queryAfterCreate(original, context.signal) : orders.query(original.orderId, context.signal)));
     await source.assertCurrent();
     assertOrderEvidence(source, check);
-    if (check.orderId === original.orderId && check.independentRead && check.state === 'reported') verified = check;
+    if (check.orderId === original.orderId && check.independentRead && check.state === 'reported') return check;
   } catch {
-    // Preserve the acknowledged order and expose the pending readback explicitly.
     context.signal.throwIfAborted();
   }
+}
+
+async function recordOrder(context: FunctionContext, ride: ObjectRef, receipt: DispatchReceipt, source: DidiSource) {
+  const verified = await readOriginalOrder(context, receipt, source);
   return save(context, ride, { state: verified ? 'ordered' : 'submitted', pickup: receipt.pickup,
     destination: receipt.destination, selectedFare: receipt.fare, updatedEstimateMinor: null,
-    sourceAuthority: receipt.sourceAuthority }, { value: verified ?? original, bindingId: receipt.bindingId }, receipt.endpoints);
+    sourceAuthority: receipt.sourceAuthority, ...(receipt.approvedQuote ? { approvedQuote: receipt.approvedQuote } : {}),
+  }, { value: verified ?? receipt.order, bindingId: receipt.bindingId }, receipt.endpoints);
+}
+
+async function storeRoute(graph: Objects, ride: ObjectRef, endpoints: ResolvedRideEndpoints,
+  pickup: DispatchReceipt['pickup'], destination: DispatchReceipt['destination']) {
+  const route = immediateRouteRef(ride), revisions = savedRideRevisions(endpoints);
+  await graph.create(route, { id: route.id, name: `${pickup.name} → ${destination.name}`,
+    ...(endpoints.pickup ? { pickup: endpoints.pickup } : {}),
+    ...(revisions ? { personalPlaceRevisions: revisions, locationClassification: privateLocation } : {}) });
+  await graph.linkBatch([...rideEndpointLinks(route, endpoints), { type: immediateRideRouteLink, from: ride, to: route }]);
+}
+
+async function storeOrder(graph: Objects, ride: ObjectRef, order: { value: RideOrder; bindingId: string }, sourceAuthority: Fields['sourceAuthority']) {
+  const ref = { type: 'DidiRideOrder', id: digest([order.bindingId, order.value.orderId]) };
+  const [original] = await graph.follow(ride, 'order');
+  if (original && original.ref.id !== ref.id) throw new Conflict('DiDi order differs from the original booking');
+  await graph.ingestBatch([{ ref, properties: { id: ref.id, name: 'Original ride order', ...order.value, bindingId: order.bindingId,
+    ...(graph.model.object(ref.type).properties.sourceAuthority ? { sourceAuthority } : {}) } }],
+    'DidiRideOrders', order.value.observedAt);
+  if (!original) await graph.link({ type: immediateOrderLink, from: ride, to: ref });
+}
+
+async function findRide(graph: Reader, ride: ObjectRef) {
+  try { return await readRide(graph, ride); }
+  catch (error) { if (!(error instanceof NotFound)) throw error; }
+}
+
+async function storeNewRide(graph: Objects, ride: ObjectRef, taskId: string, fields: Fields,
+  order?: { value: RideOrder; bindingId: string }, endpoints?: ResolvedRideEndpoints, approvalRequestId?: string) {
+  const classified = endpoints && savedRideRevisions(endpoints) ? { locationClassification: privateLocation } : {};
+  await graph.create(ride, { ...fields, ...classified, id: ride.id, name: '滴滴即时叫车', sourceTaskId: taskId });
+  if (approvalRequestId && graph.model.links.has(immediateApprovalLink))
+    await graph.link({ type: immediateApprovalLink, from: ride, to: actionConfirmationRef(approvalRequestId) });
+  if (endpoints) await storeRoute(graph, ride, endpoints, fields.pickup!, fields.destination!);
+  if (order) await storeOrder(graph, ride, order, fields.sourceAuthority);
+}
+
+function projectReconciliation(context: FunctionContext, ride: ObjectRef, originalTaskId: string, fields: Fields,
+  order: { value: RideOrder; bindingId: string }, endpoints?: ResolvedRideEndpoints,
+  afterProject?: (graph: Objects) => Promise<void>, assertCurrent?: () => Promise<void>) {
+  return context.edit!(ride, async graph => {
+    const row = await graph.read(ride).catch(error => { if (!(error instanceof NotFound)) throw error; });
+    if (!row) {
+      await assertCurrent?.();
+      await storeNewRide(graph, ride, originalTaskId, fields, order, endpoints, fields.approvedQuote?.requestId);
+    } else {
+      const current = immediateRideRecord.parse(row.properties);
+      if (current.sourceTaskId !== originalTaskId ||
+          current.sourceAuthority && current.sourceAuthority !== fields.sourceAuthority)
+        throw new Conflict('The original ride connection changed');
+      if (current.state === 'unknown' || current.state === 'submitted' && fields.state === 'ordered') {
+        await assertCurrent?.();
+        if (endpoints && !(await graph.follow(ride, 'route')).length)
+          await storeRoute(graph, ride, endpoints, fields.pickup!, fields.destination!);
+        await storeOrder(graph, ride, order, fields.sourceAuthority);
+        await graph.edit(ride, row.revision, { ...fields,
+          ...(endpoints && savedRideRevisions(endpoints) ? { locationClassification: privateLocation } : {}) });
+      }
+    }
+    await afterProject?.(graph);
+  });
 }
 
 function save(context: FunctionContext, ride: ObjectRef, fields: Fields,
   order?: { value: RideOrder; bindingId: string }, endpoints?: ResolvedRideEndpoints) {
   const { task } = interactiveTask(context);
   return context.edit!(ride, async graph => {
-    const existing = await readRide(graph, ride).catch(error => {
-      if (error instanceof NotFound) return undefined;
-      throw error;
-    });
-    if (existing) return;
-    const personalPlaceRevisions = endpoints && savedRideRevisions(endpoints);
-    const classified = personalPlaceRevisions ? { locationClassification: privateLocation } : {};
-    await graph.create(ride, { ...fields, ...classified, id: ride.id, name: '滴滴即时叫车', sourceTaskId: task.id });
-    if (task.input.placeContinuation?.requestId === context.operationId && graph.model.links.has(immediateApprovalLink))
-      await graph.link({ type: immediateApprovalLink, from: ride, to: actionConfirmationRef(context.operationId!) });
-    if (endpoints) {
-      const route = immediateRouteRef(ride);
-      await graph.create(route, { id: route.id, name: `${fields.pickup!.name} → ${fields.destination!.name}`,
-        ...(endpoints.pickup ? { pickup: endpoints.pickup } : {}),
-        ...(personalPlaceRevisions ? { personalPlaceRevisions, ...classified } : {}) });
-      await graph.linkBatch([...rideEndpointLinks(route, endpoints), { type: immediateRideRouteLink, from: ride, to: route }]);
-    }
-    if (!order) return;
-    const ref = { type: 'DidiRideOrder', id: digest([order.bindingId, order.value.orderId]) };
-    await graph.ingestBatch([{ ref, properties: { id: ref.id, name: 'Original ride order', ...order.value, bindingId: order.bindingId,
-      ...(graph.model.object(ref.type).properties.sourceAuthority ? { sourceAuthority: fields.sourceAuthority } : {}) } }],
-      'DidiRideOrders', order.value.observedAt);
-    await graph.link({ type: immediateOrderLink, from: ride, to: ref });
+    if (await findRide(graph, ride)) return;
+    const wait = task.input.placeContinuation;
+    await storeNewRide(graph, ride, task.id, fields, order, endpoints,
+      wait?.requestId === context.operationId ? wait?.requestId : undefined);
   });
 }

@@ -1,14 +1,16 @@
 import { z } from 'zod';
-import { json, time } from './service-contracts.js';
+import {
+  coordinateSystemSchema, isoTimestamp, jsonSchema as json, positiveInt, trimmedText,
+} from './primitives.js';
 import type { OntologyDocument } from './schema.js';
 
 export const coordinates = {
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
 };
-export const coordinateSystem = z.enum(['wgs84', 'gcj02']);
+export const coordinateSystem = coordinateSystemSchema;
 export const locationUse = z.enum(['luckin_pickup', 'waimai_delivery', 'nearby_search', 'map_route', 'weather', 'ride_pickup']);
-export const locationPlace = z.string().trim().min(1).max(240);
+export const locationPlace = trimmedText(240);
 export const locationSelection = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('current') }),
   z.strictObject({ source: z.literal('specified'), place: locationPlace }),
@@ -28,7 +30,7 @@ export const taskLocationInput = z.strictObject({
 export const deviceLocation = z.strictObject({
   ...coordinates,
   coordinateSystem,
-  observedAt: time,
+  observedAt: isoTimestamp,
   accuracyMeters: z.number().positive(),
 });
 const locationFields = z.strictObject({ ...coordinates, coordinateSystem });
@@ -42,7 +44,7 @@ export const locationRequest = z.strictObject({
   use: locationUse,
   selection: locationSelection,
   coordinateSystem,
-  maxAgeMs: z.number().int().positive(),
+  maxAgeMs: positiveInt,
   maxAccuracyMeters: z.number().positive(),
   acceptDeviceWgs84: z.literal(true).optional(),
   coordinateProvider: z.literal('Amap').optional(),
@@ -51,9 +53,9 @@ export const locationReply = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('available'), location: taskLocation }),
   z.strictObject({ status: z.enum(['declined', 'unavailable']) }),
 ]);
-const locationMetadata = { requestId: z.uuid(), coordinateSystem, expiresAt: time };
+const locationMetadata = { requestId: z.uuid(), coordinateSystem, expiresAt: isoTimestamp };
 export const locationReference = z.discriminatedUnion('source', [
-  z.strictObject({ ...locationMetadata, source: z.literal('device'), observedAt: time, accuracyMeters: z.number().positive() }),
+  z.strictObject({ ...locationMetadata, source: z.literal('device'), observedAt: isoTimestamp, accuracyMeters: z.number().positive() }),
   z.strictObject({ ...locationMetadata, source: z.literal('specified'), place: locationPlace }),
   z.strictObject({ ...locationMetadata, source: z.literal('planned'), place: locationPlace }),
 ]);

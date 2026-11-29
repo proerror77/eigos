@@ -12,8 +12,13 @@ import { accountGroup, Accounts } from '../packages/runtime/accounts.js';
 import { accountGateway, type AccountGateway } from './account-harness.js';
 import { fixture, route } from './fixture.js';
 
-const accountMcpTools = ['apply_ontology_action', 'complete_with_action', 'describe_ontology', 'execute_ontology', 'get_task', 'query_ontology', 'respond_to_task',
-  'search_restaurants', 'select_task_places', 'submit_task', 'supply_task_input'];
+const accountMcpTools = [
+  'action_FindRestaurants', 'action_SearchFliggyFlights', 'action_SearchFliggyHotels',
+  'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
+  'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
+  'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
+  'get_task', 'query_ontology', 'respond_to_task', 'search_restaurants', 'select_task_places', 'submit_task', 'supply_task_input',
+];
 
 test('invited accounts use OAuth and portable MCP/A2A access with shared Beta capabilities and owner isolation', async () => {
   const departureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
@@ -99,11 +104,17 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await g.form('agent-token', bob.cookie, new URLSearchParams(), 'https://other.example')).status, 403);
     const issue = async (cookie = bob.cookie) => {
       const response = await g.form('agent-token', cookie);
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 303);
+      assert.equal(response.headers.get('location'), '/account');
       assert.equal(response.headers.get('cache-control'), 'no-store');
-      const html = await response.text();
-      assert.match(html, /<code>https:\/\/127\.0\.0\.1\/a2a<\/code>/);
-      const match = html.match(/Bearer (eigos_agent_[A-Za-z0-9_-]{43})/);
+      const flash = response.headers.getSetCookie().find(value => value.startsWith('__Host-eigos-account-token='))?.split(';')[0];
+      assert(flash, 'PRG token issuance sets the flash cookie');
+      const pageRes = await fetch(g.url + '/account', { headers: { Cookie: `${cookie}; ${flash}` } });
+      assert.equal(pageRes.status, 200);
+      assert.equal(pageRes.headers.get('cache-control'), 'no-store');
+      const html = await pageRes.text();
+      assert.match(html, /id="token-a2a-url" readonly value="https:\/\/127\.0\.0\.1\/a2a"/);
+      const match = html.match(/id="agent-token" readonly value="(eigos_agent_[A-Za-z0-9_-]{43})"/);
       assert(match?.[1], 'a Beta account receives its credential once');
       assert(!(await g.page(cookie)).includes(match[1]));
       return match[1];
@@ -338,7 +349,7 @@ test('member restaurant search uses the original account source and exposes no g
     let revokeDuringSearch = false;
     const amapFetch: typeof fetch = async (target, init) => {
       const result = await supply(target, init);
-      if (revokeDuringSearch && init?.body && JSON.parse(String(init.body)).method === 'tools/call')
+      if (revokeDuringSearch && new URL(String(target)).pathname === '/v3/place/text')
         await g.accounts.revoke(g.owner('alice'));
       return result;
     };
@@ -389,11 +400,12 @@ test('member restaurant search uses the original account source and exposes no g
     assert(!otherOwner.isError, JSON.stringify(otherOwner));
     assert.deepEqual(body(otherOwner).outcomes, [{ provider: 'Amap', status: 'authorization_required', count: 0 }]);
     assert.deepEqual(body(otherOwner).venues, []);
-    assert.deepEqual(providerCalls.map(entry => entry.name), ['maps_text_search']);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text']);
     assert.deepEqual((await (await g.call('/identity', alice.token)).json()).scopes, ['tasks:read', 'tasks:write']);
     assert.equal((await g.call('/ontology', alice.token)).status, 403);
     const catalogue = body(await alice.client.callTool({ name: 'describe_ontology', arguments: {} }));
-    assert(!catalogue.actionTypes.some((action: { apiName: string }) => action.apiName === 'EstimateRide'));
+    assert(!(catalogue.catalogue.action ?? []).includes('EstimateRide'));
+    assert(!('actionTypes' in catalogue));
     await assert.rejects(alice.client.callTool({ name: 'check_restaurant_availability', arguments: {} }), /Tool .* not found/);
     const rows = await f.db.query(`SELECT action FROM ${f.schema}.action_changes WHERE request_id=$1`, [input.requestId]);
     assert.deepEqual(rows.rows.map(row => row.action), ['FindRestaurants', 'FindRestaurants']);
@@ -402,7 +414,7 @@ test('member restaurant search uses the original account source and exposes no g
     const beta = await search(bob.client, { ...input, requestId: 'beta-amap-default-search' });
     assert(!beta.isError, JSON.stringify(beta));
     assert.deepEqual(body(beta).outcomes, [{ provider: 'Amap', status: 'observed', count: 1 }]);
-    assert.deepEqual(providerCalls.map(entry => entry.name), ['maps_text_search', 'maps_text_search']);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text', '/v3/place/text']);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.external_operations`)).rowCount, 0);
     revokeDuringSearch = true;
     const revokedRequest = 'amap-revoked-during-search';

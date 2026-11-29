@@ -64,7 +64,7 @@ if (task !== '--reminders') {
         if (['canceled', 'ended'].includes(current.state)) break;
       } else if (input.object.type === 'FlightWatch') {
         const current = flightWatchRead.parse(await evaluate('readFlightWatch', { watch: input.object }));
-        if (current.state === 'cancelled' || !current.nextCheckAt &&
+        if (current.state === 'canceled' || !current.nextCheckAt &&
             (!current.alert || Date.parse(current.alert.createdAt) < Date.now() - 60 * 60000)) break;
       }
     } catch (error) {

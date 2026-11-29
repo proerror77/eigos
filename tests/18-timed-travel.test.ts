@@ -485,16 +485,35 @@ test('the PA inbox exposes the correlated scheduled request only to its owner wi
 test('an ordinary scheduled trip authorized before hotel dependency publication keeps its contract', async () => {
   const previous = structuredClone(document);
   previous.version = '40';
-  const tripType = previous.objectTypes.find(type => type.apiName === 'EventTrip')!;
-  delete tripType.properties.hotelBooking;
-  delete tripType.properties.pendingHotelDependencyReview;
   const transition = previous.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery!;
   transition.transitions = transition.transitions.filter(item => item.action !== 'ReviewTripHotelDependency');
-  previous.objectTypes = previous.objectTypes.filter(type => !tripHotelDependencyDefinition.objectTypes.some(item => item.apiName === type.apiName));
-  previous.linkTypes = previous.linkTypes.filter(link => !tripHotelDependencyDefinition.linkTypes.some(item => item.apiName === link.apiName));
-  previous.functionTypes = previous.functionTypes.filter(fn => !tripHotelDependencyDefinition.functionTypes.some(item => item.apiName === fn.apiName));
-  previous.actionTypes = previous.actionTypes.filter(action =>
-    action.apiName !== executeHotelDependentTrip && !tripHotelDependencyDefinition.actionTypes.some(item => item.apiName === action.apiName));
+  const removedTypes = new Set(tripHotelDependencyDefinition.objectTypes.map(item => item.apiName));
+  const removedLinks = new Set(tripHotelDependencyDefinition.linkTypes.map(item => item.apiName));
+  previous.objectTypes = previous.objectTypes.filter(type => !removedTypes.has(type.apiName));
+  previous.linkTypes = previous.linkTypes.filter(link => !removedLinks.has(link.apiName));
+  for (const group of previous.typeGroups ?? []) group.objectTypes = group.objectTypes.filter(name => !removedTypes.has(name));
+  const removedFunctions = new Set([
+    ...tripHotelDependencyDefinition.functionTypes.map(item => item.apiName),
+    ...previous.functionTypes
+      .filter(fn => (fn.dependencies?.objectTypes ?? []).some(name => removedTypes.has(name))
+        || (fn.dependencies?.linkTypes ?? []).some(name => removedLinks.has(name)))
+      .map(fn => fn.apiName),
+  ]);
+  previous.functionTypes = previous.functionTypes.filter(fn => !removedFunctions.has(fn.apiName));
+  const removedActions = new Set([
+    executeHotelDependentTrip,
+    ...tripHotelDependencyDefinition.actionTypes.map(item => item.apiName),
+    ...previous.actionTypes.filter(action => Boolean(action.function && removedFunctions.has(action.function))).map(action => action.apiName),
+  ]);
+  previous.actionTypes = previous.actionTypes.filter(action => !removedActions.has(action.apiName));
+  for (const profile of previous.agentProfiles ?? []) {
+    if (profile.objects) profile.objects = profile.objects.filter(name => !removedTypes.has(name));
+    if (profile.links) profile.links = profile.links.filter(name => !removedLinks.has(name));
+    if (profile.functions) profile.functions = profile.functions.filter(name => !removedFunctions.has(name));
+    if (profile.actions) profile.actions = profile.actions.filter(name => !removedActions.has(name));
+    if (profile.instructions) profile.instructions = profile.instructions.filter(item =>
+      (!item.action || !removedActions.has(item.action)) && (!item.function || !removedFunctions.has(item.function)));
+  }
   previous.actionTypes.find(action => action.apiName === 'AuthorizeEventTrip')!.submissionCriteria = [];
   const p = await prepare(false, previous);
   try {
@@ -522,8 +541,8 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
   const { f, graph, trip, booking, apply } = p;
   const automation = new Automation(f.db, f.metadata, f.capabilities.actions);
   const rule = {
-    name: 'Review cancelled booking dependencies', enabled: true,
-    process: { type: 'FliggyHotelBookingStateLog', to: 'cancelled' },
+    name: 'Review canceled booking dependencies', enabled: true,
+    process: { type: 'FliggyHotelBookingStateLog', to: 'canceled' },
     effect: { action: 'ReviewTripHotelDependency', input: {},
       related: { path: ['dependentTrips'], sourceParameter: 'booking', transitionParameter: 'transition', targetParameter: 'trip' } },
   };
@@ -531,8 +550,7 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     const baseline = (await graph.read(trip)).properties;
     const addTrip = async (id: string, state: string, scheduleId: string | null, depends: boolean) => {
       const ref = { type: 'EventTrip', id };
-      const { hotelBooking: _binding, ...properties } = baseline;
-      await graph.create(ref, { ...properties, id, state: 'proposed', scheduleId: null, permit: null });
+      await graph.create(ref, { ...baseline, id, state: 'proposed', scheduleId: null, permit: null });
       await graph.link({ type: 'TripPlan', from: ref, to: p.p.plan });
       if (depends) await apply('BindTripHotelBooking',
         { plan: p.p.plan, trip: ref, booking, revision: (await graph.read(ref)).revision }, 'bind-' + id);
@@ -590,7 +608,7 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     orders.quote = async (...args) => {
       const value = await quote(...args);
       lastReadReached = true;
-      await graph.edit(booking, hotel.revision, { state: 'cancelled' });
+      await graph.edit(booking, hotel.revision, { state: 'canceled' });
       return value;
     };
     await f.worker.runOne();
@@ -600,16 +618,16 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     assert.match(JSON.stringify(task.error), /requires trip review/);
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal(await new ExternalOperations(f.db).inspect(principal.owner, p.scheduleId), null);
-    assert.deepEqual(await graph.follow(p.p.plan, 'hotelDependencyReviews'), []);
+    assert.deepEqual(await graph.follow(booking, 'tripDependencyReviews'), []);
 
     assert.equal(await automation.scanOne(), true);
     const resumedIndexer = new Automation(f.db, f.metadata, f.capabilities.actions);
     for (let i = 0; i < 4; i++) assert.equal(await resumedIndexer.runOne(), true);
     assert.equal(await resumedIndexer.runOne(), false);
-    const results = await graph.follow(p.p.plan, 'hotelDependencyReviews');
+    const results = await graph.follow(booking, 'tripDependencyReviews');
     assert.equal(results.length, 4, JSON.stringify(await resumedIndexer.list(f.access, f.model, 'workflow_runs')));
     const outcomes = new Map<string, [unknown, unknown]>();
-    const transitions = (await graph.follow(booking, 'stateLogs')).filter(item => item.properties.newState === 'cancelled');
+    const transitions = (await graph.follow(booking, 'stateLogs')).filter(item => item.properties.newState === 'canceled');
     assert.equal(transitions.length, 1);
     for (const result of results) {
       const [target] = await graph.follow(result.ref, 'trip');
@@ -628,12 +646,12 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     assert.equal((await graph.read(trip)).properties.permit, null);
     await assert.rejects(apply('AuthorizeEventTrip', {
       trip, permit: p.permit, revision: (await graph.read(trip)).revision,
-    }, 'reauthorize-cancelled-trip'), /requires trip review/);
+    }, 'reauthorize-canceled-trip'), /requires trip review/);
 
     await resumedIndexer.rule(f.access, f.model, { ...rule, id: saved.id, revision: saved.revision, replayFrom: '0' });
     assert.equal(await resumedIndexer.scanOne(), true);
     for (let i = 0; i < 4; i++) assert.equal(await resumedIndexer.runOne(), true);
-    assert.deepEqual((await graph.follow(p.p.plan, 'hotelDependencyReviews')).map(item => item.ref), results.map(item => item.ref));
+    assert.deepEqual((await graph.follow(booking, 'tripDependencyReviews')).map(item => item.ref), results.map(item => item.ref));
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal(f.provider.flags.orderQueries, 1);
     assert.equal(unavailableReadbacks, 1);

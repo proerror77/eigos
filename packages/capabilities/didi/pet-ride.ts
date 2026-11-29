@@ -2,7 +2,7 @@ import type { z } from 'zod';
 import { Conflict, NotFound, digest } from '../../core/identity.js';
 import {
   petRideApproval, petRideData, petRideLookupReply, petRidePA, petRideQuoteReply,
-  petRideReceipt, petRideRef, petRideSource, petRideSubmitReply, petRideTerms, petRideType,
+  petRideReceipt, petRideRef, petRideRouteLink, petRideSource, petRideSubmitReply, petRideType, preparePetRideInput,
 } from '../../ontology/pet-ride.js';
 import type { ObjectRef } from '../../ontology/schema.js';
 import { json } from '../../ontology/service-contracts.js';
@@ -52,9 +52,11 @@ export function petRideFunctions(db: Database): ReadonlyMap<string, FunctionHand
   return new Map<string, FunctionHandler>([
     ['preparePetRideHandoff', async (raw, ctx) => {
       const { task } = originalTask(ctx);
-      const terms = petRideTerms.parse(raw);
+      const { route, ...terms } = preparePetRideInput.parse(raw);
+      if (route && route.type !== 'Route') throw new Conflict('Pet ride handoff route must be a Route');
       const ref = { type: petRideType, id: digest([petRideType, task.owner, task.id]) };
       return ctx.edit!(ref, async graph => {
+        if (route) await graph.read(route);
         const prior = await read(graph, ref).catch(error => {
           if (error instanceof NotFound) return undefined;
           throw error;
@@ -62,10 +64,17 @@ export function petRideFunctions(db: Database): ReadonlyMap<string, FunctionHand
         if (prior) {
           if (digest(prior.value.terms) !== digest(terms))
             throw new Conflict('The original pet ride task already has different terms');
+          if (route) {
+            const linked = await graph.follow(ref, 'route');
+            if (linked.length && linked[0]!.ref.id !== route.id)
+              throw new Conflict('The original pet ride task already has a different route');
+            if (!linked.length) await graph.link({ type: petRideRouteLink, from: ref, to: route });
+          }
           return;
         }
         await graph.create(ref, petRideData.parse({ id: ref.id, name: '携宠出行测试', sourceTaskId: task.id,
           terms, state: 'prepared', quote: null, submittedOrderId: null, receipt: null }));
+        if (route) await graph.link({ type: petRideRouteLink, from: ref, to: route });
       });
     }],
     ['recordPetRideReceipt', async (raw, ctx) => {

@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import { coordinates } from './location.js';
 import { gcjPoint } from './maps.js';
+import {
+  evidenceOf, httpsUrl, isoTimestamp, jsonSchema as json, nonNegativeInt, trimmedText,
+} from './primitives.js';
 import type { OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
 
 export const dianpingSource = 'Dianping';
-const text = z.string().trim().min(1).max(200);
+const text = trimmedText(200);
 const shopId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const filters = {
   query: text.optional(),
@@ -19,10 +21,10 @@ export const dianpingSearch = z.union([
 ]);
 export const dianpingShopRead = z.strictObject({ shopId });
 
-const httpLink = z.url({ protocol: /^https$/ }).max(2000);
-const count = z.number().int().nonnegative().safe();
+const httpLink = httpsUrl(2000);
+const count = nonNegativeInt;
 const amount = z.number().nonnegative().finite();
-const label = { provider: z.literal(dianpingSource), observedAt: time, evidence: z.enum(['live_readonly', 'provider_mock']) };
+const label = { provider: z.literal(dianpingSource), observedAt: isoTimestamp, evidence: evidenceOf(['live_readonly', 'provider_mock']) };
 const shop = z.strictObject({
   shopId, name: text, branchName: text.optional(), address: z.string().min(1).max(600).optional(),
 });
