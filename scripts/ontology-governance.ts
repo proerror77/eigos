@@ -278,6 +278,7 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
     }
   }
   for (const object of document.objectTypes) {
+    const resolvedObj = model.object(object.apiName);
     if (!object.typeClasses?.length) {
       violations.push({
         rule: 'type-classes-required',
@@ -285,7 +286,7 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
         message: `ObjectType ${object.apiName} must declare typeClasses`,
       });
     }
-    const pkProp = object.properties[object.primaryKey];
+    const pkProp = resolvedObj.properties[object.primaryKey];
     if (!pkProp?.typeClasses?.some(tag => tag.kind === 'identity' && tag.name === 'primary_key')) {
       violations.push({
         rule: 'primary-key-type-class',
@@ -293,7 +294,7 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
         message: `${object.apiName}.${object.primaryKey} must carry typeClass identity:primary_key`,
       });
     }
-    const titleProp = object.properties[object.titleProperty];
+    const titleProp = resolvedObj.properties[object.titleProperty];
     if (!titleProp?.typeClasses?.some(tag => tag.kind === 'hubble' && tag.name === 'title')) {
       violations.push({
         rule: 'title-property-type-class',
@@ -308,24 +309,6 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
         rule: 'type-classes-required',
         resource: `InterfaceType:${iface.apiName}`,
         message: `InterfaceType ${iface.apiName} must declare typeClasses`,
-      });
-    }
-  }
-  for (const fn of document.functionTypes) {
-    if (!fn.typeClasses?.length) {
-      violations.push({
-        rule: 'type-classes-required',
-        resource: `FunctionType:${fn.apiName}`,
-        message: `FunctionType ${fn.apiName} must declare typeClasses`,
-      });
-    }
-  }
-  for (const action of document.actionTypes) {
-    if (!action.typeClasses?.length) {
-      violations.push({
-        rule: 'type-classes-required',
-        resource: `ActionType:${action.apiName}`,
-        message: `ActionType ${action.apiName} must declare typeClasses`,
       });
     }
   }

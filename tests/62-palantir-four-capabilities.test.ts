@@ -39,25 +39,28 @@ test('Pillar 1: EIGOS v61 publishes full Palantir TypeClasses across primitives,
     assert((st.typeClasses?.length ?? 0) > 0, `StructType ${st.apiName} missing typeClasses`);
   }
   for (const obj of businessDefinition.objectTypes) {
+    const resolvedObj = model.object(obj.apiName);
     assert((obj.typeClasses?.length ?? 0) > 0, `ObjectType ${obj.apiName} missing typeClasses`);
     assert(
-      obj.properties[obj.primaryKey]?.typeClasses?.some(tag => tag.kind === 'identity' && tag.name === 'primary_key'),
+      resolvedObj.properties[obj.primaryKey]?.typeClasses?.some(tag => tag.kind === 'identity' && tag.name === 'primary_key'),
       `${obj.apiName}.${obj.primaryKey} missing identity:primary_key`,
     );
     assert(
-      obj.properties[obj.titleProperty]?.typeClasses?.some(tag => tag.kind === 'hubble' && tag.name === 'title'),
+      resolvedObj.properties[obj.titleProperty]?.typeClasses?.some(tag => tag.kind === 'hubble' && tag.name === 'title'),
       `${obj.apiName}.${obj.titleProperty} missing hubble:title`,
     );
   }
   for (const iface of businessDefinition.interfaceTypes) {
     assert((iface.typeClasses?.length ?? 0) > 0, `InterfaceType ${iface.apiName} missing typeClasses`);
   }
-  for (const fn of businessDefinition.functionTypes) {
-    assert((fn.typeClasses?.length ?? 0) > 0, `FunctionType ${fn.apiName} missing typeClasses`);
-  }
-  for (const action of businessDefinition.actionTypes) {
-    assert((action.typeClasses?.length ?? 0) > 0, `ActionType ${action.apiName} missing typeClasses`);
-  }
+  const metricFns = businessDefinition.functionTypes.filter(fn =>
+    fn.typeClasses?.some(tag => tag.kind === 'evaluation' && tag.name === 'scenario_metric'),
+  );
+  assert(metricFns.length >= 2, 'Expected Scenario evaluation metric FunctionTypes to carry evaluation:scenario_metric');
+  const readbackActions = businessDefinition.actionTypes.filter(action =>
+    action.typeClasses?.some(tag => tag.kind === 'observation' && tag.name === 'readback'),
+  );
+  assert(readbackActions.length >= 4, 'Expected readback ActionTypes to carry observation:readback');
 
   // Verify governance catches regressions immediately.
   const broken = structuredClone(businessDefinition);

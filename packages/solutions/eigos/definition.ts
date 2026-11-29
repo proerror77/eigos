@@ -1257,53 +1257,28 @@ const hiddenProvenanceProperties = new Set<string>([
   'authority',
 ]);
 
-const sharedPropertyTypeClasses = new Map<string, readonly TypeClassTag[]>(
-  businessDefinition.sharedProperties.map(sp => [sp.apiName, sp.typeClasses ?? []]),
-);
-
 const inferSemanticPropertyTypeClasses = (
   propName: string,
   property: OntologyDocument['objectTypes'][number]['properties'][string],
 ): TypeClassTag[] => {
   const tags: TypeClassTag[] = [];
-  if (property.sharedProperty) {
-    tags.push(...(sharedPropertyTypeClasses.get(property.sharedProperty) ?? []));
-  }
-  if (hiddenProvenanceProperties.has(propName) || property.valueType?.name === 'Sha256Digest') {
+  if (hiddenProvenanceProperties.has(propName)) {
     tags.push({ kind: 'provenance', name: 'technical' });
   }
   if (
-    propName === 'state' ||
-    propName === 'status' ||
-    propName === 'issuanceState' ||
-    propName === 'observation' ||
-    propName === 'fulfillment'
+    !property.sharedProperty &&
+    (propName === 'status' || propName === 'issuanceState' || propName === 'observation' || propName === 'fulfillment')
   ) {
-    tags.push({ kind: 'hubble', name: 'badge' }, { kind: 'lifecycle', name: 'state' });
+    tags.push({ kind: 'hubble', name: 'badge' });
   }
   if (property.struct?.type === 'Money' || propName.endsWith('Minor') || propName === 'totalRoomPrice') {
     tags.push({ kind: 'financial', name: 'amount' });
-  }
-  if (property.valueType?.name === 'CurrencyCode' || propName === 'currency') {
-    tags.push({ kind: 'financial', name: 'currency' });
   }
   if (property.struct?.type === 'Coordinates' || property.struct?.type === 'GeoPoint' || propName === 'location') {
     tags.push({ kind: 'geospatial', name: 'point' });
   }
   if (propName === 'bounds' || propName === 'serviceArea') {
     tags.push({ kind: 'geospatial', name: 'shape' });
-  }
-  if (property.valueType?.name === 'Timestamp') {
-    tags.push({ kind: 'temporal', name: 'timestamp' });
-  }
-  if (property.valueType?.name === 'IsoDate') {
-    tags.push({ kind: 'temporal', name: 'date' });
-  }
-  if (property.valueType?.name === 'LocalTime') {
-    tags.push({ kind: 'temporal', name: 'local_time' });
-  }
-  if (propName === 'nativeId' || propName === 'bookingId' || propName === 'orderId' || propName === 'outOrderId') {
-    tags.push({ kind: 'identity', name: 'external_id' });
   }
   if (property.derived) {
     tags.push({ kind: 'computation', name: 'derived_property' });
@@ -1357,7 +1332,9 @@ for (const type of [...businessDefinition.objectTypes, ...businessDefinition.int
     const inferredTags = inferSemanticPropertyTypeClasses(propName, property);
     if (isObjectType) {
       if (propName === type.primaryKey) inferredTags.unshift({ kind: 'identity', name: 'primary_key' });
-      if (propName === type.titleProperty) inferredTags.push({ kind: 'hubble', name: 'title' });
+      if (propName === type.titleProperty && property.sharedProperty !== 'BusinessName') {
+        inferredTags.push({ kind: 'hubble', name: 'title' });
+      }
     }
     const mergedTags = mergeTypeClasses(property.typeClasses, inferredTags);
     if (mergedTags.length) property.typeClasses = mergedTags;
@@ -1503,31 +1480,6 @@ for (const iface of businessDefinition.interfaceTypes) {
         : 'provider_neutral';
   iface.typeClasses = mergeTypeClasses(iface.typeClasses, [{ kind: 'contract', name: contractName }]);
 }
-for (const fn of businessDefinition.functionTypes) {
-  const computationKind = fn.edits
-    ? 'graph_edit'
-    : fn.source
-      ? 'source_backed'
-      : fn.implementation?.kind === 'component'
-        ? 'wasm_component'
-        : 'read_only';
-  fn.typeClasses = mergeTypeClasses(fn.typeClasses, [{ kind: 'computation', name: computationKind }]);
-}
-for (const action of businessDefinition.actionTypes) {
-  const operationKind = action.effects?.length
-    ? 'external_effect'
-    : action.rules?.some(rule => rule.op === 'reviewScenario' || rule.op === 'applyScenario')
-      ? 'scenario_governance'
-      : 'ontology_edit';
-  action.typeClasses = mergeTypeClasses(action.typeClasses, [{ kind: 'operation', name: operationKind }]);
-}
-
-const schedulePlanningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'SchedulePlanning')!;
-schedulePlanningProfile.functions = [
-  ...(schedulePlanningProfile.functions ?? []),
-  'evaluateSchedulePlanMetrics',
-  'evaluateTripBufferMetrics',
-];
 
 const diningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'Dining')!;
 diningProfile.actions = [
