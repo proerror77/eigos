@@ -26,7 +26,7 @@ test('review binds the candidate data and catch-up preserves projection while in
     await graph.create(ref,{id:ref.id,name:'before'});
     const doc=structuredClone(f.model.document);doc.version='reviewed-version';
     const branch=await f.governance.create(f.publisher,{ontology:'Eigos',name:'Candidate',body:doc});
-    const submitted=await f.governance.prepare(f.publisher,{id:branch.id,revision:branch.revision});
+    const submitted=await f.governance.prepare(f.publisher,{id:branch.id,revision:branch.revision},undefined,{stageCandidate:true});
     const candidate=await f.metadata.get(submitted.release);
     const approved=await f.governance.review(f.publisher,reviewInput(submitted));
     await graph.edit(ref,1,{name:'after'});
@@ -136,7 +136,7 @@ test('direct candidate catch-up cannot retain an approval of older data and hand
     const graph=new Objects(f.db,f.model,f.access),ref={type:'Route',id:'recreated'},deleted={type:'Route',id:'deleted'};
     await graph.create(ref,{id:ref.id,name:'Old'});await graph.create(deleted,{id:deleted.id,name:'Delete me'});
     const branch=await f.governance.create(f.publisher,{ontology:'Eigos',name:'Candidate'});
-    const prepared=await f.governance.prepare(f.publisher,revisionInput(branch));
+    const prepared=await f.governance.prepare(f.publisher,revisionInput(branch),undefined,{stageCandidate:true});
     const approved=await f.governance.review(f.publisher,reviewInput(prepared));
     await graph.remove(ref,1);await graph.create(ref,{id:ref.id,name:'New'});await graph.remove(deleted,1);
     await f.metadata.catchUp(prepared.release,f.capabilities,f.publisher);
@@ -151,7 +151,7 @@ test('publication fingerprints include source state hidden by a user edit',async
     const graph=new Objects(f.db,f.model,f.access),ref={type:'Route',id:'hidden-source'};
     await graph.ingestBatch([{ref,properties:{id:ref.id,name:'source'}}],'Feed','2026-01-01T00:00:00Z');
     await graph.edit(ref,1,{name:'manual'});
-    const candidate=await f.metadata.prepare(f.model.document,f.capabilities,f.publisher);
+    const candidate=await f.metadata.prepare(f.model.document,f.capabilities,f.publisher,undefined,undefined,{stageCandidate:true});
     await graph.ingestBatch([{ref,properties:{id:ref.id,name:'updated source'}}],'Feed','2026-02-01T00:00:00Z');
     assert.equal((await graph.read(ref)).properties.name,'manual');
     await assert.rejects(f.metadata.activate(candidate.release,f.capabilities,f.publisher),/Source data changed/);
@@ -165,7 +165,7 @@ test('publication fingerprints include source state hidden by a user edit',async
 test('candidate catch-up can incorporate changed edit policies without corrupting projection integrity',async()=>{
   const f=await setup();try{
     const {setConflictPolicy}=await import('../packages/runtime/edit-history.js');
-    const candidate=await f.metadata.prepare(f.model.document,f.capabilities,f.publisher);
+    const candidate=await f.metadata.prepare(f.model.document,f.capabilities,f.publisher,undefined,undefined,{stageCandidate:true});
     await setConflictPolicy(f.db,f.publisher,f.model,'Route','latest_value');
     await assert.rejects(f.metadata.activate(candidate.release,f.capabilities,f.publisher),/Source data changed/);
     await f.metadata.catchUp(candidate.release,f.capabilities,f.publisher);
@@ -219,6 +219,8 @@ test('a transformed candidate cannot catch up in a process without the original 
     await graph.create(ref, { id: ref.id, name: 'original' });
     const candidate = await f.metadata.prepare(f.model.document, f.capabilities, f.publisher, (_ref, properties) => ({ ...properties, name: 'migrated' }));
     const { Metadata } = await import('../packages/runtime/metadata.js');
+    // Simulate a fresh OS process where in-memory transform registries are empty.
+    (globalThis as Record<symbol, Map<string, unknown> | undefined>)[Symbol.for('mdn.foundry.projectionTransforms')]?.clear();
     const restarted = new Metadata(f.db);
     await assert.rejects(restarted.catchUp(candidate.release, f.capabilities, f.publisher), /transformation is unavailable/);
     assert.equal((await new Objects(f.db, candidate, f.access).read(ref)).properties.name, 'migrated');

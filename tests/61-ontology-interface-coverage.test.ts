@@ -54,6 +54,10 @@ test('FoodServiceOrder and TravelBooking interfaces cover supplier orders and bo
           'hidden',
           `${type.apiName}.${propName} must have renderHints.visibility='hidden'`,
         );
+        assert.ok(
+          property.classification && property.classification.sensitivity !== 'PUBLIC',
+          `${type.apiName}.${propName} must have non-public classification`,
+        );
         hiddenCount++;
       }
     }

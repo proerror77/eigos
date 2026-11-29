@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { DidiMcpConnector } from './connector.js';
 import { didiBindingSchema } from './contracts.js';
@@ -24,7 +23,7 @@ export function configuredSource(primaryPath?: string, sandboxWatchPath?: string
     if (!path || !isAbsolute(path))
       throw new SourceReadFailure('Configure an absolute DiDi connection file', { unavailable: true });
     try {
-      return connectionSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+      return connectionSchema.parse(JSON.parse(await readPrivateSourceFile(path)));
     } catch (cause) {
       throw new SourceReadFailure('DiDi connection configuration is unavailable', { cause, unavailable: true });
     }

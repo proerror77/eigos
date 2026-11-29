@@ -9,7 +9,9 @@ import {
   restaurantVisitRecord, restaurantVisitRef, restaurantVisitType, venueFacts, visitInput, type RestaurantProvider,
 } from '../../ontology/restaurant-services.js';
 import { time } from '../../ontology/service-contracts.js';
+import type { Database } from '../../runtime/database.js';
 import type { FunctionContext, FunctionHandler, Functions } from '../../runtime/functions.js';
+import { ProviderBudgetExceeded, ProviderBudgets, ProviderResilience } from '../../runtime/provider-budgets.js';
 import { meituanDining } from './meituan.js';
 import { askDiningPA } from './mini-program.js';
 import { configuredTableCheck } from './tablecheck.js';
@@ -45,7 +47,14 @@ const outcome = (error: unknown) =>
     ? 'authorization_required' as const : 'unavailable' as const;
 type Paths = { tableCheck?: string; meituan?: string; tableCheckFetch?: typeof fetch; meituanFetch?: typeof fetch; amapMock?: boolean };
 
-export function restaurantFunctions(functions: () => Functions, paths: Paths): ReadonlyMap<string, FunctionHandler> {
+export function restaurantFunctions(db: Database, functions: () => Functions, paths: Paths): ReadonlyMap<string, FunctionHandler> {
+  const budgets = new ProviderBudgets(db);
+  const resilience = new ProviderResilience();
+  const runBudgeted = async <T>(ctx: FunctionContext, provider: RestaurantProvider, operation: string, run: () => Promise<T>): Promise<T> => {
+    await budgets.take(ctx.principal.owner, provider);
+    ctx.signal.throwIfAborted();
+    return resilience.execute(provider, { owner: ctx.principal.owner, operation }, () => run(), ctx.signal);
+  };
   const invoke = (ctx: FunctionContext, name: string, input: Record<string, unknown>) =>
     functions().invoke(ctx.objects.model, name, input, ctx);
   const requireSource = (ctx: FunctionContext, provider: RestaurantProvider) => ctx.objects.access.source(ctx.objects.model, provider);
@@ -70,7 +79,8 @@ export function restaurantFunctions(functions: () => Functions, paths: Paths): R
         ...(row.address ? { address: row.address } : {}), ...(row.branchName ? { branch: row.branchName } : {}),
         observedAt: hit.observedAt, evidence: hit.evidence }));
     }
-    if (provider === 'TableCheck') return (await tableCheck(ctx)).search(input.query, input.city, limit);
+    if (provider === 'TableCheck')
+      return runBudgeted(ctx, 'TableCheck', 'tablecheck.search', async () => (await tableCheck(ctx)).search(input.query, input.city, limit));
     if (provider === 'MeituanDining' && input.center)
       return z.array(venueFacts).parse(await invoke(ctx, 'searchMeituanDiningRestaurants', {
         city: input.city, query: input.query, center: input.center, limit, radiusMeters: input.radiusMeters,
@@ -128,15 +138,16 @@ export function restaurantFunctions(functions: () => Functions, paths: Paths): R
         evidence: result.evidence, supportsBooking: result.shop.supportsBooking };
     }
     if (venue.provider === 'TableCheck') {
-      const source = await tableCheck(ctx), current = await source.venue(venue.nativeId, venue.city);
+      const source = await tableCheck(ctx);
+      const current = await runBudgeted(ctx, 'TableCheck', 'tablecheck.venue', () => source.venue(venue.nativeId, venue.city));
       if (!current.timeZone || current.name !== venue.name || current.city !== venue.city)
         throw new SourceReadFailure('The selected venue no longer matches TableCheck');
-      const times = await source.times(venue.nativeId, input.date, input.partySize, current.timeZone);
+      const times = await runBudgeted(ctx, 'TableCheck', 'tablecheck.times', () => source.times(venue.nativeId, input.date, input.partySize, current.timeZone!));
       return { ...times, status: 'observed', bookingUrl: current.bookingUrl, timeZone: current.timeZone,
         evidence: source.evidence, supportsBooking: source.bookingEnabled(venue.nativeId) };
     }
     if (venue.provider === 'MeituanDining') {
-      const facts = await (await enterprise(ctx)).detail(venue.nativeId);
+      const facts = await runBudgeted(ctx, 'MeituanDining', 'meituan.detail', async () => (await enterprise(ctx)).detail(venue.nativeId));
       return { ...facts, status: 'unsupported' };
     }
     if (venue.provider === 'Resy') {
@@ -186,6 +197,7 @@ export function restaurantFunctions(functions: () => Functions, paths: Paths): R
           return { provider, status: 'observed' as const, rows };
         } catch (error) {
           ctx.signal.throwIfAborted();
+          if (error instanceof ProviderBudgetExceeded) throw error;
           return { provider, status: outcome(error), rows: [] as Venue[] };
         }
       }));
@@ -218,7 +230,7 @@ export function restaurantFunctions(functions: () => Functions, paths: Paths): R
       // Requests to the original PA suspend the Action and must propagate to the Worker.
       if (venue.provider === 'Resy' || channel === 'wechat') result = await choices(venue, input, ctx);
       else try { result = await choices(venue, input, ctx); }
-      catch (error) { ctx.signal.throwIfAborted(); result = { status: outcome(error) }; }
+      catch (error) { ctx.signal.throwIfAborted(); if (error instanceof ProviderBudgetExceeded) throw error; result = { status: outcome(error) }; }
       const observedAt = result.observedAt ?? stamp();
       const ref = { type: restaurantVisitType, id: digest([ctx.principal.owner, ctx.operationId, restaurantVisitType]) };
       return ctx.edit(ref, async graph => {

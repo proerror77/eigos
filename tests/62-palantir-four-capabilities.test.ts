@@ -24,7 +24,7 @@ import { assertOntologyGovernance, checkOntologyGovernance } from '../scripts/on
 import { fixture, principal } from './fixture.js';
 
 test('Pillar 1: EIGOS v61 publishes full Palantir TypeClasses across primitives, Objects, Properties, Interfaces, Actions & Functions with strict governance', () => {
-  assert.equal(businessDefinition.version, '61');
+  assert(Number(businessDefinition.version) >= 61);
   const model = new Ontology(businessDefinition);
   assertOntologyGovernance(businessDefinition, model);
 

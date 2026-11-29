@@ -146,11 +146,17 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
         server.registerTool('select_task_places', {
           description: 'Confirm the original task’s current place candidates after the user has reviewed them.',
           inputSchema: z.strictObject({ taskId: z.uuid(), places: placeSelectionSchema }),
-        }, ({ taskId, places }) => response(async () => publicTask(await tasks.selectPlaces(p, taskId, places))));
+        }, ({ taskId, places }) => response(async () => {
+          await db.transaction(client => authorize(client));
+          return publicTask(await tasks.selectPlaces(p, taskId, places));
+        }));
         server.registerTool('supply_task_input', {
           description: 'Supply a requested city or endpoint, or retry a supplier read when the original task permits it.',
           inputSchema: z.strictObject({ taskId: z.uuid(), answer: taskInputAnswerSchema }),
-        }, ({ taskId, answer }) => response(async () => publicTask(await tasks.answerInput(p, taskId, answer))));
+        }, ({ taskId, answer }) => response(async () => {
+          await db.transaction(client => authorize(client));
+          return publicTask(await tasks.answerInput(p, taskId, answer));
+        }));
       } else {
         const hotelWorkflows = new HotelWorkflows(db, metadata, capabilities.functions);
         server.registerTool('list_learned_hotel_workflows', {

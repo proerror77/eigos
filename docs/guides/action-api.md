@@ -49,7 +49,7 @@ Function-backed Action 的 `function` 可以是 `edits: true` 的组件函数（
 从目标环境读取经过当前身份过滤的发布定义，例如用 `OntologyClient.describe()`，将 JSON 写入本地文件，再生成类型。
 
 ```sh
-node --import tsx scripts/generate-ontology-sdk.ts published-definition.json > ontology-bindings.ts
+node scripts/generate-ontology-sdk.js published-definition.json > ontology-bindings.ts
 ```
 
 在应用中将生成的 `Bindings` 用于现有客户端。

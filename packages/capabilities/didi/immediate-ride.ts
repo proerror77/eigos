@@ -90,7 +90,7 @@ export function immediateDidiRideFunctions(
     }, result.order, input.endpoints);
   };
   const resolveBooking = (actionName: string, linkedRoute: boolean) => prepareRideInquiry(
-    sources, functions, resolve, true, async (input, context, resolved) => {
+    db, sources, functions, resolve, true, async (input, context, resolved) => {
     const { origin, destination, quote, endpoints } = resolved;
     const { task } = interactiveTask(context);
     const source = await resolve(task.owner);

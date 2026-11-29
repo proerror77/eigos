@@ -56,7 +56,7 @@ test('a later projection compares only what was written in it', async () => {
     const graph = new Objects(f.db, f.model, await Access.load(f.db, principal));
     await graph.create(route('old'), { id: 'old', name: 'before the publication' });
     // A new publication copies the rows into its own projection, without history there.
-    const next = await f.metadata.publish(structuredClone(f.model.document), f.capabilities, f.publisher);
+    const next = await f.metadata.publish(structuredClone(f.model.document), f.capabilities, f.publisher, undefined, { stageCandidate: true });
     assert.notEqual(next.projection, f.model.projection);
     const later = new Objects(f.db, next, await Access.load(f.db, principal));
     await later.create(route('new'), { id: 'new', name: 'after the publication' });

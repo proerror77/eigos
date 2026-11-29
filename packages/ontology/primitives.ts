@@ -142,7 +142,7 @@ export function identityMap(names: readonly string[]): Record<string, string> {
 
 type ObjectMetadata = Partial<Pick<
   ObjectTypeDefinition,
-  'displayName' | 'primaryKey' | 'titleProperty' | 'bitemporal' | 'interfaces' | 'typeClasses' | 'classificationProperty' | 'classification' | 'groups' | 'status' | 'machinery' | 'renderHints'
+  'displayName' | 'primaryKey' | 'titleProperty' | 'bitemporal' | 'scope' | 'interfaces' | 'typeClasses' | 'classificationProperty' | 'classification' | 'groups' | 'status' | 'machinery' | 'renderHints'
 >>;
 
 export type DefineObjectSpec = ObjectMetadata & {
@@ -184,6 +184,7 @@ export function defineObject(spec: DefineObjectSpec): ObjectTypeDefinition {
     primaryKey: spec.primaryKey ?? 'id',
     titleProperty: spec.titleProperty ?? 'name',
     ...(spec.bitemporal !== undefined ? { bitemporal: spec.bitemporal } : {}),
+    ...(spec.scope ? { scope: spec.scope } : {}),
     properties,
     interfaces: spec.interfaces ?? {},
     ...(spec.typeClasses ? { typeClasses: spec.typeClasses } : {}),

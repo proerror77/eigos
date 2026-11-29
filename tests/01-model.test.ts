@@ -80,14 +80,14 @@ test('stale data, missing bindings and unfinished tasks cannot replace the live 
   const f = await fixture();
   try {
     const changed = structuredClone(f.model.document); changed.version = 'candidate';
-    const candidate = await f.metadata.prepare(changed, f.capabilities, f.publisher);
+    const candidate = await f.metadata.prepare(changed, f.capabilities, f.publisher, undefined, undefined, { stageCandidate: true });
     const objects = new Objects(f.db, f.model, f.access);
     await objects.create({ type: 'Route', id: 'concurrent' }, { id: 'concurrent', name: 'concurrent' });
     await assert.rejects(f.metadata.activate(candidate.release, f.capabilities, f.publisher), /Source data changed/);
     const missing = structuredClone(changed); missing.functionTypes.push({ apiName: 'NotImplemented', description: 'Missing implementation', parameters: { type: 'object', properties: {} }, returns: { type: 'boolean' } });
     await assert.rejects(f.metadata.prepare(missing, f.capabilities, f.publisher), /implementation/);
     const task = await f.tasks.submit(principal, { requestId: 'still-running', message: 'Wait for this intent' });
-    const replacement = await f.metadata.prepare(changed, f.capabilities, f.publisher);
+    const replacement = await f.metadata.prepare(changed, f.capabilities, f.publisher, undefined, undefined, { stageCandidate: true });
     await assert.rejects(f.metadata.activate(replacement.release, f.capabilities, f.publisher), /unfinished tasks/);
     assert.equal((await f.metadata.active()).release, f.model.release);
     await f.tasks.cancel(principal, task.id);

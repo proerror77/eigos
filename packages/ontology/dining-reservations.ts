@@ -137,13 +137,14 @@ export const diningMiniProgramCapabilities = {
 export const diningReservationMachinery: NonNullable<OntologyDocument['objectTypes'][number]['machinery']> = {
   states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
   transitions: [
-    { from: null, to: 'offered' },
+    { from: null, to: 'offered', action: 'PrepareDiningTestReservation' },
+    { from: null, to: 'offered', action: 'PrepareDiningMiniProgramTestReservation' },
     { from: 'offered', to: 'confirmed', action: 'SubmitDiningTestReservation' },
     { from: 'offered', to: 'unknown', action: 'SubmitDiningTestReservation' },
-    { from: 'unknown', to: 'confirmed' },
+    { from: 'unknown', to: 'confirmed', action: 'RefreshDiningTestReservation' },
     { from: 'confirmed', to: 'canceled', action: 'CancelDiningTestReservation' },
     { from: 'confirmed', to: 'unknown', action: 'CancelDiningTestReservation' },
-    { from: 'unknown', to: 'canceled' },
+    { from: 'unknown', to: 'canceled', action: 'RefreshDiningTestReservation' },
     { from: 'offered', to: 'expired' },
   ],
 };

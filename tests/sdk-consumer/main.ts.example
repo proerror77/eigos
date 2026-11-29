@@ -1,14 +1,21 @@
 import { OntologyClient, TypedOntologyClient, PersonalAgentClient } from '@mdn-foundry/sdk';
-import { publication, type Bindings } from '@mdn-foundry/eigos';
+import { publication, linkTargets, type Bindings } from '@mdn-foundry/eigos';
 
-export function connect(baseUrl:string, token:string) {
-  const options = {baseUrl,token,ontology:publication.id};
-  return { pa:new PersonalAgentClient<Bindings>(options), typed:new TypedOntologyClient<Bindings>(new OntologyClient(options)) };
+export { publication, linkTargets };
+
+export function connect(baseUrl:string, token:string, customFetch?: typeof fetch) {
+  const options = {baseUrl,token,ontology:publication.id,...(customFetch ? { fetch: customFetch } : {})};
+  return { pa:new PersonalAgentClient<Bindings>(options), typed:new TypedOntologyClient<Bindings>(new OntologyClient(options), linkTargets) };
 }
 export function saveHome(pa:PersonalAgentClient<Bindings>, address:string) {
   return pa.submitAction('save-home','SavePersonalPlace',{role:'home',city:'上海',address,confirmed:true,expectedRevision:0},'original-chat');
 }
-function checkTypeErrors(pa:PersonalAgentClient<Bindings>) {
+export function followRequestRoute(typed:TypedOntologyClient<Bindings, true>, id:string) {
+  return typed.follow({ type: 'RideRequest', id }, 'route');
+}
+function checkTypeErrors(pa:PersonalAgentClient<Bindings>, untargeted:TypedOntologyClient<Bindings>) {
+  // @ts-expect-error Without linkTargets, follow() requires an explicit target { type }.
+  void untargeted.follow({ type: 'RideRequest', id: 'r1' }, 'route');
   // @ts-expect-error A generated action name is required.
   void pa.submitAction('test','UnknownAction', {});
   // @ts-expect-error The published action requires an explicitly confirmed address.

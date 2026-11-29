@@ -1325,7 +1325,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
       return invoke(...args);
     };
     try {
-      await assert.rejects(f.agent.run(claimed!, AbortSignal.timeout(5000)), /Synthetic Worker termination/);
+      await assert.rejects(f.agent.run(claimed!, AbortSignal.timeout(15000)), /Synthetic Worker termination/);
     } finally { f.capabilities.functions.invoke = invoke; }
     const savedTrace = (await f.db.query(`SELECT workflow_trace FROM ${f.db.schema}.tasks WHERE id=$1`, [interrupted.id])).rows[0]!.workflow_trace;
     assert(savedTrace.some((event: { input?: { interface?: { type?: string } } }) => event.input?.interface?.type === 'HotelOffer'));

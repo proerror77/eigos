@@ -84,6 +84,12 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
     });
   };
 
+  const orderScope = (merchantOrderId: string, authorityId: string) => ({
+    merchantOrderId,
+    authorityId,
+    item: sandboxItem,
+  });
+
   return new Map<string, FunctionHandler>([
     ['createStripeSandboxOrder', async (raw, context) => {
       stage(context);
@@ -99,7 +105,7 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
       }
       await merchant.verifyAccount(context.signal);
       const snapshot = await operations.run(
-        context.principal.owner, merchantOrderId, { orderKey, authorityId: merchant.authorityId, item: sandboxItem },
+        context.principal.owner, merchantOrderId, orderScope(merchantOrderId, merchant.authorityId),
         context.assertDispatch, async () => {
           const { checkoutUrl: _checkoutUrl, ...receipt } = await merchant.create(merchantOrderId, context.signal);
           return receipt;
@@ -116,7 +122,18 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
       if (operation?.state !== 'unknown' && operation?.state !== 'dispatched')
         throw new Conflict('No unresolved Stripe sandbox operation exists for this PA');
       const merchant = await connector(context);
-      const snapshot = await merchant.read(merchantOrderId, sessionId, context.signal);
+      const snapshot = await operations.reconcile(
+        context.principal.owner,
+        merchantOrderId,
+        orderScope(merchantOrderId, merchant.authorityId),
+        async client => { await context.assertDispatch?.(client); },
+        async () => {
+          const { checkoutUrl: _checkoutUrl, ...receipt } = await merchant.read(merchantOrderId, sessionId, context.signal);
+          return receipt;
+        },
+        context.objects,
+      );
+      if (!snapshot) throw new Conflict('Stripe sandbox session could not be reconciled');
       return registerOrder(context, merchant, snapshot);
     }],
     ['prepareStripeLinkPayment', async (raw, context) => {

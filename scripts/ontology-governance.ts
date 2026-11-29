@@ -33,8 +33,15 @@ const BRITISH_CANCELLED = /(?:^|[_-])cancelled(?:$|[_-])/i;
 
 export const HIDDEN_PROVENANCE_PROPERTIES = new Set<string>([
   'bindingId',
+  'binding',
   'connectionRef',
   'sourceTaskId',
+  'sourceAuthority',
+  'authority',
+  'authorityId',
+  'deliveryAddressKey',
+  'quoteRef',
+  'operationRef',
   'inputDigest',
   'contentDigest',
   'proofDigest',
@@ -43,7 +50,6 @@ export const HIDDEN_PROVENANCE_PROPERTIES = new Set<string>([
   'approvalDigest',
   'profileDigest',
   'addressDigest',
-  'authority',
 ]);
 
 const REQUIRED_INTERFACE_IMPLEMENTATIONS: ReadonlyArray<{ objectType: string; interfaceType: string }> = [
@@ -228,13 +234,40 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
           });
         }
       }
-      if (HIDDEN_PROVENANCE_PROPERTIES.has(propName) && property.renderHints?.visibility !== 'hidden') {
-        violations.push({
-          rule: 'provenance-property-hidden',
-          resource: `${type.apiName}.${propName}`,
-          message: `Technical provenance property ${type.apiName}.${propName} must set renderHints.visibility='hidden'`,
-        });
+      if (HIDDEN_PROVENANCE_PROPERTIES.has(propName)) {
+        if (property.renderHints?.visibility !== 'hidden') {
+          violations.push({
+            rule: 'provenance-property-hidden',
+            resource: `${type.apiName}.${propName}`,
+            message: `Technical provenance property ${type.apiName}.${propName} must set renderHints.visibility='hidden'`,
+          });
+        }
+        if (!property.classification || property.classification.sensitivity === 'PUBLIC') {
+          violations.push({
+            rule: 'provenance-property-classified',
+            resource: `${type.apiName}.${propName}`,
+            message: `Technical provenance property ${type.apiName}.${propName} must declare non-public classification`,
+          });
+        }
       }
+    }
+  }
+
+  // 6b. Every FunctionType must declare explicit dependencies (and never leak GeometryAsset onto unrelated functions).
+  const geometryFunctions = new Set(['registerGeometry', 'annotateGeometry']);
+  for (const fn of document.functionTypes) {
+    if (!fn.dependencies) {
+      violations.push({
+        rule: 'function-dependencies-required',
+        resource: fn.apiName,
+        message: `FunctionType ${fn.apiName} must declare explicit dependencies`,
+      });
+    } else if (!geometryFunctions.has(fn.apiName) && fn.dependencies.objectTypes?.includes('GeometryAsset')) {
+      violations.push({
+        rule: 'function-dependencies-geometry-clobber',
+        resource: fn.apiName,
+        message: `FunctionType ${fn.apiName} must not inherit GeometryAsset fallback dependencies`,
+      });
     }
   }
 

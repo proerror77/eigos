@@ -1,10 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { Conflict, digest } from '../../core/identity.js';
 import type { ObjectData } from '../../ontology/schema.js';
+import type { Database } from '../../runtime/database.js';
 import type { FunctionContext } from '../../runtime/functions.js';
+import { ProviderBudgets, ProviderResilience } from '../../runtime/provider-budgets.js';
 import type { SourceResolver } from './functions.js';
 
-export async function readDidiDriving(resolve: SourceResolver, origin: ObjectData, destination: ObjectData, context: FunctionContext) {
+const didiGatesByDb = new WeakMap<Database, { budgets: ProviderBudgets; resilience: ProviderResilience }>();
+
+export function didiProviderGates(db: Database) {
+  let gates = didiGatesByDb.get(db);
+  if (!gates) {
+    gates = { budgets: new ProviderBudgets(db), resilience: new ProviderResilience() };
+    didiGatesByDb.set(db, gates);
+  }
+  return gates;
+}
+
+export async function runDidiBudgeted<T>(db: Database, context: FunctionContext, operation: string, run: () => Promise<T>): Promise<T> {
+  const { budgets, resilience } = didiProviderGates(db);
+  await budgets.take(context.principal.owner, 'Didi');
+  context.signal.throwIfAborted();
+  return resilience.execute('Didi', { owner: context.principal.owner, operation }, () => run(), context.signal);
+}
+
+export async function readDidiDriving(
+  resolve: SourceResolver,
+  origin: ObjectData,
+  destination: ObjectData,
+  context: FunctionContext,
+  db?: Database,
+) {
   const source = await resolve(context.principal.owner);
   await source.assertCurrent();
   context.objects.access.source(context.objects.model, 'Didi');
@@ -18,7 +44,7 @@ export async function readDidiDriving(resolve: SourceResolver, origin: ObjectDat
     return `${c.lng},${c.lat}`;
   };
   const input = { origin: point(origin), destination: point(destination), need_geo: false };
-  const result = await source.connector.invoke(
+  const invoke = () => source.connector.invoke(
     { requestId: context.taskId ?? context.operationId ?? randomUUID(), requestRevision: 1 },
     'maps_direction_driving',
     input,
@@ -28,6 +54,9 @@ export async function readDidiDriving(resolve: SourceResolver, origin: ObjectDat
       await source.assertCurrent();
     },
   );
+  const result = db
+    ? await runDidiBudgeted(db, context, 'maps_direction_driving', invoke)
+    : await invoke();
   if (
     result.data.kind !== 'driving' ||
     result.receipt.inputDigest !== digest(input) ||

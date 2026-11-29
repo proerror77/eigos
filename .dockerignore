@@ -16,7 +16,6 @@
 !scripts/build.mjs
 !scripts/build-engine.mjs
 !scripts/manage-installation.ts
-!scripts/generate-ontology-sdk.ts
 !scripts/eigos-administration.ts
 !scripts/ontology.ts
 !scripts/ontology-governance.ts
