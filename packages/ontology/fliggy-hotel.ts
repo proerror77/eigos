@@ -3,6 +3,7 @@ import {
   cents,
   defineObject,
   evidenceOf,
+  identityMap,
   isoDate,
   isoTimestamp,
   jsonSchema,
@@ -10,6 +11,7 @@ import {
   sha256Digest,
   toFunctionName,
 } from './primitives.js';
+import { travelBookingInterfaceName, travelBookingPropertyNames } from './order-contracts.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { observationStatus } from './watch-contract.js';
 
@@ -101,6 +103,15 @@ export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'func
           description: 'Outcome of bounded original-order cancellation checks, independent of refund settlement.',
           required: false,
           schema: jsonSchema(observationStatus),
+        },
+      },
+      interfaces: {
+        [travelBookingInterfaceName]: {
+          properties: identityMap(travelBookingPropertyNames),
+          links: {},
+          actions: {
+            refresh: { action: 'RefreshFliggyHotelBooking', parameters: { booking: 'booking' } },
+          },
         },
       },
     }),

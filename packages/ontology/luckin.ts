@@ -3,12 +3,14 @@ import {
   cents,
   defineLink,
   defineObject,
+  identityMap,
   isoTimestamp as time,
   jsonSchema as json,
   positiveInt,
   sha256Digest,
   trimmedText,
 } from './primitives.js';
+import { foodServiceOrderInterfaceName, foodServiceOrderPropertyNames } from './order-contracts.js';
 import { coordinates, requestLocationForService, serviceLocation } from './location.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 
@@ -122,6 +124,16 @@ export const luckinDefinition: Pick<OntologyDocument, 'objectTypes' | 'linkTypes
       apiName: pickupOrderType, displayName: '瑞幸到店自取订单',
       description: 'Supplier-backed Luckin preview, precise approved terms and, after PA confirmation, the original merchant order ID.',
       shape: orderShape,
+      interfaces: {
+        [foodServiceOrderInterfaceName]: {
+          properties: identityMap(foodServiceOrderPropertyNames),
+          links: {},
+          actions: {
+            submit: { action: 'SubmitLuckinPickup', parameters: { order: 'order' } },
+            refresh: { action: 'RefreshLuckinPickupStatus', parameters: { order: 'order' } },
+          },
+        },
+      },
     }),
     defineObject({
       apiName: luckinShopType, displayName: '瑞幸门店', description: 'A Luckin store observed in a verified pickup quote.',
