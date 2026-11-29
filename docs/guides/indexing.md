@@ -37,9 +37,11 @@
   - 主体必须能读取每个被订阅的类型，能看到每个被订阅的链接，并且有 `tasks:write`，因为每次唤醒都是一个任务。
   - 同一个 `requestId` 再次订阅，得到的是同一个订阅。
 - **唤醒：**
-  - Indexer 的扫描每秒最多检查每个订阅一次，用 `footprintChanges` 读取位置之后的提交窗口，每次最多 500 个提交。
+  - `record_change_commit()` 触发器在提交 `change_commits` 后通过 `pg_notify('eigos_changes', 'ready')` 即时唤醒 Indexer 的消费循环（1 秒轮询作为保底）；`ChangeSubscriptions.scanOne` 按 owner 最久未扫描时间做跨租户公平轮询。
+  - Indexer 每次用 `footprintChanges` 读取位置之后的提交窗口，每次最多 500 个提交。
   - 窗口里有提交改动了足迹，就以订阅的主体身份，在订阅的会话里提交一个唤醒任务。任务的消息是 JSON：`{ event: 'ontology_changes', subscription, commits: { after, through }, types, links }`，其中 `types` 和 `links` 是窗口改动到的那一部分足迹。
   - 没有改动足迹的提交，只推进位置。
+- **消费者延迟观测：** `change_consumer_lag` 服务（`consumerLag`）报告同一 owner 下所有 Funnel 05.4 消费者（`subscription`、`observation`、`semantic_index`、`object_rule`）的提交序号滞后与最老未消费提交时间。
 - **不漏、不重复：**
   - 唤醒任务的 `requestId` 是 `subscription:<id>:<after>`。位置推进在提交这个任务的同一个事务里完成，条件是位置还是读到的值。
   - 并发的分发器读到同一个起点时，只有一个能推进位置，另一个的任务按 `requestId` 去重，窗口因此首尾相接。
@@ -84,6 +86,8 @@ node --import tsx scripts/ontology.ts audit --owner=<subject> [--table=edit_hist
 - **消费方：** 这个月所有提交都早于该 owner 的边界。边界取下列位置中最早的一个，即任何消费方还没读到的位置：
   - 保留期之后的第一个提交；
   - 未取消的变化订阅的 `position`；
+  - 处于 `watching` 状态的持续关注的 `watch_commit`；
+  - 处于 `active` 状态的语义增量索引游标（`semantic_index_cursors`）的 `position`；
   - 打开的持久 Scenario 的 `sync_position`；
   - 启用的对象规则的位置（过程规则的 `process_commit`、对象集规则的 `match_commit`）。
 

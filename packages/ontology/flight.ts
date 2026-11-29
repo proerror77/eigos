@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
+import { timeSeriesRefJsonSchema, timeSeriesRefSchema } from './time-series.js';
 
 const iata = z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/);
 const fnum = z.string().trim().toUpperCase().regex(/^[A-Z0-9]{2}[0-9]{1,4}[A-Z]?$/);
@@ -65,6 +67,8 @@ export const flightWatch = z.strictObject({
   alertVersion: z.number().int().nonnegative(),
   liveTracking: liveTracking.extend({ authorityId }).nullable().optional(),
   bookedLeg: bookedLeg.optional(),
+  trackSeries: geotemporalSeriesRefSchema.optional(),
+  altitudeSeries: timeSeriesRefSchema.optional(),
 });
 export const flightWatchRead = flightWatch.pick({
   state: true, reason: true, checks: true, nextCheckAt: true, checkedAt: true,
@@ -90,8 +94,21 @@ export const flightDefinition: Pick<OntologyDocument, 'objectTypes' | 'functionT
   objectTypes: [{
     apiName: flightWatchType, displayName: 'Flight watch', primaryKey: 'id', titleProperty: 'name', interfaces: {},
     description: 'A user-authorized bounded watch on a selected flight leg with supplier-backed state and versioned changes.',
-    properties: Object.fromEntries(Object.entries(flightWatch.shape)
-      .map(([name, schema]) => [name, { description: name, required: name !== 'liveTracking' && name !== 'bookedLeg', schema: json(schema) }])),
+    properties: {
+      ...Object.fromEntries(Object.entries(flightWatch.shape)
+        .filter(([name]) => name !== 'trackSeries' && name !== 'altitudeSeries')
+        .map(([name, schema]) => [name, { description: name, required: name !== 'liveTracking' && name !== 'bookedLeg', schema: json(schema) }])),
+      trackSeries: {
+        description: 'Independent geotemporal trajectory series reference (explicit CRS) for live aircraft telemetry.',
+        required: false,
+        schema: geotemporalSeriesRefJsonSchema,
+      },
+      altitudeSeries: {
+        description: 'Independent numeric time-series reference for aircraft altitude telemetry.',
+        required: false,
+        schema: timeSeriesRefJsonSchema,
+      },
+    },
   }],
   linkTypes: [{apiName:'FliggyFlightBookingWatch', description:'Operational watch authorized for this original ticketed booking and segment',
     from:{type:'FliggyFlightBooking',name:'itineraryWatches',cardinality:'many'},

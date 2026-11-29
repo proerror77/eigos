@@ -3,6 +3,7 @@
 本文列出 2026-11-26 之后的工作：每一条线的阶段、依赖、验收标准和规模，以及先后顺序。各阶段的设计依据见：
 - 查询内核：[查询内核](query-kernel.md)
 - Functions、Scenarios 和 Machinery：[Palantir 对标计划](palantir-parity.md)
+- 动态感知本体后续演进（P1–P5，Wave 1–4）：[动态感知本体演进蓝图](dynamic-perception-ontology.md)
 
 规模按 PR 数估计，是当前的判断，会随调研调整。每个阶段都按项目规则交付：
 - PR 写明依据链接、实现边界和测试；

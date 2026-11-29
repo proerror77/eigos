@@ -180,7 +180,7 @@ try {
       )
         throw new Error('Use a dedicated read-only projection login with BYPASSRLS');
       await db.query(`GRANT USAGE ON SCHEMA ${db.schema} TO "${role}";
-        GRANT SELECT ON ${['storage_identity', 'vm_installation', 'objects', 'links', 'releases', 'edit_history', 'link_history', 'change_commits', 'scenarios', 'scenario_objects', 'scenario_links'].map((t) => db.schema + '.' + t).join(',')} TO "${role}"`);
+        GRANT SELECT ON ${['storage_identity', 'vm_installation', 'objects', 'links', 'releases', 'edit_history', 'link_history', 'change_commits', 'time_series_points', 'scenarios', 'scenario_objects', 'scenario_links'].map((t) => db.schema + '.' + t).join(',')} TO "${role}"`);
     }
     const actual = await storage();
     const result = {

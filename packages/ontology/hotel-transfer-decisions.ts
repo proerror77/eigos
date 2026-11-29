@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { sandboxAgentCapability } from './agent-profiles.js';
+import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import { decisionAssessment, scenarioDecisionSchema, transferLessonReference } from './scenario-decision.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
@@ -50,7 +51,19 @@ export const hotelTransferDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
   objectTypes: [{
     ...tag, apiName: transferDecisionType, displayName: '酒店接驳决策',
     description: 'A synthetic itinerary decision bound to a confirmed Scenario review.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {},
+    primaryKey: 'id', titleProperty: 'name',
+    interfaces: {
+      [decisionRecordInterfaceName]: {
+        properties: {
+          id: 'id', name: 'name', date: 'date', matchKey: 'matchKey', release: 'release',
+          scenarioId: 'scenarioId', scenarioRevision: 'scenarioRevision', snapshot: 'snapshot',
+          reviewer: 'reviewer', approvedAt: 'approvedAt', verifyBy: 'verifyBy',
+          judgment: 'judgment', outcome: 'result', adoptedLesson: 'adoptedLesson',
+        },
+        links: { observation: 'observation' },
+        actions: {},
+      },
+    },
     properties: fields({
       id: z.string(), name: z.string(), date: z.iso.date(), matchKey: z.string(),
       release: z.string(), scenarioId: z.uuid(), scenarioRevision: z.number().int().positive(),
@@ -62,7 +75,15 @@ export const hotelTransferDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
   }, {
     ...tag, apiName: transferObservationType, displayName: '合成接驳回执',
     description: 'An independent authenticated synthetic feed observation of a transfer.',
-    primaryKey: 'id', titleProperty: 'id', interfaces: {}, properties: fields(transferObservation.shape),
+    primaryKey: 'id', titleProperty: 'id',
+    interfaces: {
+      [decisionOutcomeObservationInterfaceName]: {
+        properties: { id: 'id', decisionId: 'decisionId', observedAt: 'observedAt', evidence: 'evidence' },
+        links: {},
+        actions: {},
+      },
+    },
+    properties: fields(transferObservation.shape),
   }],
   linkTypes: [
     { apiName: transferPlanLink, description: 'Original itinerary associated with the decision.',

@@ -30,8 +30,12 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
   'export_package', 'import_package', 'migrate_definitions', 'migrate_data', 'migration_receipt',
   // Semantic indexing
   'semantic_configure', 'semantic_index', 'semantic_status',
-  // Source indexing & materialization
+  'semantic_enable_auto_index', 'semantic_disable_auto_index',
+  // Source indexing, inbound ingestion, time series & materialization
   'submit_index', 'index_status', 'retry_index', 'cancel_index',
+  'change_consumer_lag',
+  'create_inbound_listener', 'list_inbound_listeners', 'revoke_inbound_listener', 'inbound_listener_deliveries',
+  'submit_stream_batch', 'ingest_time_series',
   'materialize', 'read_materialization', 'materialized_links',
   // Entities, policies & views
   'bind_entity', 'entity_history', 'edit_policy', 'save_object_view',

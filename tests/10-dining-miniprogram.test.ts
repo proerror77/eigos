@@ -99,13 +99,21 @@ else if (command.startsWith('exec-out cat /data/local/tmp/eigos-dining-')) conso
 else if (!command.startsWith('shell uiautomator dump /data/local/tmp/eigos-dining-') &&
          !command.startsWith('shell rm /data/local/tmp/eigos-dining-')) process.exit(2);
 `, { mode: 0o700 });
+    const approvedAt = new Date().toISOString();
     f = await fixture({
       model: 'synthetic-mini-program-agent',
       async run(prompt, tools) {
         if (prompt.includes('inspect mini-program slots')) {
           await tools.get('complete_with_function')!.invoke({ function: 'readDiningMiniProgramAvailability', input: query });
         } else {
-          await tools.get('apply_action')!.invoke({ action: 'SubmitDiningTestReservation', input: { reservation } });
+          await tools.get('apply_action')!.invoke({
+            action: 'SubmitDiningTestReservation',
+            input: {
+              reservation,
+              approval: { termsDigest: digest(terms), approvedAt },
+              contact: { name: 'Mini Program Guest', phone: 'relay-5821' },
+            },
+          });
           await tools.get('complete_with_function')!.invoke({ function: 'readDiningReservation', input: { reservation } });
         }
       },
