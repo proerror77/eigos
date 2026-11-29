@@ -31,7 +31,7 @@ test('a lost web confirmation reconciles the original test order and never repea
     assert.equal(initial.state, 'offered');
     const confirmInput = {
       reservation,
-      approval: { termsDigest: initial.termsDigest, approvedAt: '2026-11-28T10:00:00+08:00' },
+      approval: { termsDigest: initial.termsDigest, approvedAt: new Date().toISOString() },
       contact: { name: 'Test User', phone: 'relay-5821' },
     };
     await assert.rejects(apply('RefreshDiningTestReservation', { reservation }, 'before-submit'), /no original submission/);

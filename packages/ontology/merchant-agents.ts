@@ -36,7 +36,7 @@ export const merchantAgentData = z.strictObject({
   verifiedSteps: z.array(z.enum(['hold', 'confirm', 'cancel', 'reconcile'])).max(4),
   lastVerifiedAt: time.optional(),
   verificationDigest: sha256.optional(),
-  rejectionReason: z.string().max(500).optional(),
+  rejectionReason: z.string().max(500).nullable().optional(),
 });
 
 export const registerMerchantAgentInput = z.strictObject({

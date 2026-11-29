@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Access } from '../packages/runtime/access.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { KernelClient, queryWithKernel } from '../packages/runtime/kernel/client.js';
 import { Objects, querySchema } from '../packages/runtime/objects.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
@@ -114,6 +114,20 @@ test('EIGOS v53 Wave 3 P4A: FlightWatch TimeSeriesRef & GTSR parity across Rust 
 
     const watchRef = { type: 'FlightWatch', id: 'fw-mu5101' };
     await graph.create(watchRef, makeFlightWatch(watchRef.id));
+
+    await assert.rejects(
+      services.get('ingest_time_series')!.invoke(principal, {
+        sync: 'fr24-live-altitude',
+        seriesId: 'MU5101-20261201',
+        points: [{ ts: '2026-12-01T08:00:00.000Z', value: 10000 }],
+      }),
+      /Permission required: ingest_source/i,
+    );
+    await setGrants(f.db, principal.owner, [
+      ...businessGrants(f.model, true),
+      { resource: 'Eigos/timeseries/fr24-live-altitude', permission: 'ingest_source' },
+      { resource: 'Eigos/timeseries/fr24-live-track', permission: 'ingest_source' },
+    ]);
 
     await services.get('ingest_time_series')!.invoke(principal, {
       sync: 'fr24-live-altitude',

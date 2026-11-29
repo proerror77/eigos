@@ -13,6 +13,7 @@ import { diningReservationData } from '../packages/ontology/dining-reservations.
 import { merchantAgentBookingData, merchantAgentData } from '../packages/ontology/merchant-agents.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { networkContract } from '../packages/ontology/network-contract.js';
+import { businessGrants, setGrants } from '../packages/runtime/access.js';
 import { ExecutionTrace } from '../packages/runtime/execution-trace.js';
 import {
   buildMerchantAgentCard,
@@ -185,7 +186,7 @@ test('EIGOS v54 Wave 4 P5B: Gateway Agent Card advertises EigosNetwork v2 and Di
 
     const confirmCall = f.model.resolveAction(reservation, 'NetTableReservation', 'confirm', {
       commitment: reservation,
-      approval: { termsDigest: offered.termsDigest, approvedAt: '2026-12-01T10:00:00+08:00' },
+      approval: { termsDigest: offered.termsDigest, approvedAt: new Date().toISOString() },
       contact: { name: 'Guest', phone: 'relay-9001' },
     });
     await f.capabilities.actions.apply(f.access, f.model, confirmCall.action, confirmCall.input, 'w4-confirm');
@@ -203,6 +204,12 @@ test('EIGOS v54 Wave 4 P5B: Gateway Agent Card advertises EigosNetwork v2 and Di
     assert.equal(canceled.state, 'canceled');
     assert.equal(canceled.receipts.length, 2);
     assert.equal(canceled.receipts[1]!.step, 'cancel');
+
+    // Re-submitting or refreshing a canceled dining reservation must be rejected!
+    await assert.rejects(
+      f.capabilities.actions.apply(f.access, f.model, confirmCall.action, confirmCall.input, 'w4-resubmit-after-cancel'),
+      /Canceled dining reservations/i,
+    );
   } finally {
     if (gateway) await new Promise<void>(resolve => gateway!.close(() => resolve()));
     await f?.close();
@@ -215,12 +222,29 @@ test('EIGOS v54 Wave 4 P5B: MerchantAgent synthetic admission gate rejects rogue
   const goodMerchant = await startSyntheticMerchantAgent({ name: 'NanxiangBistro' });
   const rogueMerchant = await startSyntheticMerchantAgent({ name: 'RogueBistro', tamperSignature: true });
   const staleMerchant = await startSyntheticMerchantAgent({ name: 'StaleContractBistro', wrongContractDigest: true });
-  const f = await fixture();
+  const f = await fixture(undefined, undefined, undefined, undefined, {}, {}, { sandbox: true });
 
   try {
     const objects = new Objects(f.db, f.model, f.access);
     const apply = (action: string, input: Record<string, unknown>, requestId: string) =>
       f.capabilities.actions.apply(f.access, f.model, action, input, requestId);
+
+    // 0. Non-admin without manage_definition is denied RegisterMerchantAgent!
+    await assert.rejects(
+      apply('RegisterMerchantAgent', {
+        id: 'merchant-denied',
+        name: 'Denied Bistro',
+        agentCardUrl: goodMerchant.agentCardUrl,
+        a2aEndpoint: goodMerchant.a2aEndpoint,
+        jwksUri: goodMerchant.jwksUri,
+      }, 'reg-denied'),
+      /Permission required: manage_definition/i,
+    );
+    await setGrants(f.db, principal.owner, [
+      ...businessGrants(f.model, true),
+      { resource: f.model.document.id, permission: 'manage_definition' },
+    ]);
+    await f.access.refresh();
 
     // 1. Register compliant merchant -> initially pending_verification & routable=false!
     const goodRef = await apply('RegisterMerchantAgent', {
@@ -297,7 +321,7 @@ test('EIGOS v54 Wave 4 P5B: MerchantAgent synthetic admission gate rejects rogue
 
     const confirmCall = f.model.resolveAction(bookingRef, 'NetTableReservation', 'confirm', {
       commitment: bookingRef,
-      approval: { termsDigest: offered.termsDigest, approvedAt: '2026-12-01T10:05:00+08:00' },
+      approval: { termsDigest: offered.termsDigest, approvedAt: new Date().toISOString() },
       contact: { name: 'VIP Guest', phone: 'relay-8888' },
     });
     await apply(confirmCall.action, confirmCall.input, 'live-confirm');
@@ -306,10 +330,11 @@ test('EIGOS v54 Wave 4 P5B: MerchantAgent synthetic admission gate rejects rogue
     assert.equal(confirmed.receipts.length, 2);
     assert.equal(confirmed.receipts[1]!.evidence, 'merchant_signed');
 
-    // Verify execution_trace recorded the Ed25519 commitment-receipt verification event!
+    // Verify execution_trace recorded the Ed25519 commitment-receipt verification event atomically!
     const trace = await new ExecutionTrace(f.db, f.metadata).read(f.access, f.model.document.id, { requestId: 'live-confirm' });
     const receiptEvent = trace.events.find(e => e.kind === 'commitment-receipt');
     assert.ok(receiptEvent, 'Confirmed MerchantAgentBooking writes commitment-receipt verification evidence to execution_trace');
+    assert.equal(receiptEvent.merchantAgent, goodRef.id);
     assert.equal(receiptEvent.step, 'confirm');
     assert.equal(receiptEvent.termsDigest, offered.termsDigest);
     assert.equal(receiptEvent.keyId, 'key-NanxiangBistro');

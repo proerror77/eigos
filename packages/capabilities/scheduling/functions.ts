@@ -129,11 +129,11 @@ export async function validate(objects: Reader, plan: ObjectRef, sourceTrip?:Obj
   return { valid: violations.length === 0, evaluatedAt:new Date(now).toISOString(), violations, calendarEvidence: state.calendars.map(c => ({ resource: c.resource.ref, sourceVersion: c.snapshot.properties.sourceVersion, observedAt: c.snapshot.properties.observedAt, expiresAt: c.snapshot.properties.expiresAt, evidence: c.snapshot.properties.evidence })), externalCalendarUpdated: false };
 }
 
-export function schedulingFunctions(db: Database, getFunctions?: () => Functions): ReadonlyMap<string, FunctionHandler> {
+export function schedulingFunctions(db: Database, getFunctions: () => Functions): ReadonlyMap<string, FunctionHandler> {
   const fallbackDecisions = db.sandboxEnabled ? transferDecisionSupport(db) : undefined;
   const scenariosFor = () => new Scenarios(
     db,
-    getFunctions ? composeDecisionSupport(new DecisionLoopEngine(db, getFunctions()), fallbackDecisions) : fallbackDecisions,
+    composeDecisionSupport(new DecisionLoopEngine(db, getFunctions()), fallbackDecisions),
   );
   const proposedTimes=async(objects:Reader)=>{
     if(!objects.model.scenario)return new Set<string>();

@@ -512,6 +512,7 @@ businessDefinition.objectTypes.find(type => type.apiName === 'ItineraryContinuit
     { from: 'pending_observation', to: 'verified' },
     { from: 'ready_for_review', to: 'verified' },
     { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
   ],
 };
 

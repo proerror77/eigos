@@ -139,7 +139,7 @@ export function createCapabilities(
     ...itineraryContinuityFunctions(db, () => capabilities.actions),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
-    ...itineraryDecisionFunctions(),
+    ...itineraryDecisionFunctions(db),
     ...diningResearch(connections.xiaohongshu, connections.xiaohongshuFetch),
     ...dianpingFunctions(connections.dianping, connections.dianpingFetch),
     ...restaurantFunctions(getFunctions, {
