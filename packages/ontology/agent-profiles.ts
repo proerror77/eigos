@@ -1,7 +1,17 @@
-import { deliveryAddressNames, deliveryAddressType } from './delivery-addresses.js';
+import {
+  deliveryAddressNames, deliveryAddressType, localDeliverySearchAddressLink, personalDeliveryAddressLink,
+} from './delivery-addresses.js';
 import { personalPlaceType, savePersonalPlace } from './personal-places.js';
-import { localDeliveryProviders } from './local-delivery.js';
-import { deliveryTradeServices } from './local-delivery-trade.js';
+import {
+  localDeliveryAddressedSearchAction, localDeliveryAddressedSearchRead, localDeliveryInquiryInterface,
+  localDeliveryProviders, localDeliverySearchAction, localDeliverySearchRead, localDeliverySearchType,
+} from './local-delivery.js';
+import {
+  deliveryTradeServices, localDeliveryCartChangeType, localDeliveryCartCheckoutLink,
+  localDeliveryCartEditingInterface, localDeliveryCheckoutOrderLink, localDeliveryCheckoutType,
+  localDeliveryOrderType, localDeliveryOrderingInterface, localDeliverySearchCartLink,
+  localDeliveryTradeActions, localDeliveryTradeReads,
+} from './local-delivery-trade.js';
 import { bookWithEndpoints, estimateWithEndpoints, immediateRideRouteLink } from './didi-ride-endpoints.js';
 import { bookImmediateRideAction, immediateRideInterface, immediateRideType, reconcileImmediateRideAction } from './didi-immediate-ride.js';
 import { amapObservations } from './amap-observations.js';
@@ -159,31 +169,45 @@ export const businessAgentProfiles: AgentProfile[] = [
     ],
   },
   ...localDeliveryProviders.map(provider => {
-    const service = deliveryTradeServices[provider], { search, names, read } = service;
+    const service = deliveryTradeServices[provider], { read } = service;
     const taobao = provider === 'TaobaoInstantDelivery', address = deliveryAddressNames(provider);
     return {
       apiName: provider,
       terms: taobao ? ['淘宝闪购', '闪购', '淘宝外卖', 'taobao instant delivery'] : ['盒马', '盒马鲜生', 'hema', 'freshippo'],
-      objects: [search.object, service.cartChangeType, service.checkoutType, service.orderType, deliveryAddressType, personalPlaceType],
-      interfaces: [search.inquiry, service.cartContract, service.orderContract],
-      actions: [search.action, address.search, address.bind, names.change, names.preview, names.submit, names.preparePayment, names.refresh,
-        names.stopObservation, taobao ? names.pay : names.selectWindow],
-      links: [service.searchCartLink, service.cartCheckoutLink, service.checkoutOrderLink, address.searchLink, address.personalLink],
-      functions: [search.read, address.readSearch, address.list, ...Object.values(read)],
+      objects: [
+        localDeliverySearchType, localDeliveryCartChangeType, localDeliveryCheckoutType, localDeliveryOrderType,
+        deliveryAddressType, personalPlaceType,
+      ],
+      interfaces: [localDeliveryInquiryInterface, localDeliveryCartEditingInterface, localDeliveryOrderingInterface],
+      actions: [
+        localDeliverySearchAction, localDeliveryAddressedSearchAction, address.bind,
+        localDeliveryTradeActions.change, localDeliveryTradeActions.preview, localDeliveryTradeActions.submit,
+        localDeliveryTradeActions.preparePayment, localDeliveryTradeActions.refresh,
+        localDeliveryTradeActions.stopObservation,
+        taobao ? localDeliveryTradeActions.pay : localDeliveryTradeActions.selectWindow,
+      ],
+      links: [
+        localDeliverySearchCartLink, localDeliveryCartCheckoutLink, localDeliveryCheckoutOrderLink,
+        localDeliverySearchAddressLink, personalDeliveryAddressLink,
+      ],
+      functions: [
+        localDeliverySearchRead, localDeliveryAddressedSearchRead, address.list,
+        localDeliveryTradeReads.cartChange, localDeliveryTradeReads.checkout, ...Object.values(read),
+      ],
       instructions: [
-        { action: address.search, function: address.readSearch, text:
-          'Use complete_with_action with ' + search.inquiry + '.searchAt and ' + address.readSearch + ' (resultParameter: search). For delivery to home or work, query PersonalPlace by role with select [id, name, role] and supply destination source personal with its reference. Use source selected only when the account’s selected address is appropriate for the request. For a request to deliver to the user here, ask them to confirm the actual delivery address in the supplier account before using the selected address. An unlinked or changed address requires review. Preserve the resulting deliveryAddress reference and original search for later operations.' },
+        { action: localDeliveryAddressedSearchAction, function: localDeliveryAddressedSearchRead, text:
+          'Use complete_with_action with ' + localDeliveryInquiryInterface + '.searchAt on ' + localDeliverySearchType + ' (provider: ' + provider + ') and ' + localDeliveryAddressedSearchRead + ' (resultParameter: search). For delivery to home or work, query PersonalPlace by role with select [id, name, role] and supply destination source personal with its reference. Use source selected only when the account’s selected address is appropriate for the request. For a request to deliver to the user here, ask them to confirm the actual delivery address in the supplier account before using the selected address. An unlinked or changed address requires review. Preserve the resulting deliveryAddress reference and original search for later operations.' },
         { action: address.bind, function: address.list, text:
           'Read this supplier account’s delivery addresses. Bind an address to a PersonalPlace only after the user reviews and confirms that exact address and role. Use its addressKey and the current PersonalPlace revision.' },
-        { action: search.action, function: search.read, text: taobao
-          ? 'For an account-selected legacy search, use the Taobao Instant Delivery account for dishes, nearby stores or menus. A Hema merchant returned by this source is a Taobao Instant Delivery observation.'
-          : 'For an account-selected legacy search, use the direct Hema account and its selected delivery groups. Report listed prices, checked SKU stock, unknown quantities and verification requirements.' },
-        { action: names.submit, function: read.checkout,
-          text: 'Use ' + service.cartContract + '.change and ' + service.orderContract +
-            '.submit with complete_with_action. Pass the original search reference when changing the cart. Preserve the original checkout and PA approval from this service.' },
+        { action: localDeliverySearchAction, function: localDeliverySearchRead, text: taobao
+          ? 'For an account-selected legacy search, use provider TaobaoInstantDelivery for dishes, nearby stores or menus. A Hema merchant returned by this source is a Taobao Instant Delivery observation.'
+          : 'For an account-selected legacy search, use provider Hema for the direct Hema account and its selected delivery groups. Report listed prices, checked SKU stock, unknown quantities and verification requirements.' },
+        { action: localDeliveryTradeActions.submit, function: localDeliveryTradeReads.checkout,
+          text: 'Use ' + localDeliveryCartEditingInterface + '.change on ' + localDeliveryCartChangeType + ' and ' + localDeliveryOrderingInterface +
+            '.submit on ' + localDeliveryCheckoutType + ' with complete_with_action. Pass the original search reference when changing the cart. Preserve the original checkout and PA approval from this provider.' },
         taobao
-          ? { action: names.pay, text: 'Obtain separate approval for the original Taobao Instant Delivery amount, then refresh its independent payment state.' }
-          : { action: names.preparePayment, text: 'Hand off only the original Hema order to the Hema official app for payment.' },
+          ? { action: localDeliveryTradeActions.pay, text: 'Use LocalDeliveryOrdering.pay to obtain separate approval for the original Taobao Instant Delivery amount, then refresh its independent payment state.' }
+          : { action: localDeliveryTradeActions.preparePayment, text: 'Use LocalDeliveryOrdering.selectWindow when a Hema delivery window is required, and hand off only the original Hema order to the Hema official app for payment.' },
       ],
     };
   }),

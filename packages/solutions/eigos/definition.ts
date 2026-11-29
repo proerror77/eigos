@@ -17,8 +17,12 @@ import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusT
 import { deliveryFunctions } from '../../ontology/delivery.js';
 import { personalPlaceDefinition, personalPlaceType, personalPlaceVersionType } from '../../ontology/personal-places.js';
 import { buildDidiInteractiveComposition } from '../../ontology/didi-ride-endpoints.js';
-import { localDeliveryDefinition, localDeliveryProviders } from '../../ontology/local-delivery.js';
-import { deliveryTradeServices, hemaCheckoutStates, localDeliveryTradeDefinition, taobaoCheckoutStates } from '../../ontology/local-delivery-trade.js';
+import { localDeliveryDefinition, localDeliverySearchType } from '../../ontology/local-delivery.js';
+import {
+  localDeliveryCartChangeType, localDeliveryCheckoutObservationLogType, localDeliveryCheckoutStateLogType,
+  localDeliveryCheckoutStates, localDeliveryCheckoutType, localDeliveryOrderFulfillmentLogType,
+  localDeliveryOrderType, localDeliveryTradeActions, localDeliveryTradeDefinition,
+} from '../../ontology/local-delivery-trade.js';
 import { localEmbeddingDefinition } from '../../ontology/embedding-definition.js';
 import { applicationDefinition as applications, geometryUploadCriterion } from '../../ontology/applications.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../../ontology/scenario-definition.js';
@@ -303,14 +307,9 @@ addProcessLogs(businessDefinition, [
   { type: diningReservationType, property: 'state' },
   { type: tableCheckReservationType, property: 'state' },
   { type: pickupOrderType, property: 'state' },
-  ...localDeliveryProviders.flatMap(provider => {
-    const service = deliveryTradeServices[provider];
-    return [
-      { type: service.checkoutType, property: 'state' },
-      { type: service.checkoutType, property: 'observation' },
-      { type: service.orderType, property: 'fulfillment' },
-    ];
-  }),
+  { type: localDeliveryCheckoutType, property: 'state' },
+  { type: localDeliveryCheckoutType, property: 'observation' },
+  { type: localDeliveryOrderType, property: 'fulfillment' },
 ]);
 
 objectByName('LuckinPickupOrderStateLog').machinery = {
@@ -398,55 +397,52 @@ objectByName('DidiRideWatchStateLog').machinery = {
   ],
 };
 
-for (const provider of localDeliveryProviders) {
-  const service = deliveryTradeServices[provider], actions = service.names;
-  const taobao = provider === 'TaobaoInstantDelivery';
-  objectByName(service.checkoutProcess).machinery = {
-    states: (taobao ? taobaoCheckoutStates : hemaCheckoutStates).map(name => ({ name })),
-    transitions: [
-      { from: null, to: 'quoted', action: actions.preview },
-      { from: 'quoted', to: 'declined', action: actions.submit },
-      { from: 'quoted', to: 'order_unknown', action: actions.submit },
-      { from: 'quoted', to: 'awaiting_payment', action: actions.submit },
-      { from: 'order_unknown', to: 'awaiting_payment', action: actions.refresh },
-      { from: 'awaiting_payment', to: 'payment_handoff', action: actions.preparePayment },
-      ...(taobao ? [
-        ...['awaiting_payment', 'payment_handoff'].flatMap(from => ['payment_unknown', 'payment_verification', 'payment_failed']
-          .map(to => ({ from, to, action: actions.pay }))),
-        ...['quoted', 'awaiting_payment', 'payment_handoff', 'payment_unknown', 'payment_verification', 'payment_failed', 'order_unknown']
-          .map(from => ({ from, to: 'paid', action: actions.refresh })),
-        ...['quoted', 'order_unknown', 'payment_unknown', 'payment_verification', 'payment_failed'].flatMap(from =>
-          ['payment_unknown', 'payment_verification', 'payment_failed'].filter(to => to !== from)
-            .map(to => ({ from, to, action: actions.refresh }))),
-      ] : []),
-    ],
-    subprocesses: [{ link: 'orders', process: service.orderProcess }],
-  };
-  objectByName(service.checkoutType + 'ObservationLog').machinery = {
-    states: [
-      { name: 'idle' },
-      { name: 'watching' },
-      ...['finished', 'timed_out', 'source_unavailable', 'stopped'].map(name => ({ name, terminal: true })),
-    ],
-    transitions: [
-      { from: null, to: 'idle', action: actions.preview },
-      { from: 'idle', to: 'watching', action: actions.submit },
-      ...['finished', 'timed_out', 'source_unavailable'].map(to => ({ from: 'watching', to, action: actions.refresh })),
-      { from: 'watching', to: 'stopped', action: actions.stopObservation },
-    ],
-  };
-  objectByName(service.orderProcess).machinery = {
-    states: ['unknown', 'in_progress', 'completed', 'canceled'].map(name => ({
-      name,
-      ...(name === 'completed' || name === 'canceled' ? { terminal: true } : {}),
-    })),
-    transitions: [
-      { from: null, to: 'unknown', action: actions.submit },
-      ...[null, 'unknown'].flatMap(from => ['in_progress', 'completed', 'canceled'].map(to => ({ from, to, action: actions.refresh }))),
-      ...['completed', 'canceled'].map(to => ({ from: 'in_progress', to, action: actions.refresh })),
-    ],
-  };
-}
+objectByName(localDeliveryCheckoutStateLogType).machinery = {
+  states: localDeliveryCheckoutStates.map(name => ({ name, ...(name === 'declined' || name === 'paid' ? { terminal: true } : {}) })),
+  transitions: [
+    { from: null, to: 'quoted', action: localDeliveryTradeActions.preview },
+    { from: 'quoted', to: 'declined', action: localDeliveryTradeActions.submit },
+    { from: 'quoted', to: 'order_unknown', action: localDeliveryTradeActions.submit },
+    { from: 'quoted', to: 'awaiting_payment', action: localDeliveryTradeActions.submit },
+    { from: 'order_unknown', to: 'awaiting_payment', action: localDeliveryTradeActions.refresh },
+    { from: 'awaiting_payment', to: 'payment_handoff', action: localDeliveryTradeActions.preparePayment },
+    ...['awaiting_payment', 'payment_handoff'].flatMap(from => ['payment_unknown', 'payment_verification', 'payment_failed']
+      .map(to => ({ from, to, action: localDeliveryTradeActions.pay }))),
+    ...['quoted', 'awaiting_payment', 'payment_handoff', 'payment_unknown', 'payment_verification', 'payment_failed', 'order_unknown']
+      .map(from => ({ from, to: 'paid', action: localDeliveryTradeActions.refresh })),
+    ...['quoted', 'order_unknown', 'payment_unknown', 'payment_verification', 'payment_failed'].flatMap(from =>
+      ['payment_unknown', 'payment_verification', 'payment_failed'].filter(to => to !== from)
+        .map(to => ({ from, to, action: localDeliveryTradeActions.refresh }))),
+  ],
+  subprocesses: [{ link: 'orders', process: localDeliveryOrderFulfillmentLogType }],
+  parallel: [localDeliveryCheckoutObservationLogType],
+};
+
+objectByName(localDeliveryCheckoutObservationLogType).machinery = {
+  states: [
+    { name: 'idle' },
+    { name: 'watching' },
+    ...['finished', 'timed_out', 'source_unavailable', 'stopped'].map(name => ({ name, terminal: true })),
+  ],
+  transitions: [
+    { from: null, to: 'idle', action: localDeliveryTradeActions.preview },
+    { from: 'idle', to: 'watching', action: localDeliveryTradeActions.submit },
+    ...['finished', 'timed_out', 'source_unavailable'].map(to => ({ from: 'watching', to, action: localDeliveryTradeActions.refresh })),
+    { from: 'watching', to: 'stopped', action: localDeliveryTradeActions.stopObservation },
+  ],
+};
+
+objectByName(localDeliveryOrderFulfillmentLogType).machinery = {
+  states: ['unknown', 'in_progress', 'completed', 'canceled'].map(name => ({
+    name,
+    ...(name === 'completed' || name === 'canceled' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    { from: null, to: 'unknown', action: localDeliveryTradeActions.submit },
+    ...[null, 'unknown'].flatMap(from => ['in_progress', 'completed', 'canceled'].map(to => ({ from, to, action: localDeliveryTradeActions.refresh }))),
+    ...['completed', 'canceled'].map(to => ({ from: 'in_progress', to, action: localDeliveryTradeActions.refresh })),
+  ],
+};
 
 objectByName('ItineraryContinuityStateLog').machinery = {
   states: [{ name: 'watching' }, { name: 'attention' }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],
@@ -789,15 +785,12 @@ businessDefinition.typeGroups = [
     description: 'Owner-confirmed locations',
     objectTypes: [personalPlaceType, personalPlaceVersionType, 'ProviderDeliveryAddress'],
   },
-  ...localDeliveryProviders.map(provider => {
-    const service = deliveryTradeServices[provider];
-    return {
-      apiName: provider,
-      displayName: service.search.displayName,
-      description: 'Account-scoped supplier transactions',
-      objectTypes: [service.search.object, service.cartChangeType, service.checkoutType, service.orderType],
-    };
-  }),
+  {
+    apiName: 'LocalDelivery',
+    displayName: '即时配送',
+    description: 'Account-scoped local delivery search, cart, checkout and order lifecycle',
+    objectTypes: [localDeliverySearchType, localDeliveryCartChangeType, localDeliveryCheckoutType, localDeliveryOrderType],
+  },
   {
     apiName: 'TimedTravel',
     displayName: '定时出行',
