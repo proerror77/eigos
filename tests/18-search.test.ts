@@ -402,7 +402,7 @@ test('unchanged publications retain semantic indexes and vectors without sharing
 
 test('semantic configuration and vector changes invalidate prepared publications and catch-up carries the latest index state',async()=>{
   const f=await publicationSearchFixture();try{
-    const candidate=await f.metadata.prepare(f.document,f.capabilities,f.publisher);
+    const candidate=await f.metadata.prepare(f.document,f.capabilities,f.publisher,undefined,undefined,{stageCandidate:true});
     await f.semantic.configure(f.publisher,f.model,{name:'Second',type:'Route',property:'name',embeddingFunction:f.embedding.definition.apiName,dimensions:2});
     await assert.rejects(f.metadata.activate(candidate.release,f.capabilities,f.publisher),/Source data changed/);
     await f.metadata.catchUp(candidate.release,f.capabilities,f.publisher);
@@ -411,7 +411,7 @@ test('semantic configuration and vector changes invalidate prepared publications
     await f.metadata.catchUp(candidate.release,f.capabilities,f.publisher);
     await f.metadata.activate(candidate.release,f.capabilities,f.publisher);
     assert.equal((await f.semantic.search(f.access,candidate,{name:'Second',text:'route'})).items.length,1);
-    const tampered=await f.metadata.prepare(f.document,f.capabilities,f.publisher);
+    const tampered=await f.metadata.prepare(f.document,f.capabilities,f.publisher,undefined,undefined,{stageCandidate:true});
     await f.db.query(`UPDATE ${f.db.schema}.semantic_vectors SET vector='[0,1]'::jsonb WHERE release=$1`,[tampered.release]);
     await assert.rejects(f.metadata.activate(tampered.release,f.capabilities,f.publisher),/Prepared projection changed/);
   }finally{await f.close();}

@@ -27,7 +27,7 @@ import {
 } from '../../ontology/mcdonalds.js';
 import { deliveryFunctions } from '../../ontology/delivery.js';
 import { personalPlaceDefinition, personalPlaceType, personalPlaceVersionType } from '../../ontology/personal-places.js';
-import { buildDidiInteractiveComposition } from '../../ontology/didi-ride-endpoints.js';
+import { bookWithEndpoints, buildDidiInteractiveComposition } from '../../ontology/didi-ride-endpoints.js';
 import { localDeliveryDefinition, localDeliverySearchType } from '../../ontology/local-delivery.js';
 import {
   localDeliveryCartChangeType, localDeliveryCheckoutObservationLogType, localDeliveryCheckoutStateLogType,
@@ -51,7 +51,7 @@ import { objectRefSchema, type OntologyDocument } from '../../ontology/schema.js
 import { fliggyServicesDefinition as fliggy, marketplaceDefinition as marketplace, servicesDefinition as services } from '../../ontology/services.js';
 import { fliggyFlightBookingDefinition } from '../../ontology/fliggy-flight-booking.js';
 import { fliggyHotelDefinition } from '../../ontology/fliggy-hotel.js';
-import { immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
+import { bookImmediateRideAction, immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
 import { amapObservationDefinition, amapTypeGroup } from '../../ontology/amap-observations.js';
 import { amapRide, amapRideDefinition } from '../../ontology/amap-ride.js';
 import { didiReadDefinitions } from '../../ontology/didi-reads.js';
@@ -204,7 +204,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '61',
+    version: '62',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -421,16 +421,16 @@ objectByName('TableCheckReservationStateLog').machinery = {
   transitions: [
     { from: null, to: 'offered', action: 'PrepareTableCheckReservation' },
     { from: 'expired', to: 'offered', action: 'PrepareTableCheckReservation' },
-    { from: 'offered', to: 'held' },
+    { from: 'offered', to: 'held', action: 'ConfirmTableCheckReservation' },
     { from: 'held', to: 'confirmed', action: 'ConfirmTableCheckReservation' },
     { from: 'held', to: 'unknown', action: 'ConfirmTableCheckReservation' },
     // Before the hold was projected, existing reservations went directly from offer to result.
-    { from: 'offered', to: 'confirmed' },
-    { from: 'offered', to: 'unknown' },
+    { from: 'offered', to: 'confirmed', action: 'ConfirmTableCheckReservation' },
+    { from: 'offered', to: 'unknown', action: 'ConfirmTableCheckReservation' },
     { from: 'confirmed', to: 'canceled', action: 'CancelTableCheckReservation' },
     { from: 'confirmed', to: 'unknown', action: 'CancelTableCheckReservation' },
-    { from: 'unknown', to: 'confirmed' },
-    { from: 'unknown', to: 'canceled' },
+    { from: 'unknown', to: 'confirmed', action: 'ReconcileTableCheckReservation' },
+    { from: 'unknown', to: 'canceled', action: 'ReconcileTableCheckReservation' },
     ...['offered', 'held'].map(from => ({ from, to: 'expired', action: 'ExpireTableCheckReservation' })),
   ],
 };
@@ -455,7 +455,9 @@ objectByName('ActionConfirmationStateLog').machinery = {
 objectByName('DidiImmediateRideStateLog').machinery = {
   states: immediateRideState.options.map(name => ({ name, terminal: name !== 'unknown' && name !== 'submitted' })),
   transitions: [
-    ...immediateRideState.options.map(to => ({ from: null, to })),
+    ...[bookImmediateRideAction, bookWithEndpoints].flatMap(action =>
+      immediateRideState.options.map(to => ({ from: null, to, action })),
+    ),
     { from: 'unknown', to: 'submitted', action: reconcileImmediateRideAction },
     ...['submitted', 'unknown'].map(from => ({ from, to: 'ordered', action: reconcileImmediateRideAction })),
   ],
@@ -469,8 +471,8 @@ objectByName('DidiRideOrderStateLog').machinery = {
   states: ['created', 'reported', 'unknown'].map(name => ({ name })),
   transitions: [
     ...['created', 'reported', 'unknown'].map(to => ({ from: null, to })),
-    { from: 'created', to: 'reported' },
-    { from: 'unknown', to: 'reported' },
+    { from: 'created', to: 'reported', action: 'RefreshDidiRideOrder' },
+    { from: 'unknown', to: 'reported', action: 'RefreshDidiRideOrder' },
   ],
   subprocesses: [{ link: 'watches', process: 'DidiRideWatchStateLog' }],
 };
@@ -480,19 +482,18 @@ objectByName('DidiRideWatchStateLog').machinery = {
   states: rideWatchState.options.map(name => ({ name, terminal: rideWatchClosed.has(name) })),
   transitions: [
     { from: null, to: 'watching', action: 'StartDidiRideWatch' },
-    ...watchPhases.flatMap((from, index) => [...watchPhases.slice(index + 1), ...rideWatchClosed].map(to => (
-      to === 'stopped'
-        ? {
-            from,
-            to,
-            action: 'StopDidiRideWatch',
-            execution: {
-              subject: 'watch',
-              requires: [{ process: 'DidiRideOrderStateLog', link: 'order', states: ['created', 'reported', 'unknown'], match: 'all' as const }],
-            },
-          }
-        : { from, to }
-    ))),
+    ...watchPhases.flatMap((from, index) =>
+      [...watchPhases.slice(index + 1), ...rideWatchClosed].map(to => ({ from, to, action: 'CheckDidiRideWatch' })),
+    ),
+    ...watchPhases.map(from => ({
+      from,
+      to: 'stopped',
+      action: 'StopDidiRideWatch',
+      execution: {
+        subject: 'watch',
+        requires: [{ process: 'DidiRideOrderStateLog', link: 'order', states: ['created', 'reported', 'unknown'], match: 'all' as const }],
+      },
+    })),
   ],
 };
 
@@ -629,8 +630,17 @@ objectByName('ItineraryContinuityStateLog').machinery = {
   states: [{ name: 'watching', dwellSeconds: 3600 }, { name: 'attention', dwellSeconds: 900 }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],
   transitions: [
     { from: null, to: 'watching', action: 'StartItineraryContinuity' },
-    { from: 'watching', to: 'attention', action: 'CheckItineraryContinuity' },
-    { from: 'attention', to: 'watching' },
+    ...['CheckItineraryContinuity', 'ReportItineraryObservations', 'SetItineraryTransferRoute', 'BindItinerarySource'].map(
+      action => ({ from: 'watching', to: 'attention', action }),
+    ),
+    ...[
+      'CheckItineraryContinuity',
+      'ReportItineraryObservations',
+      'ApplyItineraryTransferProposal',
+      'SetItineraryTransferRoute',
+      'BindItinerarySource',
+      'AcknowledgeItineraryHandoff',
+    ].map(action => ({ from: 'attention', to: 'watching', action })),
     ...['watching', 'attention'].flatMap(from => [
       { from, to: 'expired', action: 'CheckItineraryContinuity' },
       { from, to: 'stopped', action: 'StopItineraryContinuity' },
@@ -662,8 +672,35 @@ objectByName('EventTripStateLog').machinery = {
     },
     {
       from: 'authorized',
+      to: 'authorized',
+      action: 'ExecuteEventTrip',
+      execution: {
+        subject: 'trip',
+        requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
+      },
+    },
+    {
+      from: 'authorized',
       to: 'dispatched',
       action: 'ExecuteEventTrip',
+      execution: {
+        subject: 'trip',
+        requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
+      },
+    },
+    {
+      from: 'authorized',
+      to: 'authorized',
+      action: executeHotelDependentTrip,
+      execution: {
+        subject: 'trip',
+        requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
+      },
+    },
+    {
+      from: 'authorized',
+      to: 'dispatched',
+      action: executeHotelDependentTrip,
       execution: {
         subject: 'trip',
         requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
@@ -758,7 +795,7 @@ objectByName('CalendarJourneyStateLog').machinery = {
     ...calendarJourneyActive.flatMap(from => [
       ...calendarJourneyChecked.filter(to => to !== from).map(to => ({ from, to, action: 'CheckCalendarJourney' })),
       { from, to: 'ended', action: 'CheckCalendarJourney' },
-      { from, to: 'canceled' },
+      { from, to: 'canceled', action: 'CancelCalendarJourney' },
     ]),
   ],
 };
@@ -771,10 +808,14 @@ objectByName('FlightWatchStateLog').machinery = {
     ...(name === 'canceled' || name === 'completed' || name === 'ended' ? { terminal: true } : {}),
   })),
   transitions: [
-    { from: null, to: 'pending' },
-    ...flightWatchState.options.filter(state => state !== 'pending').map(from => ({ from, to: 'pending' })),
-    ...flightWatchActive.flatMap(from =>
-      flightWatchChecked.filter(to => to !== from).map(to => ({ from, to })),
+    ...['StartFlightWatch', 'StartBookedFlightWatch'].flatMap(action => [
+      { from: null, to: 'pending', action },
+      ...flightWatchState.options.filter(state => state !== 'pending').map(from => ({ from, to: 'pending', action })),
+    ]),
+    ...['CheckFlightWatch', 'RefreshFlightWatch'].flatMap(action =>
+      flightWatchActive.flatMap(from =>
+        flightWatchChecked.filter(to => to !== from).map(to => ({ from, to, action })),
+      ),
     ),
     ...flightWatchState.options.filter(state => state !== 'canceled').map(from => ({
       from, to: 'canceled', action: 'CancelFlightWatch',
@@ -1244,8 +1285,15 @@ const structMatchKeys = (schema: Record<string, unknown>, expectedKeys: readonly
 
 const hiddenProvenanceProperties = new Set<string>([
   'bindingId',
+  'binding',
   'connectionRef',
   'sourceTaskId',
+  'sourceAuthority',
+  'authority',
+  'authorityId',
+  'deliveryAddressKey',
+  'quoteRef',
+  'operationRef',
   'inputDigest',
   'contentDigest',
   'proofDigest',
@@ -1254,7 +1302,6 @@ const hiddenProvenanceProperties = new Set<string>([
   'approvalDigest',
   'profileDigest',
   'addressDigest',
-  'authority',
 ]);
 
 const inferSemanticPropertyTypeClasses = (
@@ -1293,6 +1340,7 @@ for (const type of [...businessDefinition.objectTypes, ...businessDefinition.int
     const schema = property.schema;
     if (hiddenProvenanceProperties.has(propName)) {
       property.renderHints = { ...property.renderHints, visibility: 'hidden' };
+      property.classification ??= { sensitivity: 'INTERNAL', compartments: [] };
     }
     if (isNonNullStringSchema(schema)) {
       if (!property.sharedProperty) {

@@ -88,8 +88,20 @@ test('two separately installed EIGOS environments isolate saved homes, trip esti
   const {client: clientFile,bindings} = JSON.parse(packed.trim());
   await run('npm',['install','--ignore-scripts','--prefer-offline','--no-audit','--no-fund','./'+clientFile,'./'+bindings],{cwd:consumer});
   await writeFile(join(consumer,'main.ts'),await readFile('tests/sdk-consumer/main.ts.example'));
-  await run(resolve('node_modules/.bin/tsc'),['--ignoreConfig','--strict','--skipLibCheck','--module','NodeNext','--target','ES2023','main.ts'],{cwd:consumer});
+  await run(resolve('node_modules/.bin/tsc'),['--ignoreConfig','--strict','--module','NodeNext','--target','ES2023','main.ts'],{cwd:consumer});
   const external = await import(join(consumer,'main.js'));
+  assert.equal(Object.isFrozen(external.publication), true);
+  assert.equal(Object.isFrozen(external.linkTargets), true);
+  assert.equal(external.linkTargets.RideRequest?.route, 'Route');
+  assert.equal(Object.isFrozen(external.linkTargets.RideRequest), true);
+  let capturedFollowQuery: Record<string, unknown> | undefined;
+  const mockConnected = external.connect('http://127.0.0.1:9', 'synthetic-token', async (_url: unknown, init?: RequestInit) => {
+    capturedFollowQuery = JSON.parse(String(init?.body));
+    return Response.json({ items: [{ ref: { type: 'Route', id: 'route-1' }, revision: 1, properties: { id: 'route-1', name: 'A -> B' } }] });
+  });
+  const followedRoutes = await external.followRequestRoute(mockConnected.typed, 'req-1');
+  assert.equal(followedRoutes.items[0]?.ref.type, 'Route');
+  assert.deepEqual(capturedFollowQuery?.query, { type: 'Route', from: { object: { type: 'RideRequest', id: 'req-1' }, link: 'route' } });
   async function environment(label: string) {
     const name = 'vm_' + randomUUID().replaceAll('-', ''),
       role = name + '_app',

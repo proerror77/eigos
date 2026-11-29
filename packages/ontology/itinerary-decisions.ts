@@ -162,6 +162,7 @@ export const itineraryDecisionDefinition: Pick<
       description: 'Evaluate actual continuity buffer and handoff success against the approved decision judgment.',
       parameters: { type: 'object' },
       returns: { type: 'object' },
+      dependencies: { objectTypes: [itineraryDecisionType, itineraryDecisionObservationType] },
     },
   ],
   dataSources: [

@@ -70,9 +70,10 @@ flowchart TD
 | `packages/ontology/model.ts` | 解析定义、属性映射、Link 导航、Action 参数映射 |
 | `packages/ontology/definitions/ride.json` | 滴滴领域的发布定义及来源字段映射 |
 | `packages/ontology/services.ts`、`travel.ts` | 服务 Interface、活动报名、出行对象与 Action 契约，组合成同一发布定义 |
-| `packages/ontology/network-contract.ts` | 网络契约草案 `EigosNetwork`：`Commitment` 与 `TableReservation` Interface，单独发布，业务定义尚未导入 |
-| `packages/runtime/metadata.ts` | 发布定义并按任务引用解析 |
-| `packages/runtime/objects.ts` | Owner 范围内的对象集查询、关系查询与存储 |
+| `packages/ontology/network-contract.ts` | 网络契约 `EigosNetwork`：`Commitment` 与 `TableReservation` 等跨组织共享 Interface，按 `Net` 命名空间导入业务定义 |
+| `packages/runtime/organizations.ts` | 组织边界与成员角色（`viewer` / `editor` / `admin`），支撑同一 Ontology 图上的组织共享分区与跨作用域关系 |
+| `packages/runtime/metadata.ts` | 发布定义、兼容就地激活与破坏性迁移的增量候选投影，并按任务引用解析 |
+| `packages/runtime/objects.ts` | 私有 owner 与已授权组织/公共目录范围内的对象集查询、跨作用域关系导航与存储 |
 | `packages/runtime/ingestion.ts` | 将来源行按发布映射写入对象 |
 | `packages/runtime/functions.ts` | 参数与返回值校验、函数和来源绑定 |
 | `packages/runtime/actions.ts` | 提交条件、编辑规则、幂等事务与操作记录 |
@@ -199,7 +200,7 @@ Worker 使用 PostgreSQL 通知唤醒，行锁领取单个任务，并在执行�
 
 可复用类型、固定版本共享导入、定义迁移、实例复制、实体归一、查询与 Scenario 使用相同发布身份和权限入口。滴滴估价和 PA 日历支持的内部排程使用这些资源；本地进程验收验证完整调用链，使用明确标注的合成供应商与日历数据。新增能力的工程验收不等于已经进入生产业务。逐项覆盖和边界见 [模型验证](../guides/ontology-model-validation.md)。
 
-当前实现保留 owner 数据分区。共享对象集或 Scenario 元数据不自动分享底层业务实例。跨本体实例迁移执行显式映射的原子复制，保留来源；资源包不携带 Function 可执行代码。语义检索使用有界的精确余弦计算，物理只读副本及额外业务供应商需要部署方配置。可选浏览器应用不等同于 Foundry 全套产品。
+当前实现同时支持**严格隔离的个人私有作用域**（`owner = '<userOwner>'`，个人 PA 对象默认）与**同一 Ontology 图上的共享组织 / 公共目录分区**（`org:<orgId>` 与只读 `shared:public`，对应 `ObjectType.scope` 的 `'owner' | 'organization' | 'shared'`）。同一组织内的不同成员仍无法读取、查询或遍历彼此的私有个人对象；组织成员按验证后的组织身份（`viewer`、`editor`、`admin`）在同一图上共享组织对象、关系、对象集与协作 Scenario，同时继续受安全标记（Markings）、密级与模型出口策略、以及对象/属性安全策略（OSP/PSP）约束。个人私有对象（如 `EventTrip`、`SchedulePlan`）可通过 Link 引用并正向导航至已授权的组织或目录对象（如 `Place`），而从共享对象反向导航绝不向其他成员泄露他人私有实例。跨本体实例迁移执行显式映射的原子复制，保留来源；资源包不携带 Function 可执行代码。语义检索使用有界的精确余弦计算，物理只读副本及额外业务供应商需要部署方配置。可选浏览器应用不等同于 Foundry 全套产品。[Organizations and Spaces](https://www.palantir.com/docs/foundry/security/orgs-and-spaces) · [Markings](https://www.palantir.com/docs/foundry/security/markings) · [Object Security Policies](https://www.palantir.com/docs/foundry/object-permissioning/object-security-policies/)
 
 服务选项、活动报名和定时出行使用相同运行层；真实查询、工程回归和供应商履约分开验收。定时链路的 synthetic 结果不证明真实报名或接驾。
 
@@ -210,15 +211,20 @@ Worker 使用 PostgreSQL 通知唤醒，行锁领取单个任务，并在执行�
 
 `PublishedOntology` 属于运行层，包含语义定义、发布引用、数据投影标识和实现绑定。语义定义类只解释 Schema。定义摘要可保持相同，而不同实现或数据投影产生不同发布引用。所有对象和关系查询按发布引用对应的投影执行。每个进程按发布引用编译并缓存一次定义；Scenario 视图和候选评估共用这份编译结果，只附加 Scenario 或评估上下文。
 
-候选投影在现有 PostgreSQL 表中准备，验证数据类型、主键、Link 端点与基数，以及 Function 参数/返回契约和来源处理器绑定。源数据保持对当前用户可见。激活时检查准备基线、数据指纹与实现摘要，短事务切换活动指针；业务写事务使用相容的共享锁保护当前发布，供应商请求不占用该锁。旧任务结束后再切换，旧投影不接受写入。该方式对应 live/replacement pipeline 的职责，未增加数据库或复制 Foundry 的分布式服务。[Funnel 发布机制](https://www.palantir.com/docs/foundry/object-indexing/funnel-batch-pipelines/)
+发布区分两类投影路径，对应 Palantir OSv2 的无损演化与破坏性 Schema 迁移语义：
+
+1. **兼容发布（就地复用投影，In-Place Projection）。** 不含破坏性属性转换（`transform`）的新增或向后兼容发布直接复用当前活动 `projection`，不对 `objects`、`links`、`source_values`、`object_edits`、`semantic_vectors` 做全表克隆。准备与激活之间的正常在线写入不会阻塞发布；处于 `input-required` 或 `waiting-approval` 的任务与工作流在契约兼容检查通过后直接跨版本延续，不会因单个待确认提示锁死全局发布。
+2. **转换发布（增量候选投影，Incremental Projection）。** 当发布携带属性结构迁移 `transform` 时，运行层仅对受影响的 Object Type 生成候选投影，并通过 `catchUp` 按提交水位增量追赶在线差量，无需全局停写重拷整库；未被活跃任务或 Scenario 引用的退役投影支持安全清理。执行跨租户候选投影构建或指纹核验时，管理入口强制检查 PostgreSQL 行级安全上下文，防止在受限单租户或空 `owner` 会话下误生成空投影。双时态历史（`asOf` 沿 `prepared_from` 发布谱系查询 `edit_history` / `link_history`）与时序点（`time_series_points`）跨所有发布连续保留，不会因发布切换孤立历史数据。
+
+激活时短事务切换活动指针；业务写事务使用相容的共享锁保护当前发布，供应商请求不占用该锁。该方式对应 OSv2 Schema 迁移与 Funnel 增量/替换管道的职责，未增加外部数据库。[Schema 迁移](https://www.palantir.com/docs/foundry/object-edits/schema-migrations) · [Funnel 发布机制](https://www.palantir.com/docs/foundry/object-indexing/funnel-batch-pipelines/) · [分支与资源保护](https://www.palantir.com/docs/foundry/ontologies/branching-ontology)
 
 ## 权限边界
 
 OAuth scopes 控制协议入口。当前身份对应的资源授权控制本体操作。定义管理、实例数据、属性和 Action 执行相互独立；Function 和来源也需要对应授权。Worker 使用任务原始身份与资源授权，不因某个能力被发布而生成更多权限。[Ontology permissions](https://www.palantir.com/docs/foundry/object-permissioning/ontology-permissions/)
 
-对象查询保持 owner 行隔离。属性策略在对象读取、Interface 映射和筛选中一致返回 null；知道隐藏值不能通过筛选反推出它。缺少关联目标的读取权限时，关系查询明确拒绝，不能被业务函数解释为“不存在”。定义管理员可查看 Schema，但不会因此读到对象或执行 Action。[对象和属性策略](https://www.palantir.com/docs/foundry/object-permissioning/object-security-policies/)
+数据访问遵循 **共享组织图 + 个人私有隔离** 双层模型：个人私有实例严格限制在各自 `owner`；`org:<orgId>` 分区仅对 `organizations` / `organization_members` 验证通过的成员开放读取，写入另须具备组织 `editor` / `admin` 角色及对应 Action / Object 授权；`shared:public` 目录分区对具备对象读取权限的身份只读可见。属性策略在对象读取、Interface 映射和筛选中一致返回 null；知道隐藏值不能通过筛选反推出它。缺少关联目标的读取权限时，关系查询明确拒绝，不能被业务函数解释为“不存在”。定义管理员可查看 Schema，但不会因此读到对象或执行 Action。[Organizations and Spaces](https://www.palantir.com/docs/foundry/security/orgs-and-spaces) · [Markings](https://www.palantir.com/docs/foundry/security/markings) · [对象和属性策略](https://www.palantir.com/docs/foundry/object-permissioning/object-security-policies/)
 
-多租户配置可为原始业务表启用 PostgreSQL 行级安全，事务继承经过认证或领取的 owner。Action 和编辑历史记录执行者身份，授权继续由本体检查。部署角色与验证方式见 [Ontology 运行服务](../guides/ontology-services.md)。
+多租户配置为业务表与 Scenario 差量表启用 `RESTRICTIVE` PostgreSQL 行级安全，事务同时绑定当前认证 `owner` 与服务端从 `organization_members` 解析出的已授权读写作用域；Rust `eigos-kernel` 在加载快照与 Scenario 覆盖层（`overlay`）时执行相同的 RLS 作用域约束。Action 和编辑历史记录执行者身份，授权继续由本体检查。部署角色与验证方式见 [Ontology 运行服务](../guides/ontology-services.md)。
 
 模型接收权限使用发布定义和受信任部署配置。Harness 在初始上下文及工具结果交给目标模型前检查密级和隔离标签。业务读取、检索排序及模型返回使用当前权限。模型身份和授权结果记录在执行追踪中。[Palantir 模型数据访问控制](https://www.palantir.com/docs/foundry/aip/control-llm-data-access-with-markings)
 
@@ -229,7 +235,7 @@ Action 检查自身应用权限，以及实际访问的对象、关系和来源�
 
 ## Scenario 与 PA 日历
 
-`packages/runtime/scenarios.ts` 管理 owner 隔离的方案生命周期、跨账号审阅和原子合并，`scenario-store.ts` 将对象／关系差量叠加到当前发布数据上。Query、Function 和 Action 共用 `scenarioId` 上下文。显式 rebase 保留独立变更并更新审阅修订号。跨账号审阅以当前授权后的差量和修订为单位。 [Scenario 生命周期](../guides/scenario-lifecycle.md)
+`packages/runtime/scenarios.ts` 管理私有与组织共享作用域下的方案生命周期、协作审阅和原子合并，`scenario-store.ts` 将对象／关系差量叠加到当前发布数据上。共享 `OntologyScenario` 元数据在读取时按 `scenarios.readers` 与组织成员关系动态投影，不向其他租户的 `objects` 表注入跨 owner 写入；已授权的组织协作者与受邀审阅人可在同一共享图对象上查询、对比、审阅并合并方案。Query、Function、ObjectSet 和 Action 共用 `scenarioId` 上下文。显式 rebase 保留独立变更并更新审阅修订号。 [Ontology Scenario](https://www.palantir.com/docs/foundry/ontology/overview-ontology-scenario) · [Apply a Scenario](https://www.palantir.com/docs/foundry/ontology/merge-scenario/) · [Scenario 生命周期](../guides/scenario-lifecycle.md)
 
 `packages/runtime/pa.ts` 在原任务中记录带响应契约的信息请求，只有原 owner 的 PA 可以回传并继续该任务。`packages/capabilities/scheduling/` 绑定 Calendar 数据校验、候选时间搜索、联合排程建议和排程 Actions。日历汇总数据由 PA 提供，Agent 不能把猜测的空闲时间写成来源事实。
 
@@ -265,7 +271,7 @@ Action 检查自身应用权限，以及实际访问的对象、关系和来源�
 
 餐饮订单（`LuckinPickupOrder`、`McDonaldsDeliveryOrder`）实现供应商中立的 `FoodServiceOrder` Interface，飞猪酒店与国内机票预订（`FliggyHotelBooking`、`FliggyFlightBooking`）实现 `TravelBooking` Interface，供查询与接口 Action 统一解析。[Interface 实现](https://www.palantir.com/docs/foundry/interfaces/implement-interface) · [Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)
 
-来源绑定、任务追踪与摘要校验字段（`bindingId`、`connectionRef`、`sourceTaskId`、各类 digest、`authority`）保留在对象定义中用于来源授权与完整性核验，并通过 `renderHints.visibility = 'hidden'` 标记为默认隐藏，避免干扰常规业务视图。`ActionConfirmation` 作为 Machinery 过程对象保留，记录需要补充输入或用户确认的 Action 状态。[Object Type 属性](https://www.palantir.com/docs/foundry/object-link-types/create-object-type)
+来源绑定、任务追踪与摘要校验字段（`bindingId`、`binding`、`connectionRef`、`sourceTaskId`、`sourceAuthority`、`authority`、`authorityId`、`quoteRef`、`operationRef` 及各类 digest）保留在对象定义中用于来源授权与完整性核验，同时声明非公开密级（`INTERNAL` `classification`）并通过 `renderHints.visibility = 'hidden'` 标记为默认隐藏，防止低密级模型读取或探针筛选，也避免干扰常规业务视图。`ActionConfirmation` 作为 Machinery 过程对象保留，记录需要补充输入或用户确认的 Action 状态。[Object Type 属性](https://www.palantir.com/docs/foundry/object-link-types/create-object-type) · [模型数据访问控制](https://www.palantir.com/docs/foundry/aip/control-llm-data-access-with-markings)
 
 酒店预订的 `state` 与机票订单的 `issuanceState` 是业务对象的可枚举属性。Machinery 从同一属性的正式编辑历史投影 ProcessLog。滴滴跟单则沿原订单的 `watches` 关系读取 `DidiRideWatch`。参考图列出预期路径；实际状态由原订单的供应商详情和可验证回执更新。历史订单缺少出票证据时，下一次有效回查才填入出票状态。对于严格单一起始状态、不可重入的业务操作（`SubmitLuckinPickup`、`SubmitMcDonaldsDelivery`、`AuthorizeEventTrip`、`ExecuteEventTrip`、`AuthorizeEventRegistration`、`ExecuteEventRegistration`），ProcessLog 在对应 transition 上声明 `execution.subject`，由运行时在 Action 预检与提交阶段执行声明式状态准入（幂等重放先返回原结果，不受拦截）。带外部副作用恢复、实时读回校验或目标状态幂等重入的 Action（TableCheck、MerchantAgentBooking、飞猪酒店与机票的 Create/Pay/Confirm/Cancel/Close）继续由 handler 结合 `external_operations` 记录守卫，不绑定纯状态 Machinery 准入，以免拦截合法的恢复与重放。[Machinery 过程与日志](https://www.palantir.com/docs/foundry/machinery/core-concepts) · [输入状态、输出状态与自动化](https://www.palantir.com/docs/foundry/machinery/draw-a-graph) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
 

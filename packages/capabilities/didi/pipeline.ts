@@ -13,8 +13,8 @@ import { prepareRideInquiry, resolveRideLocations } from './inquiry.js';
 
 /** DiDi's source normalization and Object Data Funnel. It does not choose an operation. */
 export function didiCapabilities(db: Database, resolve: SourceResolver, sources: () => Sources, functions: () => Functions) {
-  const prepare = prepareRideInquiry(sources, functions, resolve);
-  const prepareInteractive = prepareRideInquiry(sources, functions, resolve, true);
+  const prepare = prepareRideInquiry(db, sources, functions, resolve);
+  const prepareInteractive = prepareRideInquiry(db, sources, functions, resolve, true);
   const handlers = new Map<string, FunctionHandler>([
     ...rideFunctions(resolve),
     ...immediateDidiRideFunctions(db, resolve, sources, functions),

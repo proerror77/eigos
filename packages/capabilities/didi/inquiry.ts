@@ -5,12 +5,13 @@ import { privateLocation } from '../../ontology/personal-places.js';
 import type { ResolvedRideEndpoints } from '../../ontology/didi-ride-endpoints.js';
 import { assertSavedRideEndpoints, readSavedRideEndpoints, rideEndpointLinks, savedRideRevisions } from './endpoints.js';
 import { ridePickupResult } from '../../ontology/maps.js';
+import type { Database } from '../../runtime/database.js';
 import type { Functions, FunctionContext, FunctionHandler } from '../../runtime/functions.js';
 import { PermissionDenied } from '../../runtime/access.js';
 import type { Sources } from '../../runtime/sources.js';
 import { isCurrentDidiObservation, sourceResultSchema, verifiedDidiRead, type SourceResult, type SourceResolver } from './functions.js';
 import { DidiReadError } from './connector.js';
-import { readDidiDriving } from './driving.js';
+import { readDidiDriving, runDidiBudgeted } from './driving.js';
 
 type Resolution = { status: 'resolved'; origin: ObjectRef; destination: ObjectRef }
   | { status: 'input-required'; origin: ObjectData[]; destination: ObjectData[] };
@@ -180,7 +181,7 @@ async function reusablePlace(
   }
 }
 
-async function refreshNearbyQuotePlace(sources: Sources, resolveSource: SourceResolver, context: FunctionContext,
+async function refreshNearbyQuotePlace(db: Database, sources: Sources, resolveSource: SourceResolver, context: FunctionContext,
   city: string, keywords: string) {
   const { model, access } = context.objects, execution = context.execution;
   sources.checkReadAccess(model, 'DidiPlaces', access);
@@ -197,10 +198,12 @@ async function refreshNearbyQuotePlace(sources: Sources, resolveSource: SourceRe
   const coordinate = seed.properties.coordinates as { lng: number; lat: number } | undefined;
   if (!coordinate || !Number.isFinite(coordinate.lng) || !Number.isFinite(coordinate.lat)) return;
   const input = { keywords, location: `${coordinate.lng},${coordinate.lat}`, max_distance: '500' };
-  const read = () => verifiedDidiRead(source, context, 'maps_place_around', input, async () => {
-    sources.checkReadAccess(model, 'DidiPlaces', access);
-    if (execution) await execution.tasks.current(execution.task);
-  });
+  const read = () => runDidiBudgeted(db, context, 'maps_place_around', () =>
+    verifiedDidiRead(source, context, 'maps_place_around', input, async () => {
+      sources.checkReadAccess(model, 'DidiPlaces', access);
+      if (execution) await execution.tasks.current(execution.task);
+    }),
+  );
   const result = sourceResultSchema.parse(execution ? await execution.tasks.readSource(execution.task,
     digest({ source: 'DidiPlaces', tool: 'maps_place_around', input, binding: source.bindingId, step: execution.task.execution_step ?? 0 }), input, read) : await read());
   if (result.data.kind !== 'places' || result.receipt.bindingId !== source.bindingId ||
@@ -217,7 +220,7 @@ type ResolvedRideHandler = (input: Record<string, unknown>, context: FunctionCon
   resolved: { origin: ObjectData; destination: ObjectData; quote: SourceResult; endpoints: ResolvedRideEndpoints }) => Promise<ObjectRef>;
 
 /** Implementation of the published edit Function backing the RideInquiry Action. */
-export function prepareRideInquiry(getSources: () => Sources, getFunctions: () => Functions, resolveSource: SourceResolver,
+export function prepareRideInquiry(db: Database, getSources: () => Sources, getFunctions: () => Functions, resolveSource: SourceResolver,
   interactivePickup = false, onResolved?: ResolvedRideHandler): FunctionHandler {
   return async (input, context) => {
     if (!context.edit || !context.operationId) throw new Error('Ride inquiry requires an Action edit context');
@@ -293,7 +296,7 @@ export function prepareRideInquiry(getSources: () => Sources, getFunctions: () =
         : sources.refresh(model, 'DidiPlaces', sourceInput, ...args);
       const pending = read.then(result => result.receipt).catch(async error => {
         if (privateRideEndpoint || !(error instanceof DidiReadError) || error.code !== 'RATE_LIMITED') throw error;
-        const fallback = await refreshNearbyQuotePlace(sources, resolveSource, context, city, keywords).catch(failure => {
+        const fallback = await refreshNearbyQuotePlace(db, sources, resolveSource, context, city, keywords).catch(failure => {
           if (failure instanceof SourceReadFailure) return undefined;
           throw failure;
         });
@@ -365,7 +368,7 @@ export function prepareRideInquiry(getSources: () => Sources, getFunctions: () =
     };
     if (onResolved) return onResolved(input, context, { origin, destination, quote: sourceResultSchema.parse(quote), endpoints: resolvedEndpoints });
     const drivingEstimate = interactivePickup && model.objects.get('Route')?.properties.drivingEstimate
-      ? await readDidiDriving(resolveSource, origin, destination, context).catch(error => {
+      ? await readDidiDriving(resolveSource, origin, destination, context, db).catch(error => {
         if (!(error instanceof SourceReadFailure)) throw error;
         context.signal.throwIfAborted();
         return null;

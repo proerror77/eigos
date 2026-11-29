@@ -163,7 +163,7 @@ export function createCapabilities(
     ...listenerFunctions(),
     ...diningResearch(connections.xiaohongshu, connections.xiaohongshuFetch),
     ...dianpingFunctions(connections.dianping, connections.dianpingFetch),
-    ...restaurantFunctions(getFunctions, {
+    ...restaurantFunctions(db, getFunctions, {
       tableCheck: connections.tableCheck, meituan: connections.meituanDining,
       tableCheckFetch: connections.tableCheckFetch, meituanFetch: connections.meituanDiningFetch,
       amapMock: Boolean(connections.amapFetch),

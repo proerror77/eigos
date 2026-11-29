@@ -658,8 +658,9 @@ test('the production database role can execute an inquiry without publication up
   try {
     await f.db.query(`CREATE ROLE "${role}"`);
     await f.db.query(`GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
-      GRANT SELECT ON ${f.db.schema}.ontology,${f.db.schema}.releases,${f.db.schema}.resource_grants,${f.db.schema}.property_security,${f.db.schema}.object_policies,${f.db.schema}.security_memberships,${f.db.schema}.edit_policies,${f.db.schema}.ontology_resource_projects,${f.db.schema}.entity_bindings,${f.db.schema}.entity_binding_history TO "${role}";
-      GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.objects,${f.db.schema}.tasks,${f.db.schema}.source_calls TO "${role}";
+      GRANT SELECT ON ${f.db.schema}.ontology,${f.db.schema}.releases,${f.db.schema}.resource_grants,${f.db.schema}.property_security,${f.db.schema}.object_policies,${f.db.schema}.security_memberships,${f.db.schema}.edit_policies,${f.db.schema}.ontology_resource_projects,${f.db.schema}.entity_bindings,${f.db.schema}.entity_binding_history,${f.db.schema}.organizations,${f.db.schema}.organization_members TO "${role}";
+      GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.objects,${f.db.schema}.tasks,${f.db.schema}.source_calls,${f.db.schema}.provider_quotas TO "${role}";
+      GRANT SELECT,INSERT,UPDATE,DELETE ON ${f.db.schema}.provider_budgets TO "${role}";
       GRANT SELECT,INSERT ON ${f.db.schema}.task_inbox_events TO "${role}";
       GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.task_turns TO "${role}";
       GRANT SELECT,INSERT,UPDATE,DELETE ON ${f.db.schema}.source_values,${f.db.schema}.object_edits TO "${role}";
@@ -669,7 +670,8 @@ test('the production database role can execute an inquiry without publication up
       GRANT INSERT ON ${f.db.schema}.execution_trace TO "${role}";
       GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.action_changes,${f.db.schema}.action_undo_requests,${f.db.schema}.scenario_sessions TO "${role}";
       GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}";
-      GRANT SELECT,INSERT ON ${f.db.schema}.links,${f.db.schema}.actions,${f.db.schema}.execution_trace TO "${role}";`);
+      GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.links TO "${role}";
+      GRANT SELECT,INSERT ON ${f.db.schema}.actions,${f.db.schema}.execution_trace,${f.db.schema}.function_invocations TO "${role}";`);
     const { Database } = await import('../packages/runtime/database.js');
     const { Metadata } = await import('../packages/runtime/metadata.js');
     const { Tasks } = await import('../packages/runtime/tasks.js');

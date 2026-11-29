@@ -94,7 +94,7 @@ test('saved static membership stays fixed while dynamic membership changes and s
     await new Objects(f.db, f.model, reader).create({ type: 'Route', id: 'reader-route' }, { id: 'reader-route', name: 'Reader route' });
     const shared = await f.sets.evaluate(reader, f.model, { set: { op: 'saved', id: dynamicSet.id } });
     assert.deepEqual(shared.items.map(object => object.ref.id), ['reader-route']);
-    await assert.rejects(f.sets.remove(reader, f.model, dynamicSet.id, 1), /Only the owner/);
+    await assert.rejects(f.sets.remove(reader, f.model, dynamicSet.id, 1), /Only (the|an authorized) owner/);
     await f.sets.save(f.access, f.model, { id: dynamicSet.id, revision: 1, requestId: 'update', name: 'Dynamic', mode: 'dynamic', set: routes, readers: [] });
     await assert.rejects(f.sets.get(reader, f.model, dynamicSet.id), /unavailable/);
   } finally { await f.close(); }

@@ -163,6 +163,7 @@ export const eventTripDecisionDefinition: Pick<
       description: 'Evaluate actual EventTrip arrival buffer against approved departure lead-time judgment.',
       parameters: { type: 'object' },
       returns: { type: 'object' },
+      dependencies: { objectTypes: [eventTripDecisionType, eventTripDecisionObservationType] },
     },
   ],
   dataSources: [

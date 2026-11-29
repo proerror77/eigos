@@ -1,15 +1,30 @@
-import { Conflict, NotFound, digest } from '../../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, digest } from '../../core/identity.js';
 import {
   createSandboxOrderInput, paymentInput, paymentReply, preparePaymentInput, recoverSandboxOrderInput,
   sandboxOrderType, stripePaymentType,
 } from '../../ontology/payments.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import { json } from '../../ontology/service-contracts.js';
+import type { Requirement } from '../../runtime/access.js';
 import type { Database } from '../../runtime/database.js';
 import { ExternalOperations } from '../../runtime/external-operations.js';
 import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
 import { PARequests } from '../../runtime/pa.js';
 import { sandboxItem, type PaymentSnapshot, type StripeSandboxResolver } from './stripe-sandbox.js';
+
+async function verifyOperationRequirements(requirements: unknown, owner: string, reader: FunctionContext['objects']) {
+  if (!Array.isArray(requirements)) throw new PermissionDenied('Original operation permission evidence is unavailable');
+  const items = requirements as Requirement[];
+  if (!items.length) return;
+  if (reader.access.principal.owner !== owner || !(await reader.access.canReturn(items)))
+    throw new PermissionDenied('Original operation data permissions changed');
+  for (const requirement of items)
+    reader.access.require(requirement.ontology, requirement.permission, requirement.resource, true);
+  const rows = new Map(items.flatMap(requirement => requirement.row
+    ? [[JSON.stringify([requirement.row.type, requirement.row.id]), { type: requirement.row.type, id: requirement.row.id }]]
+    : []));
+  for (const ref of rows.values()) await reader.read(ref);
+}
 
 function stage(context: FunctionContext) {
   if (!context.edit || context.objects.model.scenario) throw new Conflict('Use a live payment Action');
@@ -84,6 +99,17 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
     });
   };
 
+  const orderScope = (merchantOrderId: string, authorityId: string) => ({
+    merchantOrderId,
+    authorityId,
+    item: sandboxItem,
+  });
+  const legacyOrderScope = (orderKey: string, authorityId: string) => ({
+    orderKey,
+    authorityId,
+    item: sandboxItem,
+  });
+
   return new Map<string, FunctionHandler>([
     ['createStripeSandboxOrder', async (raw, context) => {
       stage(context);
@@ -98,8 +124,18 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
         return registerOrder(context, merchant, { merchantOrderId, sessionId: String(existing.properties.sessionId) });
       }
       await merchant.verifyAccount(context.signal);
+      const legacyScope = legacyOrderScope(orderKey, merchant.authorityId);
+      const existingScopeDigest = (
+        await db.query<{ scope_digest: string }>(
+          `SELECT scope_digest FROM ${db.schema}.external_operations WHERE owner=$1 AND operation_key=$2`,
+          [context.principal.owner, merchantOrderId],
+        )
+      ).rows[0]?.scope_digest;
+      const scope = existingScopeDigest === digest(legacyScope)
+        ? legacyScope
+        : orderScope(merchantOrderId, merchant.authorityId);
       const snapshot = await operations.run(
-        context.principal.owner, merchantOrderId, { orderKey, authorityId: merchant.authorityId, item: sandboxItem },
+        context.principal.owner, merchantOrderId, scope,
         context.assertDispatch, async () => {
           const { checkoutUrl: _checkoutUrl, ...receipt } = await merchant.create(merchantOrderId, context.signal);
           return receipt;
@@ -112,11 +148,68 @@ export function stripePaymentFunctions(db: Database, resolve: StripeSandboxResol
       if (!context.directAction) throw new Conflict('The PA must explicitly recover the sandbox order');
       const { merchantOrderId, sessionId } = recoverSandboxOrderInput.parse(raw);
       context.objects.access.read(context.objects.model, sandboxOrderType);
-      const operation = await operations.inspect(context.principal.owner, merchantOrderId);
+      const operation = (
+        await db.query<{ state: string; scope_digest: string; requirements: unknown }>(
+          `SELECT state, scope_digest, requirements FROM ${db.schema}.external_operations WHERE owner=$1 AND operation_key=$2`,
+          [context.principal.owner, merchantOrderId],
+        )
+      ).rows[0];
       if (operation?.state !== 'unknown' && operation?.state !== 'dispatched')
         throw new Conflict('No unresolved Stripe sandbox operation exists for this PA');
       const merchant = await connector(context);
-      const snapshot = await merchant.read(merchantOrderId, sessionId, context.signal);
+      const scope = orderScope(merchantOrderId, merchant.authorityId);
+      const scopeDigest = digest(scope);
+      const readback = async () => {
+        const { checkoutUrl: _checkoutUrl, ...receipt } = await merchant.read(merchantOrderId, sessionId, context.signal);
+        return receipt;
+      };
+      let snapshot: Pick<PaymentSnapshot, 'merchantOrderId' | 'sessionId'> | undefined;
+      if (operation.scope_digest === scopeDigest) {
+        snapshot = await operations.reconcile(
+          context.principal.owner,
+          merchantOrderId,
+          scope,
+          async client => { await context.assertDispatch?.(client); },
+          readback,
+          context.objects,
+        );
+      } else {
+        // Legacy pre-upgrade operations hashed { orderKey, authorityId, item }; recover only
+        // receives merchantOrderId (a one-way digest of orderKey), so verify original permission
+        // evidence and independent Stripe readback, then atomically promote & migrate scope_digest.
+        await verifyOperationRequirements(operation.requirements, context.principal.owner, context.objects);
+        const receipt = await readback();
+        const migrated = await db.transaction(async client => {
+          await context.assertDispatch?.(client);
+          return db.query<{ result: Pick<PaymentSnapshot, 'merchantOrderId' | 'sessionId'> }>(
+            `UPDATE ${db.schema}.external_operations
+             SET state='confirmed', result=$3, scope_digest=$5, updated_at=now()
+             WHERE owner=$1 AND operation_key=$2 AND scope_digest=$4 AND state IN ('dispatched','unknown')
+             RETURNING result`,
+            [context.principal.owner, merchantOrderId, receipt, operation.scope_digest, scopeDigest],
+            client,
+          );
+        });
+        if (migrated.rowCount) {
+          snapshot = receipt;
+        } else {
+          const current = (
+            await db.query<{ state: string; scope_digest: string; result: Pick<PaymentSnapshot, 'merchantOrderId' | 'sessionId'> | null; requirements: unknown }>(
+              `SELECT state, scope_digest, result, requirements FROM ${db.schema}.external_operations WHERE owner=$1 AND operation_key=$2`,
+              [context.principal.owner, merchantOrderId],
+            )
+          ).rows[0];
+          if (current?.scope_digest === scopeDigest) {
+            snapshot = await operations.recover<Pick<PaymentSnapshot, 'merchantOrderId' | 'sessionId'>>(
+              context.principal.owner, merchantOrderId, scope, context.objects,
+            );
+          } else if (current?.scope_digest === operation.scope_digest && current.state === 'confirmed' && current.result) {
+            await verifyOperationRequirements(current.requirements, context.principal.owner, context.objects);
+            snapshot = current.result;
+          }
+        }
+      }
+      if (!snapshot) throw new Conflict('Stripe sandbox session could not be reconciled');
       return registerOrder(context, merchant, snapshot);
     }],
     ['prepareStripeLinkPayment', async (raw, context) => {

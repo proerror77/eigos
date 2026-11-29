@@ -225,7 +225,7 @@ test('a release switch waits for an open commit and rejects a candidate prepared
     await holder.inside;
     const changed = structuredClone(f.model.document);
     changed.actionTypes.find(action => action.apiName === 'RenameRouteConcurrently')!.description = 'Rename one route in the next release';
-    const candidate = await f.metadata.prepare(changed, f.capabilities, f.publisher);
+    const candidate = await f.metadata.prepare(changed, f.capabilities, f.publisher, undefined, undefined, { stageCandidate: true });
     let settled = false;
     const switching = f.metadata.activate(candidate.release, f.capabilities, f.publisher).finally(() => { settled = true; });
     await delay(300);

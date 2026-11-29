@@ -293,7 +293,7 @@ test('HTTP and MCP keep unexpected database errors private and report a traceabl
 
     taskFailure = new SourceReadFailure('private supplier error', { unavailable: true });
     const sourceError = await (await rpc()).json() as { error: { code: number; message: string } };
-    assert.equal(sourceError.error.code, -32603);
+    assert.equal(sourceError.error.code, -32053);
     assert.equal(sourceError.error.message, 'Source temporarily unavailable');
   } finally {
     await client.close();

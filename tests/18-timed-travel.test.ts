@@ -486,7 +486,9 @@ test('an ordinary scheduled trip authorized before hotel dependency publication 
   const previous = structuredClone(document);
   previous.version = '40';
   const transition = previous.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery!;
-  transition.transitions = transition.transitions.filter(item => item.action !== 'ReviewTripHotelDependency');
+  transition.transitions = transition.transitions.filter(
+    item => item.action !== 'ReviewTripHotelDependency' && item.action !== executeHotelDependentTrip,
+  );
   const removedTypes = new Set(tripHotelDependencyDefinition.objectTypes.map(item => item.apiName));
   const removedLinks = new Set(tripHotelDependencyDefinition.linkTypes.map(item => item.apiName));
   previous.objectTypes = previous.objectTypes.filter(type => !removedTypes.has(type.apiName));

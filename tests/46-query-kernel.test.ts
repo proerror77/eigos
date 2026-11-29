@@ -1068,17 +1068,30 @@ test('concurrent queries for one projection share one kernel process', { skip: !
 
 test('a kernel service that already holds the projection is used without loading it again', { skip: !binary }, async () => {
   const f = await derivedSetup();
+  const prevAuthToken = process.env.EIGOS_KERNEL_AUTH_TOKEN;
   try {
+    if (f.kernel.authToken) process.env.EIGOS_KERNEL_AUTH_TOKEN = f.kernel.authToken;
     const registry = new KernelRegistry(f.kernel.url, undefined, 2, process.env.EIGOS_TEST_DATABASE_URL);
     const loads = (await f.kernel.health()).loads!;
     assert(await registry.kernelFor(f.db, f.model, true), 'the service answers for the projection it holds');
     assert.equal((await f.kernel.health()).loads, loads, 'without a second load');
     // Another projection is loaded into the service in its place.
-    const other = await f.metadata.publish(structuredClone(f.model.document), f.capabilities, f.publisher);
+    const other = await f.metadata.publish(
+      structuredClone(f.model.document),
+      f.capabilities,
+      f.publisher,
+      undefined,
+      { stageCandidate: true },
+    );
     assert.notEqual(other.projection, f.model.projection);
     assert(await registry.kernelFor(f.db, other, true), 'the service answers for another projection once it has loaded it');
     const health = await f.kernel.health();
     assert.equal(health.loads, loads + 1);
     assert.equal(health.projection, other.projection);
-  } finally { await f.kernel.stop(); await f.close(); }
+  } finally {
+    if (prevAuthToken === undefined) delete process.env.EIGOS_KERNEL_AUTH_TOKEN;
+    else process.env.EIGOS_KERNEL_AUTH_TOKEN = prevAuthToken;
+    await f.kernel.stop();
+    await f.close();
+  }
 });
