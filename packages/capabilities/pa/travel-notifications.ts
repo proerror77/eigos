@@ -38,7 +38,7 @@ function readyJourney(value: unknown) {
 const localTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const flightStatusLabels = {
-  scheduled: '计划中', delayed: '延误', cancelled: '取消', airborne: '已起飞',
+  scheduled: '计划中', delayed: '延误', canceled: '取消', airborne: '已起飞',
   arrived: '已到达', diverted: '备降', returned: '返航', unknown: '状态待确认',
 };
 const formatTime = (value: string) => localTime.format(new Date(value)) + '（上海时间）';

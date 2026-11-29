@@ -4,7 +4,7 @@
 
 ## 架构
 
-- 语义定义集中在 `packages/ontology/`，运行层在 `packages/runtime/`，来源连接器在 `packages/capabilities/`。Gateway、Worker 和 Indexer 共用同一个 PostgreSQL schema，按发布定义解释对象与操作；供应商的业务步骤写在连接器和已发布的 Function、Action 里。
+- EIGOS 业务定义位于 `packages/ontology/` 和 `packages/solutions/eigos/`，来源连接器位于 `packages/capabilities/`。通用 Engine、SDK、Kernel 与 Function Host 在 MDN Man Do Nothing Foundry 仓库维护；本仓库通过 `vendor/mdn-foundry/manifest.json` 锁定制品，安装后展开的上游模块用于编译与运行。Gateway、Worker 和 Indexer 共用同一个 PostgreSQL schema，按发布定义解释对象与操作；供应商的业务步骤写在连接器和已发布的 Function、Action 里。
 - 改变 Ontology、Interface、Action、Machinery、Scenario、动态排程或自动化的语义或契约前，先读架构文档的对应小节和它引用的 Palantir 官方文档，再映射到现有实现。EIGOS 按 Palantir 的同名概念实现这些语义，所以在 PR 描述里写明依据链接和实现边界。不改变语义或契约的修复不需要重新查阅。
 - 复用发布模型、调用契约、权限和 Action 执行，不新增平行引擎或领域专用运行协议。单项能力直接调用 Function 或 Action；跨服务依赖由 Agent 或已发布逻辑协调，有时间或资源取舍时用排程，需要比较或审阅拟议编辑时才用 Scenario。
 
@@ -16,7 +16,8 @@
 
 ## 验证与交付
 
-- 代码修改运行 `npm run check`、`npm run build`、`npm run ontology:check`、`npm test`、构建后的 `npm run test:e2e:run` 和 `git diff --check`。迭代时可用 `npm test -- --suite=NN` 只跑相关套件。同一提交内容上已通过的本地或 CI 结果可以复用，输入变了再重跑。
+- 修改或排查代码时，先运行能验证当前改动的检查。例如，用 `npm test -- --suite=NN` 运行受影响的套件。修复失败后先复跑该检查，影响范围扩大时再扩大验证范围。
+- 代码改动交付前，确认最终提交内容通过完整验证：`npm run check`、`npm run build`、`npm run ontology:check`、`npm test`、构建后的 `npm run test:e2e:run` 和 `git diff --check`。可复用同一提交内容上已通过的本地或 CI 结果，补跑缺项或输入已变化的检查。
 - 本机有并行会话：只停止或删除自己创建的容器和进程。测试脚本会自行清理它的 `eigos-test-<uuid>` 容器。
 - 交付：从最新的 `origin/main` 开任务分支，提交并推送，创建或更新 PR，跟到必需检查 `CI result` 通过。分支、worktree 与提交的细则沿用全局规则。
 - 解决合并冲突时让每个 PR 的功能都保持可用：把功能迁到当前结构，而不是关闭或降级它。

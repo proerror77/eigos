@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { defineObject, jsonSchema as json, positiveInt, trimmedText } from './primitives.js';
 import { ontologyName, type OntologyDocument } from './schema.js';
 
 export const publicPlacesOntology = 'EigosPublicPlaces';
@@ -9,14 +10,14 @@ export const withdrawPublicPlace = 'WithdrawPublicPlace';
 
 const placeFields = {
   id: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/),
-  name: z.string().trim().min(1).max(200),
-  city: z.string().trim().min(1).max(120),
-  address: z.string().trim().min(1).max(300),
+  name: trimmedText(200),
+  city: trimmedText(120),
+  address: trimmedText(300),
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
   coordinateSystem: z.literal('WGS84'),
 };
-const revision = z.number().int().positive();
+const revision = positiveInt;
 const published = z.boolean();
 const confirmation = z.literal(true);
 const request = { project: ontologyName, requestId: z.string().min(1).max(128) };
@@ -24,10 +25,7 @@ const placeRef = z.strictObject({ type: z.literal(publicPlaceType), id: placeFie
 const publish = z.strictObject({ ...placeFields, confirmedPublic: confirmation });
 const revise = publish.omit({ id: true }).extend({ place: placeRef, revision });
 const withdraw = z.strictObject({ place: placeRef, revision });
-const json = (schema: z.ZodType) => z.toJSONSchema(schema);
 const parameter = (name: string) => ({ parameter: name });
-const typeProperties = Object.fromEntries(Object.entries({ ...placeFields, published }).map(([field, schema]) =>
-  [field, { schema: json(schema), description: field, required: true }]));
 const editableFields = Object.fromEntries(Object.keys(placeFields).filter(field => field !== 'id').map(field =>
   [field, parameter(field)]));
 
@@ -45,11 +43,11 @@ export const withdrawPublicPlaceSchema = z.strictObject({ ...request, id: placeF
 export const publicPlacesDefinition: OntologyDocument = {
   id: publicPlacesOntology,
   version: '1',
-  objectTypes: [{
+  objectTypes: [defineObject({
     apiName: publicPlaceType, displayName: 'Public place',
     description: 'A place explicitly published in an organization project catalogue, with WGS84 coordinates.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {}, properties: typeProperties,
-  }],
+    shape: { ...placeFields, published },
+  })],
   interfaceTypes: [],
   linkTypes: [],
   functionTypes: [],

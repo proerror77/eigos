@@ -1,14 +1,27 @@
 import { z } from 'zod';
-import { json, time } from './service-contracts.js';
+import {
+  cents,
+  defineLink,
+  defineObject,
+  identityMap,
+  isoTimestamp as time,
+  jsonSchema as json,
+  positiveInt,
+  sha256Digest,
+  trimmedText,
+} from './primitives.js';
+import { foodServiceOrderInterfaceName, foodServiceOrderPropertyNames } from './order-contracts.js';
 import { coordinates, requestLocationForService, serviceLocation } from './location.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 
-const id = z.number().int().positive().safe();
-const text = z.string().trim().min(1).max(300);
-const minor = z.number().int().nonnegative().safe();
+const id = positiveInt;
+const text = trimmedText(300);
+const minor = cents;
 export const luckinSource = 'Luckin';
 export const pickupOrderType = 'LuckinPickupOrder';
-export const proofHash = z.string().regex(/^[a-f0-9]{64}$/);
+export const luckinShopType = 'LuckinShop';
+export const luckinPickupShopLink = 'LuckinPickupShop';
+export const proofHash = sha256Digest;
 export const luckinOrderId = z.string().regex(/^[0-9]{1,30}$/);
 export const luckinShop = z.strictObject({
   shopId: id, name: text, address: text, ...coordinates,
@@ -79,27 +92,59 @@ export const luckinReads = {
 export const luckinPreviewCapability = 'luckin.pickup.preview';
 export const luckinCreateCapability = 'luckin.pickup.create';
 
+export const pickupState = z.enum(['previewed', 'awaiting_payment', 'placed', 'price_changed',
+  'preparing', 'ready', 'completed', 'canceled']);
+const pickupProgress = ['awaiting_payment', 'placed', 'preparing', 'ready', 'completed'] as const;
+export const pickupStatusTransitions = [
+  ...pickupProgress.slice(0, -1).flatMap((from, index) =>
+    [...pickupProgress.slice(index + 1), 'canceled'].map(to => ({ from, to }))),
+  ...[...pickupProgress.slice(1), 'canceled'].map(to => ({ from: 'price_changed', to })),
+];
+
 const orderShape = {
   id: z.string(), name: text, quote: pickupQuote, quoteDigest: proofHash, connectionRef: proofHash,
   sourceTaskId: z.uuid(), observedAt: time, expiresAt: time,
-  state: z.enum(['previewed', 'awaiting_payment', 'placed', 'price_changed']),
+  state: pickupState,
   merchantAmountMinor: minor.nullable(),
   merchantOrderId: luckinOrderId.nullable(), evidence: z.literal('pa_reported'),
 };
 export const pickupOrder = z.strictObject(orderShape);
-const properties = Object.fromEntries(Object.entries(orderShape).map(([name, schema]) =>
-  [name, { description: name, required: true, schema: json(schema) }]));
 const definitions = [
   { action: 'PreviewLuckinPickup', fn: 'previewLuckinPickup', parameters: json(pickupInput), objectParameters: {},
     description: 'After the PA confirms the Luckin pickup store and SKUs with quantities, record the official preview. To place an order, use apply_action to prepare the preview and then SubmitLuckinPickup on the same task.' },
   { action: 'SubmitLuckinPickup', fn: 'submitLuckinPickup', parameters: json(pickupRefInput), objectParameters: { order: pickupOrderType },
     description: 'On the original pickup task, request the authenticated PA’s explicit approval of this exact preview and record the original Luckin merchant order. The PA handles the manual payment link.' },
+  { action: 'RefreshLuckinPickupStatus', fn: 'refreshLuckinPickupStatus', parameters: json(pickupRefInput), objectParameters: { order: pickupOrderType },
+    description: 'Read the same merchant order through the authorized PA and record the observed pickup state.' },
 ];
 
-export const luckinDefinition: Pick<OntologyDocument, 'objectTypes' | 'functionTypes' | 'actionTypes'> = {
-  objectTypes: [{ apiName: pickupOrderType, displayName: '瑞幸到店自取订单',
-    description: 'Supplier-backed Luckin preview, precise approved terms and, after PA confirmation, the original merchant order ID.',
-    primaryKey: 'id', titleProperty: 'name', properties, interfaces: {} }],
+export const luckinDefinition: Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes'> = {
+  objectTypes: [
+    defineObject({
+      apiName: pickupOrderType, displayName: '瑞幸到店自取订单',
+      description: 'Supplier-backed Luckin preview, precise approved terms and, after PA confirmation, the original merchant order ID.',
+      shape: orderShape,
+      interfaces: {
+        [foodServiceOrderInterfaceName]: {
+          properties: identityMap(foodServiceOrderPropertyNames),
+          links: {},
+          actions: {
+            submit: { action: 'SubmitLuckinPickup', parameters: { order: 'order' } },
+            refresh: { action: 'RefreshLuckinPickupStatus', parameters: { order: 'order' } },
+          },
+        },
+      },
+    }),
+    defineObject({
+      apiName: luckinShopType, displayName: '瑞幸门店', description: 'A Luckin store observed in a verified pickup quote.',
+      shape: { id: proofHash, ...luckinShop.shape, observedAt: time },
+    }),
+  ],
+  linkTypes: [defineLink({
+    apiName: luckinPickupShopLink, description: 'The store that issued this pickup quote.',
+    from: { type: pickupOrderType, name: 'shop', cardinality: 'one' },
+    to: { type: luckinShopType, name: 'pickupOrders', cardinality: 'many' },
+  })],
   functionTypes: [
     ...Object.entries(luckinReads).map(([apiName, operation]) => ({
       apiName, source: luckinSource, parameters: json(operation.input),
@@ -107,7 +152,8 @@ export const luckinDefinition: Pick<OntologyDocument, 'objectTypes' | 'functionT
       dependencies: apiName === 'findLuckinShops' ? { functions: ['resolveTaskLocation'] } : {}, description: operation.description,
     })),
     ...definitions.map(operation => ({ apiName: operation.fn, source: luckinSource, edits: true,
-      parameters: operation.parameters, returns: json(objectRefSchema), dependencies: { objectTypes: [pickupOrderType] },
+      parameters: operation.parameters, returns: json(objectRefSchema),
+      dependencies: { objectTypes: [pickupOrderType, luckinShopType], linkTypes: [luckinPickupShopLink] },
       description: operation.description })),
     { apiName: 'readLuckinPickup', source: luckinSource, parameters: json(pickupRefInput),
       returns: json(z.strictObject({ order: objectRefSchema, details: pickupOrder.omit({ connectionRef: true, sourceTaskId: true }) })),

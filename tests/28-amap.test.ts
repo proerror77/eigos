@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -15,7 +15,10 @@ import { unresolvedMapPlace } from '../packages/runtime/clarification.js';
 import { amendMapPlace } from '../packages/capabilities/amap/task-correction.js';
 import { ExecutionTrace } from '../packages/runtime/execution-trace.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { setModelClearance } from '../packages/runtime/model-egress.js';
 import { PARequests } from '../packages/runtime/pa.js';
+import type { ObjectRef } from '../packages/ontology/schema.js';
+import { internalClassification } from '../packages/ontology/classification.js';
 import { mapFunctions, pickupCoordinateEvidence } from '../packages/ontology/maps.js';
 import { document, fixture, principal, route } from './fixture.js';
 
@@ -103,6 +106,81 @@ test('the original ride Action obtains missing endpoints and uses GCJ-02 before 
   }
 });
 
+test('a quote from current phone pickup to a saved home links the exact provider POIs and personal endpoint', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'eigos-home-ride-'));
+  const config = await testConnection(directory);
+  const model = 'saved-home-ride-fixture';
+  let home: ObjectRef;
+  const f = await fixture({
+    model, provider: 'openai-codex',
+    async run(_prompt, tools) {
+      await tools.get('complete_with_action')!.invoke({
+        action: { interface: { type: 'RideInquiryWithPlaceClues', implementation: 'RideRequest', action: 'estimateWithEndpoints' },
+          input: { destinationPersonalPlace: { place: home, revision: 1 } } },
+        read: { function: 'readInteractiveRideEstimate', resultParameter: 'request' },
+      });
+    },
+  }, undefined, undefined, undefined, { amap: config, amapFetch: fakeAmap([]) });
+  try {
+    await setModelClearance(f.db, { owner: principal.owner, provider: 'openai-codex', model,
+      clearance: { sensitivity: 'CONFIDENTIAL', compartments: [] }, active: true });
+    const address = '虚构区青禾示例路8号';
+    home = await f.capabilities.actions.apply(f.access, f.model, 'SavePersonalPlace', {
+      address, city: '上海市', role: 'home', expectedRevision: 0, confirmed: true,
+    }, 'save-home-for-ride');
+    f.provider.flags.related = false;
+    f.provider.flags.placeName = name => name === address ? '青禾虚构园区北门' : name;
+    const task = await f.tasks.submit(principal, { requestId: 'quote-go-home', message: '从我这里回家，查滴滴车费' });
+    await f.worker.runOne();
+    const waiting = await f.tasks.get(principal, task.id);
+    assert.equal(waiting.state, 'input-required', waiting.error ?? JSON.stringify(waiting.result));
+    const pending = waiting.result as { capability: string; requestId: string };
+    assert.equal(pending.capability, 'location.resolve');
+    assert.equal(f.provider.calls.length, 0);
+    await new PARequests(f.tasks).respond(principal, task.id, { requestId: pending.requestId,
+      response: { status: 'available', location: { source: 'device', coordinateSystem: 'wgs84',
+        latitude: 31.201, longitude: 121.495, observedAt: new Date().toISOString(), accuracyMeters: 25 } },
+    });
+    await f.worker.runOne();
+    const done = await f.tasks.get(principal, task.id);
+    assert.equal(done.state, 'completed', done.error ?? JSON.stringify(done.result));
+    const { request } = done.result as { request: ObjectRef };
+    const graph = new Objects(f.db, f.model, f.access);
+    const [linked] = await graph.follow(request, 'route');
+    assert(linked);
+    const pickup = pickupCoordinateEvidence.parse(linked.properties.pickup);
+    assert.equal(pickup.conversion, 'converted_by_amap');
+    assert.deepEqual(linked.properties.personalPlaceRevisions, { destination: 1 });
+    assert.deepEqual((await graph.follow(linked.ref, 'destination')).map(row => row.properties.name), ['青禾虚构园区北门']);
+    const [snapshot] = await graph.follow(linked.ref, 'destinationPersonalPlace');
+    assert.equal(snapshot?.properties.version, 1);
+    assert.equal(snapshot?.properties.address, address);
+    await f.capabilities.actions.apply(f.access, f.model, 'SavePersonalPlace', {
+      address: '虚构区云端示例路4号', city: '上海市', role: 'home', expectedRevision: 1, confirmed: true,
+    }, 'move-ride-home');
+    assert.deepEqual((await graph.follow(snapshot!.ref, 'place')).map(row => row.ref), [home]);
+    assert.equal((await graph.follow(home, 'currentVersion'))[0]?.properties.version, 2);
+    assert.equal((await graph.follow(linked.ref, 'destinationPersonalPlace'))[0]?.properties.address, address);
+    const [poi] = await graph.follow(linked.ref, 'destination');
+    assert(poi);
+    const restricted = await Access.load(f.db, principal);
+    const internal = new Objects(f.db, f.model, restricted);
+    const query = (type: string, id: string) => restricted.measureEgress(() =>
+      internal.query({ type, where: { id } }), internalClassification);
+    assert.deepEqual((await query('Place', poi.ref.id)).result.items, []);
+    const interpreted = await restricted.measureEgress(() => internal.query({
+      type: 'Location', where: { name: String(poi.properties.name) },
+    }), internalClassification);
+    assert.deepEqual(interpreted.result.items, []);
+    assert.deepEqual((await query('Route', linked.ref.id)).result.items, []);
+    assert.deepEqual(await graph.follow(linked.ref, 'originPersonalPlace'), []);
+    assert.equal(f.provider.flags.orderCreates, 0);
+  } finally {
+    await f.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('Ontology exposes read-only Amap and weather together and enforces owner and location authorization', async () => {
   const f = await fixture(), directory = await mkdtemp(join(tmpdir(), 'eigos-amap-'));
   try {
@@ -116,16 +194,39 @@ test('Ontology exposes read-only Amap and weather together and enforces owner an
     assert.equal(forecast.kind, 'forecast');
     assert.deepEqual(forecast.days, [{ date: '2026-11-15', daytime: '晴', nighttime: '多云', daytimeTemperatureC: 17, nighttimeTemperatureC: 9 }]);
     assert.equal(forecast.reportedAt, undefined);
-    assert.deepEqual(calls[0], { name: 'maps_weather', input: { city: '上海' } });
-    const region = await invoke('reverseGeocode', { latitude: 31.2, longitude: 121.5, coordinateSystem: 'gcj02' }) as { district: string };
+    assert.deepEqual(calls.slice(0, 2), [
+      { name: '/v3/geocode/geo', input: { address: '上海', output: 'JSON' } },
+      { name: '/v3/weather/weatherInfo', input: { city: '310000', extensions: 'all', output: 'JSON' } },
+    ]);
+    const region = await invoke('reverseGeocode', { latitude: 31.2, longitude: 121.5, coordinateSystem: 'gcj02' }) as { province: string; city?: string; district: string };
+    assert.equal(region.province, '上海市');
+    assert.equal(region.city, undefined);
     assert.equal(region.district, '浦东新区');
-    const results = await invoke('searchMapPlaces', { city: '上海', query: '咖啡' });
+    const results = await invoke('searchMapPlaces', { city: '上海', query: '咖啡' }) as { places: { province?: string; city?: string; district?: string; address?: string }[] };
     assert(!JSON.stringify(results).includes('private-data'));
-    await invoke('readMapPlace', { id: 'B0EXAMPLE' });
+    assert.equal(results.places[0]?.province, '上海市');
+    assert.equal(results.places[0]?.city, '上海市');
+    assert.equal(results.places[0]?.district, '浦东新区');
+    assert.equal(results.places[0]?.address, undefined);
+    const detail = await invoke('readMapPlace', { id: 'B0EXAMPLE' }) as { place: { id: string; province?: string; city?: string; district?: string } };
+    assert.equal(detail.place.id, 'B0EXAMPLE');
+    assert.equal(detail.place.province, '上海市');
+    assert.equal(detail.place.city, '上海市');
+    assert.equal(detail.place.district, '浦东新区');
+    await assert.rejects(invoke('readMapPlace', { id: 'B0NOTFOUND' }), /未找到该地点/);
+    const home = await f.capabilities.actions.apply(f.access, f.model, 'SavePersonalPlace', {
+      role: 'home', city: '上海市', address: '虚构区青禾示例路8号', confirmed: true, expectedRevision: 0,
+    }, 'save-map-home');
+    const homeNearby = await invoke('searchNearbyPersonalPlace', { place: home, query: '咖啡' });
+    assert.doesNotMatch(JSON.stringify(homeNearby), /青禾示例路/);
+    assert.deepEqual(calls.slice(-2), [
+      { name: '/v3/geocode/geo', input: { address: '虚构区青禾示例路8号', city: '上海市', output: 'JSON' } },
+      { name: '/v3/place/around', input: { keywords: '咖啡', location: '121.5,31.2', radius: '1000', offset: '20', page: '1', output: 'JSON' } },
+    ]);
     await assert.rejects(invoke('estimateMapRoute', {
       mode: 'walking', origin: { address: '未知地点' }, destination: { latitude: 31.2, longitude: 121.5, coordinateSystem: 'gcj02' },
     }), /唯一匹配/);
-    assert(!calls.some(call => call.name === 'maps_direction_walking'));
+    assert(!calls.some(call => call.name === '/v5/direction/walking'));
     const route = await invoke('estimateMapRoute', {
       mode: 'walking', origin: { address: '地标' }, destination: { latitude: 31.2, longitude: 121.51, coordinateSystem: 'gcj02' },
     }) as { routes: unknown[] };
@@ -194,8 +295,27 @@ test('Agent MCP discovers map and weather Functions in the same published model 
     const send = (name: string, args: Record<string, unknown>) => mcp.callTool({ name, arguments: args });
     const r = await send('describe_ontology', {});
     const manifest = JSON.parse((r.content[0] as {text: string}).text);
-    for (const name of ['geocodeAddress', 'searchNearbyPlaces', 'estimateMapRoute', 'readWeather'])
-      assert(manifest.functionTypes.some((fn: {apiName: string; source: string}) => fn.apiName === name && fn.source === 'Amap'));
+    const amapFunctions = ['geocodeAddress', 'searchNearbyPlaces', 'estimateMapRoute', 'readWeather'];
+    for (const name of amapFunctions) assert(manifest.catalogue.function.includes(name));
+    const contracts = JSON.parse(((await send('describe_ontology', { names: amapFunctions })).content[0] as { text: string }).text);
+    assert.deepEqual(contracts.resources.map((resource: { definition: { source: string } }) => resource.definition.source), amapFunctions.map(() => 'Amap'));
+    const search = await send('describe_ontology', { query: 'readWeather' });
+    assert(!search.isError);
+    const matches = JSON.parse((search.content[0] as { text: string }).text);
+    assert.equal(matches.definition, f.model.digest);
+    assert.equal(matches.version, manifest.version);
+    assert.equal(matches.resources[0].apiName, 'readWeather');
+    assert.equal(matches.resources[0].kind, 'function');
+    assert(!('definition' in matches.resources[0]));
+    assert(matches.resources.length <= 16);
+    const details = await send('describe_ontology', { names: ['readWeather', 'UnknownResource'] });
+    assert(!details.isError);
+    assert.deepEqual(JSON.parse((details.content[0] as { text: string }).text).resources, [{
+      kind: 'function', apiName: 'readWeather',
+      definition: contracts.resources.find((resource: { apiName: string }) => resource.apiName === 'readWeather').definition,
+    }]);
+    const ambiguous = await send('describe_ontology', { query: 'readWeather', names: ['readWeather'] });
+    assert.deepEqual(ambiguous.structuredContent, { status: 400, error: 'Provide either query or names' });
     const failed = await send('evaluate_ontology', { function: 'readWeather', input: { city: '上海' } });
     assert(failed.isError);
     assert.deepEqual(failed.structuredContent, { status: 503, error: 'Source temporarily unavailable' });
@@ -233,7 +353,7 @@ test('an imprecise route endpoint pauses for a scoped location response and resu
     assert.equal(request.input.use, 'map_route');
     assert.deepEqual(request.input.selection, { source: 'specified', place: '上海市 未知地点' });
     assert.equal(request.input.coordinateSystem, 'gcj02');
-    assert.deepEqual(calls.map(call => call.name), ['maps_geo']);
+    assert.deepEqual(calls.map(call => call.name), ['/v3/geocode/geo']);
 
     await new PARequests(f.tasks).respond(principal, task.id, { requestId: request.requestId, response: {
       status: 'available', location: {
@@ -244,8 +364,8 @@ test('an imprecise route endpoint pauses for a scoped location response and resu
     const done = await f.tasks.get(principal, task.id);
     assert.equal(done.state, 'completed', done.error ?? undefined);
     assert.deepEqual((done.result as { routes: unknown[] }).routes, [{ distanceMeters: 3000, durationSeconds: 1500 }]);
-    assert.deepEqual(calls.map(call => call.name), ['maps_geo', 'maps_geo', 'maps_direction_driving']);
-    assert.deepEqual(calls.at(-1)?.input, { origin: '121.499,31.205', destination: '121.51,31.2' });
+    assert.deepEqual(calls.map(call => call.name), ['/v3/geocode/geo', '/v3/geocode/geo', '/v5/direction/driving']);
+    assert.deepEqual(calls.at(-1)?.input, { origin: '121.499,31.205', destination: '121.51,31.2', show_fields: 'cost', output: 'JSON' });
   } finally {
     await f.close();
     await rm(directory, { recursive: true, force: true });
@@ -327,7 +447,7 @@ test('a verified endpoint correction reopens the original legacy map pause acros
     assert.equal((await response.json()).id, task.id);
     assert.equal((await post(amendment)).status, 200);
     assert.equal((await post({ ...amendment, placeId: 'other-place' })).status, 409);
-    assert.deepEqual(calls.map(call => call.name), ['maps_search_detail']);
+    assert.deepEqual(calls.map(call => call.name), ['/v3/place/detail']);
     assert.equal((await f.tasks.submit(principal, original)).id, task.id);
 
     await f.worker.runOne();
@@ -346,5 +466,116 @@ test('a verified endpoint correction reopens the original legacy map pause acros
     await new Promise<void>(resolve => server.close(() => resolve()));
     await f.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('estimateMapRoute parallelizes explicit address geocoding while preserving PA-first safety and guard rechecks', async () => {
+  const f = await fixture(), directory = await mkdtemp(join(tmpdir(), 'eigos-amap-web-rest-'));
+  try {
+    const config = await testConnection(directory);
+    const calls: Recorded[] = [];
+    let inFlightGeo = 0, maxConcurrentGeo = 0;
+    let mutateDuringNextFetch = false;
+    let mismatchDetail = false;
+    let weatherOverride: unknown;
+    const base = fakeAmap(calls, { forecastReportTime: '2026-11-15 11:30:00' });
+    const fetcher: typeof fetch = async (target, init) => {
+      const url = new URL(String(target));
+      if (url.pathname === '/v3/geocode/geo') {
+        inFlightGeo++;
+        maxConcurrentGeo = Math.max(maxConcurrentGeo, inFlightGeo);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        try { return await base(target, init); }
+        finally { inFlightGeo--; }
+      }
+      if (mismatchDetail && url.pathname === '/v3/place/detail') {
+        return Response.json({ status: '1', count: '1', pois: [{ id: 'B0WRONG', name: '其他地点', location: '121.5,31.2' }] });
+      }
+      if (weatherOverride !== undefined && url.pathname === '/v3/weather/weatherInfo') {
+        const body = weatherOverride;
+        weatherOverride = undefined;
+        calls.push({ name: url.pathname, input: Object.fromEntries(url.searchParams) });
+        return Response.json(body);
+      }
+      const response = await base(target, init);
+      if (mutateDuringNextFetch) {
+        mutateDuringNextFetch = false;
+        const current = JSON.parse(await readFile(config, 'utf8'));
+        await writeFile(config, JSON.stringify({ ...current, expiresAt: new Date(Date.now() + 7200000).toISOString() }), { mode: 0o600 });
+      }
+      return response;
+    };
+    const functions = new Functions(amapFunctions(configuredAmap(config, fetcher)), mapFunctions);
+    const ctx = { principal, objects: new Objects(f.db, f.model, f.access), signal: AbortSignal.timeout(15000) };
+    const invoke = (name: string, input: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+      functions.invoke(f.model, name, input, { ...ctx, ...extra });
+
+    // 1. Both origin and destination are explicit addresses -> geocodes run concurrently.
+    const routeRes = await invoke('estimateMapRoute', {
+      mode: 'driving',
+      origin: { address: '前滩太古里', city: '上海市' },
+      destination: { address: '上海商城', city: '上海市' },
+    }) as { routes: { distanceMeters: number; durationSeconds: number }[] };
+    assert.equal(maxConcurrentGeo, 2, 'Explicit origin and destination addresses should geocode in parallel');
+    assert.deepEqual(routeRes.routes, [{ distanceMeters: 3000, durationSeconds: 1500 }]);
+
+    // 2. Omitted origin MUST ask PA first before issuing any external destination geocode.
+    const task = await f.tasks.submit(principal, { requestId: 'pa-first-route', message: '从我这里去上海商城' });
+    const claimed = (await f.tasks.claim())!;
+    const callsBeforePa = calls.length;
+    const paused = await invoke('estimateMapRoute', {
+      mode: 'driving', destination: { address: '上海商城', city: '上海市' },
+    }, { execution: { task: claimed, tasks: f.tasks } }).catch((error: unknown) => error);
+    assert(paused && typeof paused === 'object' && 'choices' in paused);
+    assert.equal(calls.length, callsBeforePa, 'Must not geocode destination before PA confirms missing origin');
+
+    // 3. Forecast resolves city name to adcode, parses YYYY-MM-DD HH:mm:ss reporttime, and calls directly when adcode is given.
+    const forecast = await invoke('readWeather', { city: '上海', mode: 'forecast' }) as { reportedAt?: string; adcode?: string };
+    assert.equal(forecast.reportedAt, '2026-11-15T11:30:00+08:00');
+    assert.equal(forecast.adcode, '310000');
+    const beforeDirectAdcode = calls.length;
+    await invoke('readWeather', { adcode: '310115', mode: 'forecast' });
+    assert.deepEqual(calls.slice(beforeDirectAdcode).map(c => c.name), ['/v3/weather/weatherInfo']);
+
+    // 4. Empty [] reporttime and empty placeholder casts: [] never throw unhandled 500s.
+    weatherOverride = {
+      status: '1',
+      forecasts: [{
+        province: '上海', city: '上海市', adcode: '310000', reporttime: [],
+        casts: [{ date: '2026-11-15', dayweather: '晴', nightweather: '多云', daytemp: '17', nighttemp: '9' }],
+      }],
+    };
+    const noReportTime = await invoke('readWeather', { adcode: '310000', mode: 'forecast' }) as { reportedAt?: string };
+    assert.equal(noReportTime.reportedAt, undefined);
+
+    weatherOverride = {
+      status: '1',
+      lives: [{ province: '上海市', city: '浦东新区', adcode: '310115', weather: '晴', temperature: '15', reporttime: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { adcode: '310115', mode: 'current' }), /未提供发布时间/);
+
+    weatherOverride = {
+      status: '1',
+      forecasts: [{ city: [], adcode: [], province: [], reporttime: [], casts: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { city: '上海', mode: 'forecast' }), /未确认该城市/);
+
+    weatherOverride = {
+      status: '1',
+      forecasts: [{ city: [], adcode: [], province: [], reporttime: [], casts: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { adcode: '310115', mode: 'forecast' }), /未返回该地区的天气预报/);
+
+    // 5. /v3/place/detail rejects mismatched POI ID.
+    mismatchDetail = true;
+    await assert.rejects(invoke('readMapPlace', { id: 'B0EXAMPLE' }), /不同的地点/);
+    mismatchDetail = false;
+
+    // 6. Mid-flight binding change is caught by post-fetch guard().
+    mutateDuringNextFetch = true;
+    await assert.rejects(invoke('searchMapPlaces', { query: '咖啡', city: '上海' }), /高德来源权限已变化/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+    await f.close();
   }
 });
