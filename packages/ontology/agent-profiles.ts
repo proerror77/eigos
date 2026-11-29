@@ -14,6 +14,7 @@ import {
 } from './local-delivery-trade.js';
 import { bookWithEndpoints, estimateWithEndpoints, immediateRideRouteLink } from './didi-ride-endpoints.js';
 import { bookImmediateRideAction, immediateRideInterface, immediateRideType, reconcileImmediateRideAction } from './didi-immediate-ride.js';
+import { amapRide } from './amap-ride.js';
 import {
   amapDrivingEstimateType, amapObservations, amapPointType, observeAmapDrivingAction,
 } from './amap-observations.js';
@@ -45,6 +46,13 @@ export const businessAgentProfiles: AgentProfile[] = [
       { action: observeAmapDrivingAction, function: 'readAmapObservation',
         text: 'Use DrivingEstimate.observe on AmapDrivingEstimate for driving duration and distance between verified Location endpoints with explicit GCJ-02 or WGS-84 coordinates.' },
     ],
+  },
+  {
+    apiName: 'AmapRideQuote',
+    terms: ['高德打车', '高德叫车', '高德车费', '高德估价', 'amap ride', 'amap taxi', 'gaode taxi'],
+    objects: [amapRide.object], interfaces: [amapRide.interface], actions: [amapRide.action], functions: [amapRide.read],
+    instructions: [{ action: amapRide.action, function: amapRide.read, text:
+      'When the user requests an Amap fare or wants to see Amap options, use complete_with_action with RidePlanInquiry.estimate on AmapRidePlan and readAmapRideEstimate (resultParameter: plan). Pass both named places and their full administrative city names. For place_required, show the candidates and request a specific address before asking Amap again. Report observed fare ranges and their source time. This Action only quotes and never places an order.' }],
   },
   {
     apiName: 'RideQuote',

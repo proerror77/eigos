@@ -2,6 +2,7 @@ import { completeWithActionRequestSchema } from '../../packages/ontology/invocat
 import { SHOPIFY_AGENT_PROFILE_PATH, shopifyCatalogProfile } from '../../packages/capabilities/shopify/read-only.js';
 import type { RuntimeExtensions } from '../../packages/runtime/extensions.js';
 import { restaurantSearchInput, restaurantVenueType, restaurantVenueRecord, visitInput } from '../../packages/ontology/restaurant-services.js';
+import { amapRide, amapRideInput } from '../../packages/ontology/amap-ride.js';
 import { HotelWorkflows } from '../../packages/capabilities/services/hotel-workflows.js';
 import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.js';
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
@@ -24,15 +25,25 @@ import { eigosAgentCard, mountA2AProtectedResourceMetadata } from './a2a-eigos.j
 import { mountBuilderMcp, registerConsumerMcpTools } from './mcp-consumer.js';
 import { registerRideCard, rideCardInstructions } from './ride-card.js';
 
+const didiQuote = {
+  action: 'EstimateRide', prepare: 'prepareRideInquiry', read: 'readRideEstimates', parameter: 'request',
+} as const;
+const amapQuote = { ...amapRide, parameter: 'plan' } as const;
 const rideQuoteRequestSchema = completeWithActionRequestSchema.pick({ requestId: true }).extend({
   ontology: z.literal('Eigos').optional(),
-  action: z.strictObject({
+  action: z.union([z.strictObject({
     interface: z.strictObject({ type: z.literal('RideInquiry'), action: z.literal('estimate'), implementation: z.literal('RideRequest') }),
     input: routeInputSchema,
-  }),
-  read: z.strictObject({ function: z.literal('readRideEstimates'), resultParameter: z.literal('request') }),
+  }), z.strictObject({
+    interface: z.strictObject({ type: z.literal(amapRide.interface), action: z.literal('estimate'), implementation: z.literal(amapRide.object) }),
+    input: amapRideInput,
+  })]),
+  read: z.union([
+    z.strictObject({ function: z.literal(didiQuote.read), resultParameter: z.literal(didiQuote.parameter) }),
+    z.strictObject({ function: z.literal(amapQuote.read), resultParameter: z.literal(amapQuote.parameter) }),
+  ]),
 });
-const rideQuoteInstructions = 'For fare-only queries with a known city and confirmed pickup and destination, call complete_with_action directly in the current conversation and deliver the quote as soon as it returns. Pass the confirmed venue names. If the Action needs a more specific place, ask for it before retrying. Use submit_task for general or incomplete travel requests.';
+const rideQuoteInstructions = `For fare-only queries with known pickup, destination and city, use complete_with_action in the current conversation. Use DiDi for an unspecified provider and ${amapRide.interface}.estimate when the user requests Amap. Pass the confirmed venue names and report the provider result. If the Action needs a more specific place, ask for it before retrying. Use submit_task for general or incomplete travel requests.`;
 
 const paTravelInstructions = [
   'For user-authorized travel reminders, keep the object reference from StartCalendarJourney or StartFlightWatch.',
@@ -44,8 +55,8 @@ const paTravelInstructions = [
   'Report notification delivery only after your PA channel confirms it.',
 ].join(' ');
 
-export function createApp(config: Config & { EIGOS_QWEATHER_CONNECTION_FILE?: string }, db: Database, source: SourceResolver, verify: VerifyToken = verifier(config), extensions: RuntimeExtensions = {},
-  providerFetch: { amapFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
+export function createApp(config: Config & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, db: Database, source: SourceResolver, verify: VerifyToken = verifier(config), extensions: RuntimeExtensions = {},
+  providerFetch: { amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
     dianpingFetch?: typeof fetch; tableCheckFetch?: typeof fetch; marketplaceFetch?: typeof fetch; localDeliveryFetch?: typeof fetch;
     accountLogin?: ReturnType<typeof auth0AccountLogin>; management?: Auth0Management } = {},
   options?: HostAppOptions) {
@@ -81,7 +92,8 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
     submitDescription: 'Submit a natural-language goal. To batch rapid messages, pass the same conversationId from your chat host and a distinct, stable requestId per message. Set learnHotelWorkflow when asked to learn and save a hotel itinerary, or replayHotelWorkflow with a saved ID and new date when asked to reuse one. Forward the goal without proposing tool steps. PA information requests resume on the original task.',
     validateQuote(model, selected) {
       const action = model.action(selected);
-      if (selected !== 'EstimateRide' || action.function !== 'prepareRideInquiry' || action.rules?.length || action.effects?.length)
+      const contract = selected === amapQuote.action ? amapQuote : selected === didiQuote.action ? didiQuote : undefined;
+      if (!contract || action.function !== contract.prepare || action.rules?.length || action.effects?.length)
         throw new PermissionDenied('The published quote-only Action is unavailable');
     },
     taskRead: name => ['readCalendarJourney', 'readFlightWatch', 'readDidiRideWatch'].includes(name),
@@ -121,9 +133,14 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
         watch: watch => readRideCardFunction('readDidiRideWatch', { watch }),
       });
       if (quoteOnly) server.registerTool('complete_with_action', {
-        description: 'Return a DiDi fare estimate in one call when both venues and the city are known. This call uses RideInquiry.estimate and reads its verified result.',
+        description: `Return a DiDi or Amap fare estimate in one call for named places and known cities. Use RideInquiry for DiDi and ${amapRide.interface} for Amap.`,
         inputSchema: rideQuoteRequestSchema,
-      }, input => response(() => completeQuote(input)));
+      }, input => response(async () => {
+        const contract = input.action.interface.type === amapRide.interface ? amapQuote : didiQuote;
+        if (input.read.function !== contract.read || input.read.resultParameter !== contract.parameter)
+          throw new InvalidInput('Use the read Function published for this ride quote Action');
+        return completeQuote(input);
+      }));
       if (member) {
         registerConsumerMcpTools({ server, db, tasks, metadata, capabilities, p, response, authorize, publicTask });
         server.registerTool('select_task_places', {

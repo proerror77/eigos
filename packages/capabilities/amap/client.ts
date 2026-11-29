@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import { Conflict, digest, SourceReadFailure } from '../../core/identity.js';
 import { readPrivateSourceFile } from '../../core/private-source.js';
@@ -11,6 +12,7 @@ const webRoutes = [
   '/v3/distance', '/v3/traffic/status/rectangle',
 ] as const;
 type WebService = typeof webRoutes[number];
+const protocolMethods = new Set(['initialize', 'notifications/initialized', 'tools/list', 'ping']);
 
 const setup = z.strictObject({
   owner: z.string().min(1), active: z.boolean(), expiresAt: z.iso.datetime(),
@@ -36,10 +38,10 @@ function bounded(response: Response) {
 }
 
 export class AmapClient {
-  constructor(private readonly key: string, private readonly fetcher: typeof fetch, private readonly guard: AmapGuard,
+  constructor(protected readonly key: string, private readonly fetcher: typeof fetch, protected readonly guard: AmapGuard,
     readonly authorityId?: string, readonly mocked = false) {}
 
-  private async fetchResponse(target: string | URL | Request, init: RequestInit) {
+  protected async fetchResponse(target: string | URL | Request, init: RequestInit) {
     const response = await this.fetcher(target, init).catch((error: unknown) => {
       if (error instanceof TypeError || init.signal?.aborted)
         throw new SourceReadFailure('高德来源暂时不可用。', { unavailable: true });
@@ -75,7 +77,7 @@ export class AmapClient {
   }
 }
 
-export function configuredAmap(path?: string, fetcher: typeof fetch = fetch, beta?: BetaAmap) {
+function configuredAmapSource(path: string | undefined, sourceName: 'Amap' | 'AmapRide', beta?: BetaAmap) {
   return async (ctx: FunctionContext) => {
     const { access, model } = ctx.objects;
     const { owner, memberAccess } = ctx.principal;
@@ -85,7 +87,7 @@ export function configuredAmap(path?: string, fetcher: typeof fetch = fetch, bet
       else await access.refresh();
     };
     await checkAccess();
-    access.source(model, 'Amap');
+    access.source(model, sourceName);
     let rawOtherOwn: string | undefined;
     let cached: {
       source: 'own' | 'beta';
@@ -132,15 +134,92 @@ export function configuredAmap(path?: string, fetcher: typeof fetch = fetch, bet
       throw new Error('Invalid Amap binding');
     };
     const read = () => connection().catch(() => {
-      throw new SourceReadFailure('此账号尚未配置有效的高德 Web 服务连接。', { unavailable: true });
+      throw new SourceReadFailure(sourceName === 'AmapRide' ? '此账号尚未绑定有效的高德打车 Web 服务 Key。'
+        : '此账号尚未配置有效的高德 Web 服务连接。', { unavailable: true });
     });
     const { key, binding } = await read();
-    return new AmapClient(key, fetcher, async options => {
+    const guard: AmapGuard = async options => {
       ctx.signal.throwIfAborted();
       if (options?.prechecked) return;
       await checkAccess();
+      access.source(model, sourceName);
       if ((await read()).binding !== binding) throw new Conflict('高德来源权限已变化。');
-    }, binding, fetcher !== fetch);
+    };
+    return { key, guard, binding };
+  };
+}
+
+export function configuredAmap(path?: string, fetcher: typeof fetch = fetch, beta?: BetaAmap) {
+  const source = configuredAmapSource(path, 'Amap', beta);
+  return async (ctx: FunctionContext) => {
+    const { key, guard, binding } = await source(ctx);
+    return new AmapClient(key, fetcher, guard, binding, fetcher !== fetch);
+  };
+}
+
+export const amapRideMcpEndpoint = 'https://mcp.amap.com/rest/amap_car/dev/mcp';
+
+class AmapRideClient extends AmapClient {
+  async plan(args: Record<string, unknown>, outer: AbortSignal): Promise<unknown> {
+    const url = new URL(amapRideMcpEndpoint);
+    url.searchParams.set('key', this.key);
+    const signal = AbortSignal.any([outer, AbortSignal.timeout(16000)]);
+    let sent = false, guardFailure: { error: unknown } | undefined, transportFailure: SourceReadFailure | undefined;
+    const client = new Client({ name: 'eigos-amap', version: '1' });
+    const transport = new StreamableHTTPClientTransport(url, {
+      reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
+      fetch: async (target, init) => {
+        signal.throwIfAborted();
+        if (String(target) !== url.href || !['POST', 'GET', 'DELETE'].includes(init?.method ?? 'GET'))
+          throw new Error('Unexpected Amap MCP endpoint or method');
+        if (init?.method === 'POST') {
+          const packet = JSON.parse(String(init.body));
+          if (packet.method === 'tools/call') {
+            if (sent || packet.params?.name !== 'get_taxi_service' || digest(packet.params.arguments) !== digest(args))
+              throw new Error('Unexpected Amap MCP operation');
+            sent = true;
+            try { await this.guard(); }
+            catch (error) { guardFailure = { error }; throw error; }
+          } else if (!protocolMethods.has(packet.method)) throw new Error('Unsupported Amap MCP request');
+        }
+        signal.throwIfAborted();
+        try { return await this.fetchResponse(target, { ...init, redirect: 'error', signal }); }
+        catch (error) {
+          if (error instanceof SourceReadFailure) transportFailure = error;
+          throw error;
+        }
+      },
+    });
+    try {
+      await client.connect(transport, { signal, timeout: 6000 });
+      const result = await client.callTool({ name: 'get_taxi_service', arguments: args }, { signal, timeout: 11000 });
+      if (result.isError || JSON.stringify(result).includes(this.key)) throw new Error('Amap MCP rejected the read');
+      const content = result.content.filter(block => block.type === 'text');
+      if (!result.structuredContent && content.length !== 1) throw new Error('Expected a single Amap MCP result');
+      try { await this.guard(); }
+      catch (error) { guardFailure = { error }; throw error; }
+      if (result.structuredContent) return result.structuredContent;
+      const text = (content[0] as { text: string }).text;
+      try { return JSON.parse(text); }
+      catch { return text; }
+    } catch {
+      outer.throwIfAborted();
+      if (guardFailure) throw guardFailure.error;
+      if (transportFailure) throw transportFailure;
+      throw new SourceReadFailure('高德 MCP 查询失败，请检查来源授权和接口权限。', { unavailable: signal.aborted });
+    } finally {
+      await client.close().catch(() => {});
+      await transport.close().catch(() => {});
+    }
+  }
+}
+
+export function configuredAmapRide(path?: string, fetcher: typeof fetch = fetch) {
+  const source = configuredAmapSource(path, 'AmapRide');
+  return async (ctx: FunctionContext) => {
+    const { key, guard, binding } = await source(ctx);
+    const client = new AmapRideClient(key, fetcher, guard, binding, fetcher !== fetch);
+    return { plan: client.plan.bind(client), assertCurrent: guard };
   };
 }
 

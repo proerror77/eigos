@@ -25,7 +25,8 @@ import { configuredVariFlight } from './flight/variflight.js';
 import { calendarJourneyFunctions } from './journey/functions.js';
 import { configuredJourneyCalendar } from './journey/calendar-source.js';
 import { configuredTravelNotifications } from './pa/travel-notifications.js';
-import { configuredAmap } from './amap/client.js';
+import { configuredAmap, configuredAmapRide } from './amap/client.js';
+import { amapRideFunctions } from './amap/ride.js';
 import { withDidiPAReads } from './didi/pa-read.js';
 import { amapFunctions } from './amap/functions.js';
 import { amapObservationFunctions } from './amap/observations.js';
@@ -76,7 +77,7 @@ import { stripePaymentFunctions } from './payments/functions.js';
 import { configuredStripeSandbox, type StripeSandboxResolver } from './payments/stripe-sandbox.js';
 
 type ProviderFetch = {
-  amapFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
+  amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
   dianpingFetch?: typeof fetch; tableCheckFetch?: typeof fetch; meituanDiningFetch?: typeof fetch; marketplaceFetch?: typeof fetch; localDeliveryFetch?: typeof fetch;
 };
 
@@ -90,7 +91,7 @@ const registerServices: RegisterServices = (register, db, metadata, actions) => 
       withdrawPublicPlaceSchema, true, (access, input) => publicPlaces.withdraw(access, input));
 };
 
-export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_PARTNER_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, extensions: RuntimeExtensions,
+export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: string; EIGOS_PARTNER_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, extensions: RuntimeExtensions,
   source = configuredSource(config.EIGOS_DIDI_CONNECTION_FILE, config.EIGOS_DIDI_WATCH_SANDBOX_CONNECTION_FILE),
   { marketplaceFetch, ...fetchers }: ProviderFetch = {}) {
   const eligible = (owner: string) => hasBetaReadAccess(db, owner);
@@ -111,6 +112,7 @@ export function configuredCapabilities(db: Database, config: ConnectionConfig & 
         Hema: config.EIGOS_HEMA_CONNECTION_FILE,
       },
       amap: config.EIGOS_AMAP_CONNECTION_FILE,
+      amapRide: config.EIGOS_AMAP_RIDE_CONNECTION_FILE ?? process.env.EIGOS_AMAP_RIDE_CONNECTION_FILE,
       qweather: config.EIGOS_QWEATHER_CONNECTION_FILE ?? process.env.EIGOS_QWEATHER_CONNECTION_FILE,
       betaAmap: config.EIGOS_BETA_AMAP_CONNECTION_FILE ? { path: config.EIGOS_BETA_AMAP_CONNECTION_FILE, eligible } : undefined,
       xiaohongshu: config.EIGOS_XIAOHONGSHU_CONNECTION_FILE,
@@ -134,7 +136,8 @@ export function createCapabilities(
   extensions: RuntimeExtensions = {},
   services: ServiceResolver = unavailableServices,
   stripe: StripeSandboxResolver = configuredStripeSandbox(),
-  connections: { partnerRides?: string; paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch; betaAmap?: Parameters<typeof configuredAmap>[2]; qweather?: string; qweatherFetch?: typeof fetch; variFlight?: string; variFlightFetch?: typeof fetch;
+  connections: { partnerRides?: string; paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch;
+    amapRide?: string; amapRideFetch?: typeof fetch; betaAmap?: Parameters<typeof configuredAmap>[2]; qweather?: string; qweatherFetch?: typeof fetch; variFlight?: string; variFlightFetch?: typeof fetch;
     fr24?: string; fr24Entrypoint?: string; calendar?: string; calendarFetch?: typeof fetch; travelPA?: string; travelPAFetch?: typeof fetch;
     xiaohongshu?: string; xiaohongshuFetch?: typeof fetch; dianping?: string; dianpingFetch?: typeof fetch; diningWeb?: string; diningMiniProgram?: string;
     tableCheck?: string; meituanDining?: string; tableCheckFetch?: typeof fetch; meituanDiningFetch?: typeof fetch;
@@ -189,6 +192,7 @@ export function createCapabilities(
     ...waimaiFunctions(connections.waimai, fetch, connections.amap ? amap : undefined),
     ...amapFunctions(amap, sharedAmap),
     ...amapObservationFunctions(sharedAmap),
+    ...amapRideFunctions(configuredAmapRide(connections.amapRide, connections.amapRideFetch), Boolean(connections.amapRideFetch)),
     ...configuredWeather(db, getFunctions, connections.qweather, connections.qweatherFetch),
     ...luckinFunctions(),
     ...mcdonaldsFunctions(),

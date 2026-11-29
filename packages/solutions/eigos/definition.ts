@@ -53,6 +53,7 @@ import { fliggyFlightBookingDefinition } from '../../ontology/fliggy-flight-book
 import { fliggyHotelDefinition } from '../../ontology/fliggy-hotel.js';
 import { immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
 import { amapObservationDefinition, amapTypeGroup } from '../../ontology/amap-observations.js';
+import { amapRide, amapRideDefinition } from '../../ontology/amap-ride.js';
 import { didiReadDefinitions } from '../../ontology/didi-reads.js';
 import { partnerRideDefinitions } from '../../ontology/partner-rides.js';
 import { partnerRideLifecycle, partnerRideTypes, syntheticPartnerRideProcesses } from '../../ontology/partner-ride-lifecycle.js';
@@ -202,7 +203,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '59',
+    version: '60',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -232,6 +233,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     scenarioSlice,
     standaloneFunctionsSlice,
     amapObservationDefinition,
+    amapRideDefinition,
     scheduleJourneyDefinition,
     itineraryDefinition,
     itineraryDecisionDefinition,
@@ -898,6 +900,7 @@ businessDefinition.typeGroups = [
     description: 'Places, routes, immediate bookings, confirmations and source-backed price estimates',
     objectTypes: [
       ...ride.objectTypes.map(type => type.apiName),
+      amapRide.object,
       ...partnerRideLifecycle.objectTypes.map(type => type.apiName),
       petRideType,
       immediateRideType,
