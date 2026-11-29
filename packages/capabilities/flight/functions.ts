@@ -10,6 +10,7 @@ import type { Database, Sql } from '../../runtime/database.js';
 import type { FunctionContext, FunctionHandler, Functions } from '../../runtime/functions.js';
 import { Objects } from '../../runtime/objects.js';
 import { ScheduledActions } from '../../runtime/scheduled-actions.js';
+import { recordTimeSeriesPoints } from '../time-series-writer.js';
 import type { FlightPositionResolver } from './flightradar24.js';
 import type { FlightSourceResolver } from './variflight.js';
 
@@ -191,6 +192,13 @@ export function flightFunctions(db: Database, functions: () => Functions, variFl
       const alertVersion = previous.alertVersion + (changes.length || (!statusAuthority && previous.alert) ? 1 : 0);
       const liveState = !nearDeparture ? 'pending' : !positionAuthority ? 'source_changed' : matches === undefined ? 'source_unavailable' :
         matches === 1 ? 'tracked' : matches === 0 ? 'no_match' : 'ambiguous';
+      const livePos = matches === 1 ? position!.positions[0]! : null;
+      const trackSeries = livePos
+        ? (previous.trackSeries ?? { sync: 'flight-track', seriesId: watch.id, crs: 'WGS84' as const })
+        : undefined;
+      const altitudeSeries = livePos && livePos.altitudeFeet !== null
+        ? (previous.altitudeSeries ?? { sync: 'flight-altitude', seriesId: watch.id, valueKind: 'numeric' as const, unit: 'ft' })
+        : undefined;
       await graph.edit(watch, row.revision, {
         checks, checkedAt, nextCheckAt,
         state: terminal ? 'completed' : nextCheckAt ? (observed ? 'monitoring' : 'unavailable') : 'ended',
@@ -200,9 +208,37 @@ export function flightFunctions(db: Database, functions: () => Functions, variFl
           knownTerminal: status.departureTerminal ?? previous.knownTerminal } :
           statusAuthority ? {} : { status: null, observedAt: null, knownGate: null, knownTerminal: null }),
         ...(liveTracking ? { liveTracking: { ...liveTracking, state: liveState, checkedAt } } : {}),
+        ...(trackSeries ? { trackSeries } : {}),
+        ...(altitudeSeries ? { altitudeSeries } : {}),
         alertVersion,
         alert: status && changes.length ? { version: alertVersion, createdAt: checkedAt, changes, flight: status } : statusAuthority ? previous.alert : null,
       });
+      if (livePos && trackSeries) {
+        await recordTimeSeriesPoints(db, graph, {
+          sync: trackSeries.sync,
+          seriesId: trackSeries.seriesId,
+          points: [{
+            ts: livePos.observedAt,
+            lat: livePos.latitude,
+            lng: livePos.longitude,
+            altitude: livePos.altitudeFeet,
+            speed: livePos.groundSpeedKnots,
+            crs: 'WGS84',
+            observedAt: livePos.observedAt,
+          }],
+        });
+      }
+      if (livePos && livePos.altitudeFeet !== null && altitudeSeries) {
+        await recordTimeSeriesPoints(db, graph, {
+          sync: altitudeSeries.sync,
+          seriesId: altitudeSeries.seriesId,
+          points: [{
+            ts: livePos.observedAt,
+            value: livePos.altitudeFeet,
+            observedAt: livePos.observedAt,
+          }],
+        });
+      }
       if (nextCheckAt) await schedules.continueAt(graph, execution.task, nextCheckAt);
     });
   };

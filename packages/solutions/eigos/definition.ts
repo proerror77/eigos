@@ -12,6 +12,9 @@ import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
 import { decisionInterfaces } from '../../ontology/decision-definition.js';
 import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
+import { eventTripDecisionDefinition, eventTripDecisionType } from '../../ontology/event-trip-decisions.js';
+import { spatialSearchDefinition } from '../../ontology/spatial-search.js';
+import { listenerDefinition } from '../../ontology/listeners.js';
 import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
 import { flightDefinition as flight, flightWatchState, flightWatchType } from '../../ontology/flight.js';
@@ -193,9 +196,12 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '55',
+    version: '56',
     agentProfiles: structuredClone(businessAgentProfiles),
-    decisionPolicies: structuredClone([...(itineraryDecisionDefinition.decisionPolicies ?? [])]),
+    decisionPolicies: structuredClone([
+      ...(itineraryDecisionDefinition.decisionPolicies ?? []),
+      ...(eventTripDecisionDefinition.decisionPolicies ?? []),
+    ]),
     imports: [{
       ontology: networkContract.id,
       version: networkContract.version,
@@ -222,6 +228,9 @@ export const businessDefinition: OntologyDocument = composeDocument(
     scheduleJourneyDefinition,
     itineraryDefinition,
     itineraryDecisionDefinition,
+    eventTripDecisionDefinition,
+    spatialSearchDefinition,
+    listenerDefinition,
     scheduleRecommendationSlice,
     fliggy,
     marketplace,
@@ -315,6 +324,7 @@ objectByName('SchedulePlan').properties.state = {
 addProcessLogs(businessDefinition, [
   { type: itineraryType, property: 'state' },
   { type: itineraryDecisionType, property: 'state' },
+  { type: eventTripDecisionType, property: 'state' },
   { type: rideWatchType, property: 'state' },
   { type: immediateRideType, property: 'state' },
   { type: 'DidiRideOrder', property: 'state' },
@@ -473,6 +483,23 @@ objectByName(localDeliveryOrderFulfillmentLogType).machinery = {
 };
 
 objectByName('ItineraryContinuityDecisionStateLog').machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
+  ],
+};
+
+objectByName('EventTripDecisionStateLog').machinery = {
   states: [
     { name: 'pending_observation' },
     { name: 'ready_for_review' },
@@ -874,7 +901,14 @@ businessDefinition.typeGroups = [
     objectTypes: [
       ...hotelTransferDefinition.objectTypes,
       ...itineraryDecisionDefinition.objectTypes,
+      ...eventTripDecisionDefinition.objectTypes,
     ].map(type => type.apiName),
+  },
+  {
+    apiName: 'InboundListeners',
+    displayName: '入站事件监听',
+    description: 'Normalized provider webhook and callback events ingested through Inbound Listeners',
+    objectTypes: listenerDefinition.objectTypes.map(type => type.apiName),
   },
   {
     apiName: 'Payments',

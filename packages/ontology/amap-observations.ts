@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geopointJsonSchema, geoshapeJsonSchema } from './geospatial.js';
 import { adcode, mapAddress } from './maps.js';
 import {
   coordinatesSchema, defineLink, defineObject, defineProperties, evidenceOf, geoPointSchema, identityMap,
@@ -133,7 +134,6 @@ const links = [
   defineLink({ apiName: amapObservationLinks.drivingDestination, description: 'The destination location of this Amap driving estimate.',
     from: { type: amapDrivingEstimateType, name: 'destination', cardinality: 'one' }, to: { type: amapPointType, name: 'drivingDestinations', cardinality: 'many' } }),
 ];
-
 const objectTypes = [
   defineObject({
     apiName: amapPointType,
@@ -144,6 +144,13 @@ const objectTypes = [
       coordinates: { struct: { type: 'Coordinates' } },
       // Keep minLength: 1 alongside const so schemaSubset proves compatibility with Location.coordinateSystem.
       coordinateSystem: { schema: { type: 'string', const: 'gcj02', minLength: 1 } },
+    },
+    extraProperties: {
+      location: {
+        description: 'Native explicit-CRS geopoint (GCJ-02) for Rust R-Tree spatial queries.',
+        required: false,
+        schema: geopointJsonSchema,
+      },
     },
     interfaces: {
       Location: {
@@ -173,6 +180,13 @@ const objectTypes = [
     propertyOverrides: {
       southwest: { struct: { type: 'Coordinates' } },
       northeast: { struct: { type: 'Coordinates' } },
+    },
+    extraProperties: {
+      bounds: {
+        description: 'Native explicit-CRS geoshape polygon (GCJ-02) for Rust R-Tree spatial containment queries.',
+        required: false,
+        schema: geoshapeJsonSchema,
+      },
     },
   }),
   defineObject({

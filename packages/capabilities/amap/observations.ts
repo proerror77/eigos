@@ -21,7 +21,15 @@ type ConfirmedPoint = { point: Omit<Point, 'id'>; original?: ObjectData };
 const number = z.union([z.number(), z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number)]).pipe(z.number().nonnegative());
 const whole = number.transform(Math.round);
 const coordsText = ({ lat, lng }: { lat: number; lng: number }) => `${Number(lng.toFixed(6))},${Number(lat.toFixed(6))}`;
-const dereference = (row: ObjectData) => ({ ...amapPointRecord.parse(row.properties), ref: row.ref });
+const stripLocation = (properties: Record<string, unknown>) => {
+  const { location: _location, ...rest } = properties;
+  return rest;
+};
+const stripBounds = (properties: Record<string, unknown>) => {
+  const { bounds: _bounds, ...rest } = properties;
+  return rest;
+};
+const dereference = (row: ObjectData) => ({ ...amapPointRecord.parse(stripLocation(row.properties)), ref: row.ref });
 const id = (ref: ObjectRef, type: string, role: string | number) => ({ type, id: digest([ref.id, type, role]) });
 const relation = (type: string, from: ObjectRef, to: ObjectRef) => ({ type, from, to });
 
@@ -44,7 +52,7 @@ async function endpoint(graph: Graph, value: Endpoint, client: AmapClient, signa
   }
   if (value.place.type === amapPointType) {
     const original = await graph.read(value.place);
-    const { id: _id, ...point } = amapPointRecord.parse(original.properties);
+    const { id: _id, ...point } = amapPointRecord.parse(stripLocation(original.properties));
     return { original, point: { ...point, cityCode: value.cityCode ?? point.cityCode, adcode: value.adcode ?? point.adcode } };
   }
   if (!graph.model.implements(value.place.type, 'Location'))
@@ -86,7 +94,9 @@ async function savePoint(graph: Pick<Objects, 'read' | 'create'>, observation: O
     return current.ref;
   }
   const ref = id(observation, amapPointType, role);
-  await graph.create(ref, amapPointRecord.parse({ id: ref.id, ...value.point }));
+  const parsed = amapPointRecord.parse({ id: ref.id, ...value.point });
+  const location = { lat: parsed.coordinates.lat, lng: parsed.coordinates.lng, crs: 'GCJ-02' as const };
+  await graph.create(ref, { ...parsed, location });
   return ref;
 }
 
@@ -184,12 +194,24 @@ export function amapObservationFunctions(source: AmapResolver): ReadonlyMap<stri
         const area = id(ref, amapAreaType, 'area');
         await graph.create(ref, amapTrafficRecord.parse({ ...receipt(ref, '高德区域路况', input, report),
           status, description: report.description ?? null, roadCount: report.roads?.length ?? 0 }));
-        await graph.create(area, amapTrafficAreaRecord.parse({
+        const areaFields = amapTrafficAreaRecord.parse({
           id: area.id, name: '路况查询矩形',
           southwest: { lat: southwest.lat, lng: southwest.lng },
           northeast: { lat: northeast.lat, lng: northeast.lng },
           coordinateSystem: 'gcj02',
-        }));
+        });
+        const bounds = {
+          type: 'Polygon' as const,
+          crs: 'GCJ-02' as const,
+          coordinates: [[
+            [southwest.lng, southwest.lat],
+            [northeast.lng, southwest.lat],
+            [northeast.lng, northeast.lat],
+            [southwest.lng, northeast.lat],
+            [southwest.lng, southwest.lat],
+          ]],
+        };
+        await graph.create(area, { ...areaFields, bounds });
         await graph.link(relation(links.trafficArea, ref, area));
       });
     }],
@@ -267,7 +289,7 @@ export function amapObservationFunctions(source: AmapResolver): ReadonlyMap<stri
           ...amapDistanceLegRecord.parse(row.properties), origin: dereference(await one(row.ref, 'origin')),
         })))).sort((a, b) => a.originIndex - b.originIndex) };
       if (observation.type === types.traffic.type) return { observation, kind: 'traffic', data: amapTrafficRecord.parse(data),
-        area: amapTrafficAreaRecord.parse((await one(observation, 'area')).properties) };
+        area: amapTrafficAreaRecord.parse(stripBounds((await one(observation, 'area')).properties)) };
       if (observation.type === types.geocode.type) return { observation, kind: 'geocode', data: amapGeocodeRecord.parse(data),
         candidates: (await graph.follow(observation, 'candidates')).map(dereference) };
       if (observation.type === amapDrivingEstimateType) return { observation, kind: 'driving', data: amapDrivingEstimateRecord.parse(data),

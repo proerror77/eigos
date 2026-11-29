@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geopointJsonSchema, geopointSchema } from './geospatial.js';
 import {
   defineLink,
   defineObject,
@@ -8,7 +9,7 @@ import {
   sha256Digest,
   trimmedText,
 } from './primitives.js';
-import { type OntologyDocument } from './schema.js';
+import { objectRefSchema, type OntologyDocument } from './schema.js';
 import type { Classification } from './classification.js';
 
 export const personalPlaceType = 'PersonalPlace';
@@ -17,6 +18,13 @@ export const personalPlaceHistoryLink = 'PersonalPlaceVersions';
 export const currentPersonalPlaceVersionLink = 'PersonalPlaceCurrentVersion';
 export const savePersonalPlace = 'SavePersonalPlace';
 export const personalPlaceEdit = 'savePersonalPlace';
+export const attachPersonalPlaceLocationAction = 'AttachPersonalPlaceLocation';
+export const attachPersonalPlaceLocationFunction = 'attachPersonalPlaceLocation';
+export const attachPersonalPlaceLocationInput = z.strictObject({
+  version: objectRefSchema,
+  expectedRevision: z.number().int().positive(),
+  location: geopointSchema,
+});
 export const personalPlaceRole = z.enum(['home', 'work']);
 export const privateLocation: Classification = { sensitivity: 'CONFIDENTIAL', compartments: [] };
 export const placeAddress = trimmedText(240);
@@ -52,6 +60,14 @@ export const personalPlaceDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
         address: { classification: privateLocation },
         city: { classification: privateLocation },
       },
+      extraProperties: {
+        location: {
+          description: 'Owner-confirmed explicit-CRS geopoint for private spatial queries.',
+          required: false,
+          schema: geopointJsonSchema,
+          classification: privateLocation,
+        },
+      },
     }),
   ],
   linkTypes: [
@@ -69,10 +85,26 @@ export const personalPlaceDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
   actionTypes: [{
     apiName: savePersonalPlace, description, parameters: json(personalPlaceInput),
     objectParameters: {}, submissionCriteria: [], function: personalPlaceEdit, classification: privateLocation,
+  }, {
+    apiName: attachPersonalPlaceLocationAction,
+    description: 'Attach a verified explicit-CRS geopoint to an existing owner-confirmed PersonalPlaceVersion.',
+    parameters: json(attachPersonalPlaceLocationInput),
+    objectParameters: { version: personalPlaceVersionType },
+    submissionCriteria: [],
+    function: attachPersonalPlaceLocationFunction,
+    classification: privateLocation,
   }],
   functionTypes: [{
     apiName: personalPlaceEdit, description, parameters: json(personalPlaceInput), returns: json(personalPlaceRef),
     dependencies: { objectTypes: [personalPlaceType, personalPlaceVersionType],
       linkTypes: [personalPlaceHistoryLink, currentPersonalPlaceVersionLink] }, edits: true, classification: privateLocation,
+  }, {
+    apiName: attachPersonalPlaceLocationFunction,
+    description: 'Attach a verified explicit-CRS geopoint to an existing owner-confirmed PersonalPlaceVersion.',
+    parameters: json(attachPersonalPlaceLocationInput),
+    returns: json(personalPlaceVersionRef),
+    dependencies: { objectTypes: [personalPlaceVersionType] },
+    edits: true,
+    classification: privateLocation,
   }],
 };
