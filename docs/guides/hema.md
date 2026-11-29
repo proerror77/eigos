@@ -27,21 +27,22 @@
 
 | 能力 | EIGOS |
 | --- | --- |
-| 当前配送组内搜索商品 | `SearchHemaProducts` → `readHemaProductSearch` |
+| 当前配送组内搜索商品 | `SearchLocalDelivery` / `SearchLocalDeliveryAtAddress`（`provider: "Hema"`）→ `readLocalDeliverySearch` / `readLocalDeliveryAddressedSearch` |
+| 配送地址查询与绑定 | `listHemaDeliveryAddresses`、`BindHemaDeliveryAddress` |
 | 购物车、商品 SKU | `readHemaCart`、`readHemaItemOptions` |
-| 指定 SKU 加购 | `ChangeHemaCart` → `readHemaCartChange` |
-| 选定购物车项报价、配送窗口 | `PreviewHemaCheckout`、`SelectHemaDeliveryWindow` |
-| 创建订单、官方 App 支付交接 | `SubmitHemaOrder`、`PrepareHemaPayment` |
-| 原单和历史订单 | `RefreshHemaOrder`、`readHemaCheckout`、`readHemaRecentOrders` |
-| 停止原单回查 | `StopHemaOrderObservation` |
+| 指定 SKU 加购 | `ChangeLocalDeliveryCart`（`channel: "hema"`）→ `readLocalDeliveryCartChange` |
+| 选定购物车项报价、配送窗口 | `PreviewLocalDeliveryCheckout`（`channel: "hema"`）、`SelectHemaDeliveryWindow` |
+| 创建订单、官方 App 支付交接 | `SubmitLocalDeliveryOrder`、`PrepareLocalDeliveryPayment` |
+| 原单和历史订单 | `RefreshLocalDeliveryOrder`、`readLocalDeliveryCheckout`、`readHemaRecentOrders` |
+| 停止原单回查 | `StopLocalDeliveryOrderObservation` |
 
-搜索入口为 `GroceryDeliveryInquiry.search`，实现类型为 `HemaProductSearch`，输入 `query` 和可选 `limit`。标价以人民币分返回，SKU 数量来源于随后的独立规格读取。遇到人工验证，返回 `verification_required` 并保留已核验字段。
+搜索入口为 `LocalDeliveryInquiry.search` / `LocalDeliveryInquiry.searchAt`，实现类型为 `LocalDeliverySearch`，输入 `provider: "Hema"`、`query` 和可选 `limit`。标价以人民币分返回，SKU 数量来源于随后的独立规格读取。遇到人工验证，返回 `verification_required` 并保留已核验字段。
 
-盒马 Action 使用盒马门店、商品和购物车项。加购传 `merchantId`、`itemId`、原 `query`、`variantRef`、`quantity` 和 `cartRevision`，可以附原盒马 `search` 引用。报价传选定的 `lineIds`、`cartRevision`、预算 `maxAmountMinor` 和可选的盒马 `cartChange` 引用。当前上游要求每个结算行数量为一。盒马若要求选择配送时段，用 `SelectHemaDeliveryWindow` 重报价。
+盒马 Action 使用 `channel: "hema"` 及盒马门店、商品和购物车项。加购传 `channel: "hema"`、`merchantId`、`itemId`、原 `query`、`variantRef`、`quantity` 和 `cartRevision`，可以附原盒马 `search` 引用。报价传 `channel: "hema"`、选定的 `lineIds`、`cartRevision`、预算 `maxAmountMinor` 和可选的盒马 `cartChange` 引用。当前上游要求每个结算行数量为一。盒马若要求选择配送时段，用 `LocalDeliveryOrdering.selectWindow`（可选 Action，绑定 `SelectHemaDeliveryWindow`）重报价。
 
-在 PA 任务中用 `HemaCartEditing.change` 和 `HemaOrdering.submit`，分别取得 `hema.cart_approval`、`hema.order_approval`。付款交接返回盒马官方 App 的入口类型。后续回读保留原单给出的状态与配送证据。
+在 PA 任务中用 `LocalDeliveryCartEditing.change` 和 `LocalDeliveryOrdering.submit`，分别取得 `hema.cart_approval`、`hema.order_approval`。付款交接返回盒马官方 App 的入口类型。后续回读保留原单给出的状态与配送证据。
 
-对象链为 `HemaProductSearch` → `HemaCartChange` → `HemaCheckout` → `HemaOrder`。后两者各有自己的 Machinery 过程日志，后台只调用 `RefreshHemaOrder`。
+对象链为 `LocalDeliverySearch` → `LocalDeliveryCartChange` → `LocalDeliveryCheckout` → `LocalDeliveryOrder`（`provider: "Hema"`）。后两者分别通过 `LocalDeliveryCheckoutStateLog`、`LocalDeliveryCheckoutObservationLog` 和 `LocalDeliveryOrderFulfillmentLog` 保留 Machinery 过程日志，后台调用 `RefreshLocalDeliveryOrder` 并按原单 `provider` 校验 `Hema` 来源授权。
 
 在 EIGOS MCP 调用 `complete_with_action` 时可使用以下参数。
 
@@ -50,17 +51,18 @@
   "requestId": "hema-eggs-1",
   "action": {
     "interface": {
-      "type": "GroceryDeliveryInquiry",
-      "implementation": "HemaProductSearch",
+      "type": "LocalDeliveryInquiry",
+      "implementation": "LocalDeliverySearch",
       "action": "search"
     },
     "input": {
+      "provider": "Hema",
       "query": "鸡蛋",
       "limit": 5
     }
   },
   "read": {
-    "function": "readHemaProductSearch",
+    "function": "readLocalDeliverySearch",
     "resultParameter": "search"
   }
 }

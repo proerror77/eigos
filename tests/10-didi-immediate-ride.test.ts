@@ -131,7 +131,7 @@ test('the PA confirms the exact vehicle and fare on the original MCP task before
     assert.equal(version?.properties.version, 1);
     assert.deepEqual((await graph.follow(version!.ref, 'place')).map(row => row.ref), [f.saved!.place]);
     assert.deepEqual((await graph.follow(rideRoute.ref, 'destination')).map(row => row.properties.name), [route.destination]);
-    assert.deepEqual((await graph.follow(result.order!.ref, 'immediateRides')).map(row => row.ref), [ride]);
+    assert.deepEqual((await graph.follow(result.order!.ref, 'immediateRide')).map(row => row.ref), [ride]);
     const [approvalProcess] = await graph.follow(ride, 'approval');
     assert.equal(approvalProcess?.properties.state, 'completed');
     assert((await graph.follow(approvalProcess!.ref, 'stateLogs')).some(log => log.properties.newState === 'awaiting-input'));

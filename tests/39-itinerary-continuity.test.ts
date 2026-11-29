@@ -231,7 +231,7 @@ test('one Sandbox plan follows simultaneous and subsequent changes even without 
     });
     const replacement = await indexer.waitFor('review after original cancellation', async () => {
       const current = await result();
-      return current.rideOrderState === 'original_cancelled' ? current : undefined;
+      return current.rideOrderState === 'original_canceled' ? current : undefined;
     });
     assert.equal(replacement.transferDisposition, 'propose');
     assert.deepEqual((await graph.follow(continuity, 'rideOrder')).map(item => item.ref), [p.rideOrder]);
@@ -255,6 +255,10 @@ test('the Indexer consumes a field-only flight change and a due check uses newer
       continuity, source: p.flightWatch, revision: (await graph.read(continuity)).revision,
     });
     assert.deepEqual((await graph.follow(continuity, 'flightWatch')).map(item => item.ref), [p.flightWatch]);
+    assert.deepEqual(Object.keys((await graph.read(continuity)).properties.sources as Record<string, unknown>), []);
+    const observations = await graph.query({ type: 'ContinuousObservation' });
+    assert(observations.items.some(item => item.ref.type === 'ItineraryContinuity' && item.ref.id === continuity.id));
+    assert(observations.items.some(item => item.ref.type === 'FlightWatch' && item.ref.id === p.flightWatch.id));
     const observedAt = iso(Date.now());
     await graph.ingestBatch([{ ref: p.flightWatch, properties: {
       ...p.flightProjection, status: { ...p.status, estimatedArrival: at(60) }, observedAt,
@@ -375,11 +379,11 @@ test('the original PA plan links its calendar, supplier orders and Machinery wit
     const indexer = startHotelLifecycleIndexer(f.schema);
     try {
       const canceled = await graph.read(hotelBooking);
-      await graph.edit(hotelBooking, canceled.revision, { state: 'cancelled', observedAt: iso(Date.now()) });
+      await graph.edit(hotelBooking, canceled.revision, { state: 'canceled', observedAt: iso(Date.now()) });
       await graph.edit(journey, 1, { state: 'risk', reason: 'calendar_conflict' });
       await indexer.waitFor('linked hotel and calendar changes', async () => {
         const item = resultSchema.parse((await graph.read(continuity)).properties.assessment);
-        return item.issues.includes('hotel_booking_cancelled') && item.issues.includes('calendar_journey_requires_review')
+        return item.issues.includes('hotel_booking_canceled') && item.issues.includes('calendar_journey_requires_review')
           ? item : undefined;
       });
     } finally {
@@ -406,7 +410,7 @@ test('the original PA plan links its calendar, supplier orders and Machinery wit
     assert(overview.activities.some(item => item.ref.id === p.transfer.id));
     assert.deepEqual(overview.calendarJourneys, [{ ref: journey, state: 'risk' }]);
     assert.deepEqual(overview.originalOrders.map(order => order.ref), [p.rideOrder, flightBooking, hotelBooking]);
-    assert.equal(overview.originalOrders.find(order => order.ref.id === hotelBooking.id)?.state, 'cancelled');
+    assert.equal(overview.originalOrders.find(order => order.ref.id === hotelBooking.id)?.state, 'canceled');
     assert.deepEqual(overview.restricted, []);
     assert.deepEqual(overview.followups.map(item => item.ref), [continuity]);
     assert.deepEqual(overview.followups[0]!.history.map(item => item.properties.newState), ['watching', 'attention', 'stopped']);

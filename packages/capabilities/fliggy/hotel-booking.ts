@@ -57,7 +57,7 @@ const receivedPayments = z.array(z.strictObject({
 })).max(500);
 const states: Partial<Record<number, Booking['state']>> = {
   1: 'awaiting_payment', 2: 'pending_confirmation', 3: 'confirmed', 4: 'completed',
-  5: 'refund_pending', 6: 'refund_rejected', 7: 'closed', 8: 'cancelled',
+  5: 'refund_pending', 6: 'refund_rejected', 7: 'closed', 8: 'canceled',
 };
 
 async function profile(hotel: Hotel, selection: Selection) {
@@ -151,7 +151,7 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
   const supportsObservation = (ctx: FunctionContext) =>
     Boolean(ctx.objects.model.object(fliggyHotelBookingType).properties.cancellationObservation);
   const cancellationTerminal = (state: Booking['state']) =>
-    ['cancelled', 'closed', 'refund_rejected', 'completed'].includes(state);
+    ['canceled', 'closed', 'refund_rejected', 'completed'].includes(state);
   const current = async (ctx: FunctionContext, ref: ObjectRef) => {
     if (ref.type !== fliggyHotelBookingType) throw new Conflict('Reference the original Fliggy hotel booking');
     const hotel = await resolve(ctx.principal.owner), row = await ctx.objects.read(ref);
@@ -173,7 +173,7 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
       throw new Conflict('Fliggy order details differ from the approved original booking');
     const state = states[base.order_status] ?? 'unknown';
     const earlierFulfilmentState = ['awaiting_payment', 'pending_confirmation', 'confirmed'].includes(state);
-    if (booking.independentRead && earlierFulfilmentState && ['refund_pending', 'cancelled', 'closed'].includes(booking.state))
+    if (booking.independentRead && earlierFulfilmentState && ['refund_pending', 'canceled', 'closed'].includes(booking.state))
       throw new Conflict('Fliggy detail contradicts the previously observed order state');
     return { merchantOrderId: base.fliggy_order_id, state,
       checkedIn: base.is_checked_in, observedAt: new Date().toISOString() };
@@ -319,7 +319,7 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
       if (['pending_confirmation', 'confirmed', 'completed'].includes(provider.state))
         await operations.reconcile(ctx.principal.owner, operationKey(booking, 'pay'), scope(booking, 'pay'),
           reconcileGuard, async () => ({ acknowledged: true }), ctx.objects);
-      if (provider.state === 'cancelled')
+      if (provider.state === 'canceled')
         await operations.reconcile(ctx.principal.owner, operationKey(booking, 'cancel'), scope(booking, 'cancel'),
           reconcileGuard, async () => ({ acknowledged: true }), ctx.objects);
       if (!task) return project(ctx, ref, row, hotel, provider);

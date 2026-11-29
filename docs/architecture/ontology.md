@@ -167,9 +167,9 @@ Machinery 使用已发布对象的枚举状态和原有编辑历史；Action Eng
 
 配置通过 `EIGOS_DINING_WEB_CONNECTION_FILE` 加载，由执行进程读取权限为 `0600` 的独立 JSON 文件。文件字段为 `owner`、`restaurant`、`city`、`timeZone` 和 `officialPage`。运行网页能力与订位回归测试需要 Google Chrome。隔离测试可额外配置 `sandboxOrigin`，值为带显式端口的 `http://127.0.0.1` 商家测试服务。
 
-`PrepareDiningTestReservation`、`SubmitDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`。测试商家收到提交前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
+`PrepareDiningTestReservation`、`SubmitDiningTestReservation`、`CancelDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`，并可选通过 `DiningReservationVenue` / `DiningReservationVisit` Link 关联原 `RestaurantSourceVenue` 和 `RestaurantVisitOption`。测试商家收到提交或取消前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回 `receipts`。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
 
-`DiningReservation` 还没有实现网络契约的 `TableReservation`。还差的四处见 [网络契约草案](network-contract.md#订位试点的差距)。
+`DiningReservation` 已正式实现网络契约 `NetTableReservation`（与 `TableCheckReservation` 共用 `confirm`、`cancel`、`reconcile` 约束，并定义 `DiningReservationStateLog` 的 Machinery 迁移）。详见 [网络契约草案](network-contract.md#订位试点的对齐)。
 
 ### 微信小程序订位
 

@@ -84,6 +84,9 @@ test('the original PA reads mini-program availability and recovers one synthetic
   const testId = digest('synthetic mini program');
   let f: Awaited<ReturnType<typeof fixture>> | undefined, gateway: Server | undefined;
   let reservation: ObjectRef;
+  let termsDigest = '';
+  let approvedAt = '';
+  const contact = { name: 'Mini Guest', phone: 'relay-7721' };
   try {
     await writeFile(diningMiniProgram, JSON.stringify({
       owner: principal.owner, restaurant: query.restaurant, city: query.city, branch: query.branch, miniProgram, testId,
@@ -99,20 +102,20 @@ else if (command.startsWith('exec-out cat /data/local/tmp/eigos-dining-')) conso
 else if (!command.startsWith('shell uiautomator dump /data/local/tmp/eigos-dining-') &&
          !command.startsWith('shell rm /data/local/tmp/eigos-dining-')) process.exit(2);
 `, { mode: 0o700 });
-    const approvedAt = new Date().toISOString();
     f = await fixture({
       model: 'synthetic-mini-program-agent',
       async run(prompt, tools) {
         if (prompt.includes('inspect mini-program slots')) {
           await tools.get('complete_with_function')!.invoke({ function: 'readDiningMiniProgramAvailability', input: query });
+        } else if (prompt.includes('cancel the synthetic mini-program order')) {
+          await tools.get('apply_action')!.invoke({
+            action: 'CancelDiningTestReservation', input: { reservation, reason: 'mini-program test cancel' },
+          });
+          await tools.get('complete_with_function')!.invoke({ function: 'readDiningReservation', input: { reservation } });
         } else {
           await tools.get('apply_action')!.invoke({
             action: 'SubmitDiningTestReservation',
-            input: {
-              reservation,
-              approval: { termsDigest: digest(terms), approvedAt },
-              contact: { name: 'Mini Program Guest', phone: 'relay-5821' },
-            },
+            input: { reservation, approval: { termsDigest, approvedAt }, contact },
           });
           await tools.get('complete_with_function')!.invoke({ function: 'readDiningReservation', input: { reservation } });
         }
@@ -159,6 +162,11 @@ else if (!command.startsWith('shell uiautomator dump /data/local/tmp/eigos-dinin
 
     reservation = await active.capabilities.actions.apply(active.access, active.model,
       'PrepareDiningMiniProgramTestReservation', terms, 'prepare-mini');
+    const objects = new Objects(active.db, active.model, active.access);
+    const offered = diningReservationData.parse((await objects.read(reservation)).properties);
+    assert.equal(offered.state, 'offered');
+    termsDigest = offered.termsDigest;
+    approvedAt = new Date().toISOString();
     const submit = await create('submit the synthetic mini-program order');
     await next(submit.id, capabilities.submitTest);
     // A form that cannot open sent nothing. The PA reports the failure and leaves the request for a retry.
@@ -192,17 +200,34 @@ else if (!command.startsWith('shell uiautomator dump /data/local/tmp/eigos-dinin
     await next(replay.id, capabilities.lookupTest);
     await pa.answer(replay.id);
     assert.equal((await finish(replay.id)).state, 'confirmed');
-    const objects = new Objects(active.db, active.model, active.access);
     const confirmed = diningReservationData.parse((await objects.read(reservation)).properties);
     assert.equal(confirmed.channel, 'miniprogram');
-    assert.equal(confirmed.receipt?.bookingId, merchant.orders[0]?.bookingId);
-    assert.equal(confirmed.receipt?.reference, reservation.id);
-    assert.equal(confirmed.receipt?.verifiedBy, 'original-order-lookup');
+    assert.equal(confirmed.bookingId, merchant.orders[0]?.bookingId);
+    assert.equal(confirmed.verifiedBy, 'original-order-lookup');
+    assert.equal(confirmed.receipts.length, 1);
+    assert.equal(confirmed.receipts[0]?.step, 'confirm');
+    assert.equal(confirmed.receipts[0]?.merchantRef, merchant.orders[0]?.bookingId);
+    assert.equal(confirmed.receipts[0]?.termsDigest, termsDigest);
     assert.equal(merchant.submissions, 1);
     assert.equal(merchant.orders.length, 1);
     assert.deepEqual(merchant.lookups, [reservation.id, reservation.id]);
     const dispatch = await active.db.query(`SELECT state,task_id FROM ${active.schema}.external_operations WHERE operation_key=$1`, [reservation.id]);
     assert.deepEqual(dispatch.rows, [{ state: 'confirmed', task_id: submit.id }]);
+
+    // Cancel the confirmed mini-program synthetic reservation through the original PA.
+    const cancelTask = await create('cancel the synthetic mini-program order');
+    await next(cancelTask.id, capabilities.cancelTest);
+    await pa.answer(cancelTask.id);
+    await next(cancelTask.id, capabilities.lookupTest);
+    await pa.answer(cancelTask.id);
+    const canceledResult = await finish(cancelTask.id);
+    assert.equal(canceledResult.state, 'canceled');
+    const canceled = diningReservationData.parse((await objects.read(reservation)).properties);
+    assert.equal(canceled.state, 'canceled');
+    assert.equal(canceled.receipts.length, 2);
+    assert.equal(canceled.receipts[1]?.step, 'cancel');
+    assert.equal(merchant.cancellations, 1);
+    assert(!JSON.stringify(canceledResult).includes(contact.phone));
   } finally {
     if (gateway) await new Promise<void>(resolve => gateway!.close(() => resolve()));
     await f?.close();

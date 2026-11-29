@@ -5,6 +5,7 @@ import { Access } from '../packages/runtime/access.js';
 import type { ProjectionTransform } from '../packages/runtime/metadata.js';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import { manageInstallation } from './manage-installation.js';
+import { assertOntologyGovernance } from './ontology-governance.js';
 
 const args = process.argv.slice(2);
 if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
@@ -42,5 +43,9 @@ if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
     await db.close();
   }
 } else {
-  await manageInstallation(await selectedInstallation(), args);
+  const installation = await selectedInstallation();
+  if (args[0] === 'check' && installation.model.document.id === 'Eigos') {
+    assertOntologyGovernance(installation.model.document, installation.model);
+  }
+  await manageInstallation(installation, args);
 }

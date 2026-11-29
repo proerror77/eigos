@@ -23,7 +23,7 @@ const minute = 60000;
 const interval = 15 * minute;
 const iso = (instant: number) => new Date(instant).toISOString();
 const active = (state: Watch['state']) => ['pending', 'monitoring', 'unavailable'].includes(state);
-const finished = (status: Status['status']) => ['arrived', 'cancelled', 'returned', 'diverted'].includes(status);
+const finished = (status: Status['status']) => ['arrived', 'canceled', 'returned', 'diverted'].includes(status);
 const scheduled = (state: string) => ['submitted', 'working', 'input-required', 'scheduled'].includes(state);
 
 function direct(ctx: FunctionContext) {
@@ -46,7 +46,7 @@ function changesFrom(previous: Watch, status: Status): Change[] {
     return Boolean(before && after && Math.abs(Date.parse(after) - Date.parse(before)) >= 5 * minute);
   };
   if (status.status !== 'unknown' && (old?.status !== status.status) &&
-      (old || ['delayed', 'cancelled', 'diverted', 'returned'].includes(status.status))) changes.push('status');
+      (old || ['delayed', 'canceled', 'diverted', 'returned'].includes(status.status))) changes.push('status');
   if ((old || previous.bookedLeg) && changedTime(old?.scheduledDeparture ?? previous.bookedLeg?.departure ?? null, status.scheduledDeparture, old?.estimatedDeparture ?? null, status.estimatedDeparture)) changes.push('departure_time');
   if ((old || previous.bookedLeg) && changedTime(old?.scheduledArrival ?? previous.bookedLeg?.arrival ?? null, status.scheduledArrival, old?.estimatedArrival ?? null, status.estimatedArrival)) changes.push('arrival_time');
   if ((previous.knownGate || previous.bookedLeg && old) && status.gate && previous.knownGate !== status.gate) changes.push('gate');
@@ -363,13 +363,13 @@ export function flightFunctions(db: Database, functions: () => Functions, variFl
       const edit = direct(ctx), { watch } = flightWatchInput.parse(raw);
       return edit(watch, async graph => {
         const { row, previous } = await readWatch(graph, watch);
-        if (previous.state === 'cancelled') return;
+        if (previous.state === 'canceled') return;
         if (active(previous.state)) {
           const job = await schedules.inspect(ctx.principal, previous.scheduleId, graph.client);
           if (scheduled(job.state) || job.state === 'blocked') await schedules.cancel(graph, previous.scheduleId);
         }
         await graph.edit(watch, row.revision, {
-          state: 'cancelled', reason: 'user_cancelled', nextCheckAt: null, alert: null,
+          state: 'canceled', reason: 'user_canceled', nextCheckAt: null, alert: null,
           alertVersion: previous.alertVersion + (previous.alert ? 1 : 0),
         });
       });

@@ -57,7 +57,7 @@ export const flightWatch = {
         process: 'FlightWatchStateLog',
         ...evidence('FlightWatch'),
         complete: ['completed'],
-        stop: ['ended', 'cancelled'],
+        stop: ['ended', 'canceled'],
       },
     });
     return phases;

@@ -1,4 +1,14 @@
 import { z } from 'zod';
+import {
+  defineLink,
+  defineObject,
+  defineProperties,
+  identityMap,
+  jsonSchema,
+  optionalPropertyNames,
+  shortText,
+  toFunctionName,
+} from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import {
   attachServiceInput,
@@ -30,10 +40,11 @@ import {
   readTravelOfferSearchInput,
   travelOfferSearchInput,
   travelOfferSearchOutcomes,
-  json,
   time,
   evidence,
 } from './service-contracts.js';
+
+export const searchLinkRole = (resultType: string) => toFunctionName(resultType);
 
 /** Business interfaces are shared; these are the concrete source implementations. */
 const searchContracts = {
@@ -152,14 +163,14 @@ export const travelOfferSources = serviceCatalog.filter(service =>
 );
 export const travelOfferSearchType = 'TravelOfferSearch';
 
-const properties = (shape: Record<string, z.ZodType>) =>
-  Object.fromEntries(
-    Object.entries(shape).map(([name, schema]) => [
-      name,
-      { description: name, schema: json(schema), required: !schema.isOptional() },
-    ]),
-  );
-const identity = (names: string[]) => Object.fromEntries(names.map((name) => [name, name]));
+const serviceOfferingShape = {
+  ...commonOffer.shape,
+  provider: z.string(),
+  observedAt: time,
+  expiresAt: time,
+  evidence,
+};
+const serviceOfferingKeys = Object.keys(serviceOfferingShape);
 const common = {
   id: z.string(),
   name: z.string(),
@@ -185,19 +196,12 @@ const searchProperties = {
   contentDigest: z.string(),
   proofDigest: z.string().optional(),
 };
+const searchPropertyKeys = Object.keys(searchProperties);
 const object = (
   apiName: string,
   description: string,
   shape: Record<string, z.ZodType>,
-): OntologyDocument['objectTypes'][number] => ({
-  apiName,
-  displayName: apiName,
-  description,
-  primaryKey: 'id',
-  titleProperty: 'name',
-  properties: properties(shape),
-  interfaces: {},
-});
+): OntologyDocument['objectTypes'][number] => defineObject({ apiName, description, shape });
 
 type ProviderServices = Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes' | 'dataSources'>;
 const providerServices = (catalog: readonly (typeof serviceCatalog)[number][]): ProviderServices => ({
@@ -207,62 +211,61 @@ const providerServices = (catalog: readonly (typeof serviceCatalog)[number][]): 
       `${service.provider} account-scoped service facts. Not a reservation or fulfillment receipt.`,
       { ...common, ...service.facts.shape },
     );
-    offer.interfaces.ServiceOffering = {
-      properties: identity(Object.keys(commonOffer.shape).concat(['provider', 'observedAt', 'expiresAt', 'evidence'])),
-      links: { source: 'source', plans: 'plans' },
-      actions: {},
-    };
+    // Specialized offer Interfaces extend ServiceOffering; only LumaEvent maps ServiceOffering directly.
+    if (service.object === 'LumaEvent') {
+      offer.interfaces.ServiceOffering = {
+        properties: identityMap(serviceOfferingKeys),
+        links: { source: 'source', plans: 'plans' },
+        actions: {},
+      };
+    }
     const result = object(
       service.result,
       `A bounded ${service.provider} result page; complete=false is not proof of absence.`,
       service.provider === 'Fliggy' ? { ...searchProperties, accessMode: fliggyAccessMode } : searchProperties,
     );
-    result.interfaces.ServiceSearchResult = {
-      properties: identity(Object.keys(searchProperties)),
-      links: { results: 'results' },
-      actions: {},
-    };
+    // Search Interfaces extend ServiceSearchResult, so compileTypes() derives ServiceSearchResult automatically.
     result.interfaces[service.searchInterface] = {
-      properties: { name: 'name' },
-      links: {},
-      actions: { search: { action: service.action, parameters: identity(Object.keys(service.parameters.shape)) } },
+      properties: identityMap(searchPropertyKeys),
+      links: { results: 'results' },
+      actions: { search: { action: service.action, parameters: identityMap(Object.keys(service.parameters.shape)) } },
     };
     return [offer, result];
   }),
   linkTypes: catalog.flatMap((service) => [
-    {
+    defineLink({
       apiName: `${service.object}Source`,
       description: 'Current source supporting this canonical provider object.',
-      from: { type: service.object, name: 'source', cardinality: 'one' as const },
-      to: { type: service.result, name: 'currentObjects', cardinality: 'many' as const },
-    },
-    {
+      from: { type: service.object, name: 'source', cardinality: 'one' },
+      to: { type: service.result, name: 'currentObjects', cardinality: 'many' },
+    }),
+    defineLink({
       apiName: `${service.object}SearchResult`,
       description: 'Original page membership; current values retain their own source link.',
-      from: { type: service.result, name: 'results', cardinality: 'many' as const },
-      to: { type: service.object, name: 'searches', cardinality: 'many' as const },
-    },
-    {
+      from: { type: service.result, name: 'results', cardinality: 'many' },
+      to: { type: service.object, name: 'searches', cardinality: 'many' },
+    }),
+    defineLink({
       apiName: `${service.object}Plan`,
       description: 'Service option selected in a plan without an external commitment.',
-      from: { type: service.object, name: 'plans', cardinality: 'many' as const },
-      to: { type: 'SchedulePlan', name: service.object + 's', cardinality: 'many' as const },
-    },
+      from: { type: service.object, name: 'plans', cardinality: 'many' },
+      to: { type: 'SchedulePlan', name: `${toFunctionName(service.object)}s`, cardinality: 'many' },
+    }),
   ]),
   functionTypes: catalog.flatMap((service) => [
     {
       apiName: service.read,
       description: `Read a bounded ${service.provider} ${service.searchInterface} page.${'terms' in service ? ' ' + service.terms : ''}`,
-      parameters: json(service.parameters),
-      returns: json(service.observation),
+      parameters: jsonSchema(service.parameters),
+      returns: jsonSchema(service.observation),
       source: service.provider,
-      ...('purchase' in service ? { dependencies: {} } : {}),
+      ...('terms' in service ? { dependencies: {} } : {}),
     },
     {
       apiName: service.search,
       description: `Read ${service.provider} and atomically project its business objects and source evidence.`,
-      parameters: json(service.parameters),
-      returns: json(objectRefSchema),
+      parameters: jsonSchema(service.parameters),
+      returns: jsonSchema(objectRefSchema),
       edits: true,
       ...('terms' in service ? { dependencies: {
         objectTypes: [service.object, service.result],
@@ -275,7 +278,7 @@ const providerServices = (catalog: readonly (typeof serviceCatalog)[number][]): 
   actionTypes: catalog.map((service) => ({
     apiName: service.action,
     description: `Query and retain ${service.provider} facts. No booking, order or payment.${'terms' in service ? ' ' + service.terms : ''}`,
-    parameters: json(service.parameters),
+    parameters: jsonSchema(service.parameters),
     objectParameters: {},
     submissionCriteria: [],
     function: service.search,
@@ -284,18 +287,23 @@ const providerServices = (catalog: readonly (typeof serviceCatalog)[number][]): 
     apiName: service.source,
     objectType: service.object,
     function: service.read,
-    properties: identity(Object.keys({ ...service.facts.shape, ...common })),
+    properties: identityMap(Object.keys({ ...service.facts.shape, ...common })),
   })),
 });
 
-function searchInterface(apiName: string, parameters: z.ZodType): OntologyDocument['interfaceTypes'][number] {
+function searchInterface(
+  apiName: string,
+  parameters: z.ZodType,
+  extendsSearchResult = true,
+): OntologyDocument['interfaceTypes'][number] {
   return {
     apiName,
+    ...(extendsSearchResult ? { extends: ['ServiceSearchResult'] } : {}),
     description: 'Business search contract; choose an authorized implementing source, independently of its MCP transport.',
-    properties: properties({ name: z.string() }),
+    properties: extendsSearchResult ? {} : defineProperties({ name: z.string() }),
     optionalProperties: [],
     links: {},
-    actions: { search: { parameters: json(parameters), objectParameters: {}, required: true } },
+    actions: { search: { parameters: jsonSchema(parameters), objectParameters: {}, required: true } },
   };
 }
 
@@ -309,13 +317,7 @@ export const servicesDefinition: OntologyDocument = {
       apiName: 'ServiceOffering',
       description:
         'A selectable service with source identity, freshness and plan relationships. Selection does not reserve or purchase it.',
-      properties: properties({
-        ...commonOffer.shape,
-        provider: z.string(),
-        observedAt: time,
-        expiresAt: time,
-        evidence,
-      }),
+      properties: defineProperties(serviceOfferingShape),
       optionalProperties: ['url'],
       links: {
         source: { target: 'ServiceSearchResult', cardinality: 'one', required: true },
@@ -326,7 +328,7 @@ export const servicesDefinition: OntologyDocument = {
     {
       apiName: 'ServiceSearchResult',
       description: 'Provider-neutral bounded search output with concrete source identity and pagination.',
-      properties: properties(searchProperties),
+      properties: defineProperties(searchProperties),
       optionalProperties: ['proofDigest'],
       links: { results: { target: 'ServiceOffering', cardinality: 'many', required: true } },
       actions: {},
@@ -339,15 +341,15 @@ export const servicesDefinition: OntologyDocument = {
       apiName: 'attachPlanService',
       description:
         'Select a service option in a plan. Hotel stays and products do not automatically occupy calendar time.',
-      parameters: json(attachServiceInput),
-      returns: json(objectRefSchema),
+      parameters: jsonSchema(attachServiceInput),
+      returns: jsonSchema(objectRefSchema),
       edits: true,
     },
     {
       apiName: 'readServiceOffering',
       description: 'Read a current service with source and freshness.',
-      parameters: json(readServiceInput),
-      returns: json(
+      parameters: jsonSchema(readServiceInput),
+      returns: jsonSchema(
         z.object({ ref: objectRefSchema, revision: z.number(), properties: z.record(z.string(), z.unknown()) }),
       ),
     },
@@ -355,15 +357,15 @@ export const servicesDefinition: OntologyDocument = {
       apiName: 'readServiceSearch',
       description:
         'Read a result page with completeness, cursor and evidence. Superseded pages do not become empty results.',
-      parameters: json(z.strictObject({ search: objectRefSchema })),
-      returns: json(z.record(z.string(), z.unknown())),
+      parameters: jsonSchema(z.strictObject({ search: objectRefSchema })),
+      returns: jsonSchema(z.record(z.string(), z.unknown())),
     },
     {
       apiName: 'evaluateServiceOffering',
       description:
         'Check business-specific planning and commitment conditions without assuming inventory, room terms, delivery or authority.',
-      parameters: json(readServiceInput),
-      returns: json(
+      parameters: jsonSchema(readServiceInput),
+      returns: jsonSchema(
         z.strictObject({
           service: objectRefSchema,
           planning: z.enum(['available', 'unavailable', 'unknown']),
@@ -379,7 +381,7 @@ export const servicesDefinition: OntologyDocument = {
     {
       apiName: 'AttachPlanService',
       description: 'Select a service option for this plan.',
-      parameters: json(attachServiceInput),
+      parameters: jsonSchema(attachServiceInput),
       objectParameters: { plan: 'SchedulePlan', service: 'ServiceOffering' },
       submissionCriteria: [],
       function: 'attachPlanService',
@@ -395,15 +397,15 @@ export const fliggyServicesDefinition = {
 fliggyServicesDefinition.functionTypes.push({
   apiName: 'readServiceSearchPages',
   description: 'Return several exact service search pages together, retaining each provider, freshness, and completeness.',
-  parameters: json(readServiceSearchPagesInput),
-  returns: json(z.strictObject({ pages: z.array(z.record(z.string(), z.unknown())).min(1).max(5) })),
+  parameters: jsonSchema(readServiceSearchPagesInput),
+  returns: jsonSchema(z.strictObject({ pages: z.array(z.record(z.string(), z.unknown())).min(1).max(5) })),
   dependencies: { functions: ['readServiceSearch'] },
 });
 
-const travelOfferLinks: OntologyDocument['linkTypes'] = travelOfferSources.map(service => ({
+const travelOfferLinks: OntologyDocument['linkTypes'] = travelOfferSources.map(service => defineLink({
   apiName: travelOfferSearchType + service.result,
   description: 'The exact supplier result page returned for this travel search.',
-  from: { type: travelOfferSearchType, name: service.source, cardinality: 'one' },
+  from: { type: travelOfferSearchType, name: searchLinkRole(service.result), cardinality: 'one' },
   to: { type: service.result, name: 'travelSearches', cardinality: 'many' },
 }));
 const travelOfferDependencies = {
@@ -421,22 +423,22 @@ travelOfferSearch.interfaces.TravelOfferInquiry = {
   actions: { search: { action: 'SearchTravelOffers', parameters: { hotel: 'hotel', flight: 'flight' } } },
 };
 fliggyServicesDefinition.objectTypes.push(travelOfferSearch);
-fliggyServicesDefinition.interfaceTypes.push(searchInterface('TravelOfferInquiry', travelOfferSearchInput));
+fliggyServicesDefinition.interfaceTypes.push(searchInterface('TravelOfferInquiry', travelOfferSearchInput, false));
 fliggyServicesDefinition.linkTypes.push(...travelOfferLinks);
 fliggyServicesDefinition.functionTypes.push(
   {
     apiName: 'searchTravelOffers',
     description: 'Query the authorized hotel and flight sources concurrently and retain each successful result page.',
-    parameters: json(travelOfferSearchInput),
-    returns: json(objectRefSchema),
+    parameters: jsonSchema(travelOfferSearchInput),
+    returns: jsonSchema(objectRefSchema),
     edits: true,
     dependencies: { ...travelOfferDependencies, functions: travelOfferSources.map(service => service.read) },
   },
   {
     apiName: 'readTravelOfferSearch',
     description: 'Read the retained supplier pages plus the outcome of every requested source.',
-    parameters: json(readTravelOfferSearchInput),
-    returns: json(z.strictObject({
+    parameters: jsonSchema(readTravelOfferSearchInput),
+    returns: jsonSchema(z.strictObject({
       search: objectRefSchema,
       outcomes: travelOfferSearchOutcomes,
       pages: z.array(z.record(z.string(), z.unknown())).max(3),
@@ -447,27 +449,39 @@ fliggyServicesDefinition.functionTypes.push(
 fliggyServicesDefinition.actionTypes.push({
   apiName: 'SearchTravelOffers',
   description: 'Find flights from Fliggy and compare hotels from RollingGo and Fliggy with concurrent supplier reads. Supply hotel criteria, flight criteria, or both. Preserves separate prices and availability evidence.',
-  parameters: json(travelOfferSearchInput),
+  parameters: jsonSchema(travelOfferSearchInput),
   objectParameters: {},
   submissionCriteria: [],
   function: 'searchTravelOffers',
 });
 
+const hotelDomainShape = {
+  ...hotelFacts.omit({ nativeId: true, name: true, url: true }).shape,
+  priceKind: z.enum(['reference', 'room_rate']),
+};
+const flightDomainShape = flightFacts.omit({ nativeId: true, name: true, url: true }).shape;
+const productDomainShape = productFacts.omit({ nativeId: true, name: true, url: true }).partial({
+  variantId: true,
+  sellerId: true,
+  merchantDomain: true,
+}).shape;
+
 for (const [types, apiName, shape] of [
-  [['RollingGoHotelOffer', 'FliggyHotelOffer'], 'HotelOffer', { ...hotelFacts.shape, priceKind: z.enum(['reference', 'room_rate']) }],
-  [['FliggyFlightOffer'], 'FlightOffer', flightFacts.shape],
-  [['ShopifyProductOffer'], 'ProductOffer', productFacts.shape],
+  [['RollingGoHotelOffer', 'FliggyHotelOffer'], 'HotelOffer', hotelDomainShape],
+  [['FliggyFlightOffer'], 'FlightOffer', flightDomainShape],
+  [['ShopifyProductOffer'], 'ProductOffer', productDomainShape],
 ] as const) {
   const definition = apiName === 'FlightOffer' ? fliggyServicesDefinition : servicesDefinition;
   definition.interfaceTypes.push({
     apiName,
+    extends: ['ServiceOffering'],
     description: `Provider-neutral ${apiName} selection. Concrete implementations bind source-specific identity and Actions.`,
-    properties: properties(shape),
-    optionalProperties: ['url'],
-    links: { plans: { target: 'SchedulePlan', cardinality: 'many', required: true } },
+    properties: defineProperties(shape),
+    optionalProperties: optionalPropertyNames(shape),
+    links: {},
     actions: {
       select: {
-        parameters: json(attachServiceInput),
+        parameters: jsonSchema(attachServiceInput),
         objectParameters: { service: apiName, plan: 'SchedulePlan' },
         required: true,
       },
@@ -476,8 +490,8 @@ for (const [types, apiName, shape] of [
   for (const type of types) {
     const offer = [...servicesDefinition.objectTypes, ...fliggyServicesDefinition.objectTypes].find(item => item.apiName === type)!;
     offer.interfaces[apiName] = {
-      properties: identity(Object.keys(shape)),
-      links: { plans: 'plans' },
+      properties: identityMap([...serviceOfferingKeys, ...Object.keys(shape)]),
+      links: { source: 'source', plans: 'plans' },
       actions: { select: { action: 'AttachPlanService', parameters: { service: 'service', plan: 'plan' } } },
     };
   }
@@ -485,21 +499,24 @@ for (const [types, apiName, shape] of [
 
 export const marketplacePurchaseType = 'MarketplacePurchaseHandoff';
 export const marketplaceOfferType = 'MarketplaceProductOffer';
+const marketplaceExtraShape = {
+  sellerName: shortText.optional(),
+  priceKind: z.literal('reference'),
+};
+const marketplaceMappedProps = [
+  ...serviceOfferingKeys,
+  ...Object.keys(marketplaceFacts.omit({ nativeId: true, name: true, url: true }).shape),
+];
 export const marketplaceDefinition = {
   ...providerServices(marketplaceServiceCatalog),
   interfaceTypes: [{
     apiName: marketplaceOfferType,
+    extends: ['ProductOffer'],
     description: 'A marketplace catalog observation with optional seller, variant and product link.',
-    properties: properties(marketplaceFacts.shape),
-    optionalProperties: Object.entries(marketplaceFacts.shape).filter(([, schema]) => schema.isOptional()).map(([name]) => name),
-    links: { plans: { target: 'SchedulePlan', cardinality: 'many', required: true } },
-    actions: {
-      select: {
-        parameters: json(attachServiceInput),
-        objectParameters: { service: marketplaceOfferType, plan: 'SchedulePlan' },
-        required: true,
-      },
-    },
+    properties: defineProperties(marketplaceExtraShape),
+    optionalProperties: optionalPropertyNames(marketplaceExtraShape),
+    links: {},
+    actions: {},
   }] as OntologyDocument['interfaceTypes'],
 };
 const purchaseHandoff = object(marketplacePurchaseType, 'A buyer handoff for one current marketplace offer.', {
@@ -511,22 +528,22 @@ marketplaceDefinition.objectTypes.push(purchaseHandoff);
 for (const service of marketplaceServiceCatalog) {
   const offer = marketplaceDefinition.objectTypes.find(item => item.apiName === service.object)!;
   offer.interfaces[marketplaceOfferType] = {
-    properties: identity(Object.keys(marketplaceFacts.shape)),
-    links: { plans: 'plans' },
+    properties: identityMap(marketplaceMappedProps),
+    links: { source: 'source', plans: 'plans' },
     actions: { select: { action: 'AttachPlanService', parameters: { service: 'service', plan: 'plan' } } },
   };
   const link = service.object + 'PurchaseHandoff';
-  marketplaceDefinition.linkTypes.push({
+  marketplaceDefinition.linkTypes.push(defineLink({
     apiName: link,
     description: 'The exact source offer the buyer selected for handoff.',
     from: { type: marketplacePurchaseType, name: service.provider === 'Taobao' ? 'taobaoOffer' : 'jdOffer', cardinality: 'one' },
     to: { type: service.object, name: 'purchaseHandoffs', cardinality: 'many' },
-  });
+  }));
   marketplaceDefinition.functionTypes.push({
     apiName: service.prepare,
     description: 'Record a handoff for a current marketplace offer so the buyer can open the platform and confirm the purchase.',
-    parameters: json(prepareMarketplacePurchaseInput),
-    returns: json(objectRefSchema),
+    parameters: jsonSchema(prepareMarketplacePurchaseInput),
+    returns: jsonSchema(objectRefSchema),
     source: service.provider,
     edits: true,
     dependencies: { objectTypes: [service.object, marketplacePurchaseType], linkTypes: [link, service.object + 'Source'] },
@@ -534,7 +551,7 @@ for (const service of marketplaceServiceCatalog) {
   marketplaceDefinition.actionTypes.push({
     apiName: service.purchase,
     description: 'Prepare a verified product link for the buyer to review and complete on the marketplace.',
-    parameters: json(prepareMarketplacePurchaseInput),
+    parameters: jsonSchema(prepareMarketplacePurchaseInput),
     objectParameters: { offer: service.object },
     submissionCriteria: [],
     function: service.prepare,
@@ -543,8 +560,8 @@ for (const service of marketplaceServiceCatalog) {
 marketplaceDefinition.functionTypes.push({
   apiName: 'readMarketplacePurchaseHandoff',
   description: 'Return the product, reference price and approved marketplace URL while the original offer remains current.',
-  parameters: json(readMarketplacePurchaseInput),
-  returns: json(marketplacePurchaseFacts.extend({ offer: objectRefSchema })),
+  parameters: jsonSchema(readMarketplacePurchaseInput),
+  returns: jsonSchema(marketplacePurchaseFacts.extend({ offer: objectRefSchema })),
   dependencies: {
     objectTypes: [marketplacePurchaseType, ...marketplaceServiceCatalog.map(service => service.object)],
     linkTypes: marketplaceServiceCatalog.flatMap(service => [service.object + 'PurchaseHandoff', service.object + 'Source']),
@@ -552,10 +569,10 @@ marketplaceDefinition.functionTypes.push({
 });
 
 export const marketplaceComparisonType = 'MarketplaceProductComparison';
-const comparisonLinks: OntologyDocument['linkTypes'] = marketplaceServiceCatalog.map(service => ({
+const comparisonLinks: OntologyDocument['linkTypes'] = marketplaceServiceCatalog.map(service => defineLink({
   apiName: marketplaceComparisonType + service.result,
   description: 'The original result page for this marketplace in the comparison.',
-  from: { type: marketplaceComparisonType, name: service.source, cardinality: 'one' },
+  from: { type: marketplaceComparisonType, name: searchLinkRole(service.result), cardinality: 'one' },
   to: { type: service.result, name: 'comparisons', cardinality: 'many' },
 }));
 const comparisonDependencies = {
@@ -572,23 +589,23 @@ comparison.interfaces.MarketplaceComparisonInquiry = {
   links: {},
   actions: { search: { action: 'CompareMarketplaceProducts', parameters: { query: 'query', limit: 'limit' } } },
 };
-marketplaceDefinition.interfaceTypes.push(searchInterface('MarketplaceComparisonInquiry', marketplaceComparisonInput));
+marketplaceDefinition.interfaceTypes.push(searchInterface('MarketplaceComparisonInquiry', marketplaceComparisonInput, false));
 marketplaceDefinition.objectTypes.push(comparison);
 marketplaceDefinition.linkTypes.push(...comparisonLinks);
 marketplaceDefinition.functionTypes.push(
   {
     apiName: 'compareMarketplaceProducts',
     description: 'Search Taobao and JD concurrently with one query and retain each authorized source response independently.',
-    parameters: json(marketplaceComparisonInput),
-    returns: json(objectRefSchema),
+    parameters: jsonSchema(marketplaceComparisonInput),
+    returns: jsonSchema(objectRefSchema),
     edits: true,
     dependencies: { ...comparisonDependencies, functions: marketplaceServiceCatalog.map(service => service.read) },
   },
   {
     apiName: 'readMarketplaceProductComparison',
     description: 'Return provider outcomes, source pages, comparable reference-price groups and unmatched candidates.',
-    parameters: json(readMarketplaceComparisonInput),
-    returns: json(z.strictObject({
+    parameters: jsonSchema(readMarketplaceComparisonInput),
+    returns: jsonSchema(z.strictObject({
       search: objectRefSchema,
       outcomes: marketplaceComparisonOutcomes,
       pages: z.array(z.record(z.string(), z.unknown())).max(2),
@@ -601,7 +618,7 @@ marketplaceDefinition.functionTypes.push(
 marketplaceDefinition.actionTypes.push({
   apiName: 'CompareMarketplaceProducts',
   description: 'Search Taobao and JD simultaneously and compare reference offers with the same advertised model and specification. Return every available result even when a marketplace has no match or is unavailable. Use readMarketplaceProductComparison to return the comparison.',
-  parameters: json(marketplaceComparisonInput),
+  parameters: jsonSchema(marketplaceComparisonInput),
   objectParameters: {},
   submissionCriteria: [],
   function: 'compareMarketplaceProducts',

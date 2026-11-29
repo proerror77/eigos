@@ -166,7 +166,7 @@ export function createCapabilities(
     [personalPlaceEdit, savePersonalPlace],
     [attachPersonalPlaceLocationFunction, attachPersonalPlaceLocation],
     ...deliveryAddressFunctions(connections.localDelivery ?? {}, connections.localDeliveryFetch),
-    ...localDeliveryFunctions(connections.localDelivery ?? {}, connections.localDeliveryFetch),
+    ...localDeliveryFunctions(db, connections.localDelivery ?? {}, connections.localDeliveryFetch),
     ...localDeliveryTradeFunctions(db, connections.localDelivery ?? {}, connections.localDeliveryFetch),
     ...fliggyHandoffFunctions(services),
     ...fliggyFlightBookingFunctions(db, configuredFliggyFlight(connections.fliggyFlight, connections.fliggyFlightFetch)),

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { sandboxAgentCapability } from './agent-profiles.js';
+import { defineLink, defineObject, identityMap, sha256Digest } from './primitives.js';
 import type { OntologyDocument } from './schema.js';
 
 export const quoteFunctionName = 'readSyntheticSparedQuote';
@@ -22,10 +23,10 @@ export const normalizedQuote = z.strictObject({
 export const quoteObservation = z.strictObject({
   quote: normalizedQuote,
   receipt: z.strictObject({
-    id: z.string().regex(/^[a-f0-9]{64}$/),
+    id: sha256Digest,
     bindingId: z.string().min(1),
     observedAt: z.iso.datetime(),
-    contentDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    contentDigest: sha256Digest,
   }),
   evidence: z.literal('synthetic'),
 });
@@ -45,14 +46,11 @@ export function withSparedQuotePilot(document: OntologyDocument): OntologyDocume
   return {
     ...document,
     functionTypes: [...document.functionTypes, quoteDefinition],
-    objectTypes: [...document.objectTypes, {
+    objectTypes: [...document.objectTypes, defineObject({
       apiName: quoteObjectType,
       displayName: "Synthetic spared quote",
       description: 'An observed, synthetic partner quote for the local spared pilot.',
-      primaryKey: 'id',
-      titleProperty: 'name',
       typeClasses: [sandboxAgentCapability],
-      interfaces: {},
       properties: {
         id: field(z.string().min(1), 'Observation identity'),
         name: field(normalizedQuote.shape.name, 'Normalized service label'),
@@ -62,21 +60,18 @@ export function withSparedQuotePilot(document: OntologyDocument): OntologyDocume
         observedAt: field(z.iso.datetime(), 'Fixture observation time'),
         evidence: field(z.literal('synthetic'), 'Evidence origin'),
       },
-    }],
-    linkTypes: [...document.linkTypes, {
+    })],
+    linkTypes: [...document.linkTypes, defineLink({
       apiName: quoteReceiptLink,
       description: 'Links a synthetic quote observation to its source receipt.',
       from: { type: quoteObjectType, name: 'source', cardinality: 'one' },
       to: { type: 'SourceReceipt', name: 'syntheticSparedQuotes', cardinality: 'many' },
-    }],
+    })],
     dataSources: [...document.dataSources, {
       apiName: quoteSourceName,
       objectType: quoteObjectType,
       function: quoteFunctionName,
-      properties: {
-        id: 'id', name: 'name', quoteId: 'quoteId', amountMinor: 'amountMinor',
-        currency: 'currency', observedAt: 'observedAt', evidence: 'evidence',
-      },
+      properties: identityMap(['id', 'name', 'quoteId', 'amountMinor', 'currency', 'observedAt', 'evidence']),
     }],
   };
 }

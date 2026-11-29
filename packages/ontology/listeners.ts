@@ -18,7 +18,7 @@ export const flightWebhookEventSchema = z.strictObject({
   departureDate: z.iso.date(),
   origin: z.string().trim().length(3),
   destination: z.string().trim().length(3),
-  status: z.enum(['scheduled', 'delayed', 'cancelled', 'airborne', 'arrived', 'diverted', 'returned', 'unknown']),
+  status: z.enum(['scheduled', 'delayed', 'canceled', 'airborne', 'arrived', 'diverted', 'returned', 'unknown']),
   gate: z.string().max(40).nullable().optional(),
   terminal: z.string().max(40).nullable().optional(),
   observedAt: time,
@@ -32,7 +32,7 @@ export const hotelWebhookEventSchema = z.strictObject({
   outOrderId: z.string().min(1).max(200),
   status: z.enum([
     'awaiting_payment', 'pending_confirmation', 'confirmed', 'completed',
-    'refund_pending', 'refund_rejected', 'closed', 'cancelled', 'unknown',
+    'refund_pending', 'refund_rejected', 'closed', 'canceled', 'unknown',
   ]),
   observedAt: time,
   evidence: z.literal('provider_webhook'),

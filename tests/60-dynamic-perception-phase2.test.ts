@@ -89,11 +89,11 @@ function synthEmbed(text: string): number[] {
   return vec.map(v => v / norm);
 }
 
-test('EIGOS v55 Phase 2 (P4A): RefreshFlightWatch and CheckDidiRideWatch atomically persist live telemetry to time_series_points', async () => {
+test('EIGOS v56 Phase 2 (P4A): RefreshFlightWatch and CheckDidiRideWatch atomically persist live telemetry to time_series_points', async () => {
   const f = await fixture();
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'eigos-phase2-telemetry-')));
   try {
-    assert(Number(f.model.document.version) >= 55);
+    assert(Number(f.model.document.version) >= 56);
     const keyFile = join(dir, 'fr24-key');
     const connection = join(dir, 'fr24-connection.json');
     const packageDir = join(dir, 'node_modules', '@flightradar24', 'fr24api-mcp');
@@ -269,7 +269,7 @@ test('EIGOS v55 Phase 2 (P4A): RefreshFlightWatch and CheckDidiRideWatch atomica
   }
 });
 
-test('EIGOS v55 Phase 2 (P4B + P2): Amap native geospatial writing, R-Tree spatial search Functions, PersonalPlaceVersion.location & Geofence subscription', async () => {
+test('EIGOS v56 Phase 2 (P4B + P2): Amap native geospatial writing, R-Tree spatial search Functions, PersonalPlaceVersion.location & Geofence subscription', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'eigos-phase2-geo-'));
   let f: Awaited<ReturnType<typeof fixture>> | undefined;
   let kernel: KernelClient | undefined;
@@ -305,8 +305,8 @@ test('EIGOS v55 Phase 2 (P4B + P2): Amap native geospatial writing, R-Tree spati
       address: '上海虹桥枢纽', city: '上海市',
     }, 'p2-amap-hq');
     const trafficObs = await f.capabilities.actions.apply(f.access, f.model, 'InspectAmapTraffic', {
-      southwest: { latitude: 31.2300, longitude: 121.4800, coordinateSystem: 'gcj02' },
-      northeast: { latitude: 31.2500, longitude: 121.5000, coordinateSystem: 'gcj02' },
+      southwest: { lat: 31.2300, lng: 121.4800, coordinateSystem: 'gcj02' },
+      northeast: { lat: 31.2500, lng: 121.5000, coordinateSystem: 'gcj02' },
     }, 'p2-amap-traffic');
 
     const bundRead = amapObservationResult.parse(await f.capabilities.functions.invoke(
@@ -441,7 +441,7 @@ test('EIGOS v55 Phase 2 (P4B + P2): Amap native geospatial writing, R-Tree spati
   }
 });
 
-test('EIGOS v55 Phase 2 (P3): EventTripDepartureDecisionPolicy captures, observes, verifies, and recalls departure lessons without colliding with ItineraryContinuityDecisionPolicy', async () => {
+test('EIGOS v56 Phase 2 (P3): EventTripDepartureDecisionPolicy captures, observes, verifies, and recalls departure lessons without colliding with ItineraryContinuityDecisionPolicy', async () => {
   const f = await fixture();
   const reviewer = { ...principal, owner: 'event-trip-decision-reviewer' };
   const config = readConfig({
@@ -582,7 +582,7 @@ test('EIGOS v55 Phase 2 (P3): EventTripDepartureDecisionPolicy captures, observe
   }
 });
 
-test('EIGOS v55 Phase 2 (P1 + P4C + P2): Standard business Inbound Listeners (including bi-temporal HotelWebhookFeed) and Auto-Incremental SemanticIndexer on PersonalPlaceVersion', async () => {
+test('EIGOS v56 Phase 2 (P1 + P4C + P2): Standard business Inbound Listeners (including bi-temporal HotelWebhookFeed) and Auto-Incremental SemanticIndexer on PersonalPlaceVersion', async () => {
   const embedDef = {
     apiName: 'embedPersonalPlaceP2',
     description: 'Synthetic personal place embedder for Phase 2 test',
@@ -663,12 +663,12 @@ test('EIGOS v55 Phase 2 (P1 + P4C + P2): Standard business Inbound Listeners (in
       }
     };
 
-    // 1. HotelWebhookFeed (bitemporal: true): T1 confirmed -> T2 cancelled -> late T1 confirmed (backfill, does NOT overwrite cancel!)
+    // 1. HotelWebhookFeed (bitemporal: true): T1 confirmed -> T2 canceled -> late T1 confirmed (backfill, does NOT overwrite cancel!)
     const t1 = '2026-12-01T10:00:00.000Z';
     const t2 = '2026-12-01T11:00:00.000Z';
     await createAndDeliver(hotelWebhookSource, 'hotel-status', 'normalizeHotelWebhook', [
       { deliveryId: 'hotel-d1', body: { bookingId: 'hb-p2-1', outOrderId: 'OUT-99', status: 'confirmed', observedAt: t1 } },
-      { deliveryId: 'hotel-d2', body: { bookingId: 'hb-p2-1', outOrderId: 'OUT-99', status: 'cancelled', observedAt: t2 } },
+      { deliveryId: 'hotel-d2', body: { bookingId: 'hb-p2-1', outOrderId: 'OUT-99', status: 'canceled', observedAt: t2 } },
       { deliveryId: 'hotel-d3-late', body: { bookingId: 'hb-p2-1', outOrderId: 'OUT-99', status: 'confirmed', observedAt: t1 } },
     ]);
 
@@ -677,7 +677,7 @@ test('EIGOS v55 Phase 2 (P1 + P4C + P2): Standard business Inbound Listeners (in
       where: { id: 'hb-p2-1' },
     })).items;
     assert.ok(liveHotel);
-    assert.equal(liveHotel.properties.status, 'cancelled', 'late-arriving confirmation must never overwrite newer cancellation');
+    assert.equal(liveHotel.properties.status, 'canceled', 'late-arriving confirmation must never overwrite newer cancellation');
 
     const asOfT1 = await ownerClient.service<{ properties: { status: string } }>('read_as_of', {
       object: { type: hotelWebhookEventType, id: 'hb-p2-1' },
