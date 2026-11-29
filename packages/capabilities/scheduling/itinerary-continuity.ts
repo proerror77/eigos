@@ -36,6 +36,13 @@ const links = {
   routeEstimate: ['ItineraryContinuityRoute', 'DidiDrivingEstimate'],
 } as const;
 
+type BoundSources = {
+  flightWatch?: boolean;
+  flightBooking?: boolean;
+  hotelBooking?: boolean;
+  rideOrder?: boolean;
+};
+
 async function optional(objects: Reader, object: ObjectRef, link: keyof typeof links) {
   const targets = await objects.follow(object, link);
   if (targets.length > 1) throw new Conflict('Itinerary relationship is ambiguous');
@@ -45,6 +52,20 @@ async function one(objects: Reader, object: ObjectRef, link: keyof typeof links)
   const target = await optional(objects, object, link);
   if (!target) throw new Conflict('Required itinerary relationship is unavailable: ' + link);
   return target;
+}
+async function boundSources(objects: Reader, object: ObjectRef): Promise<BoundSources> {
+  const [flightWatch, flightBooking, hotelBooking, rideOrder] = await Promise.all([
+    optional(objects, object, 'flightWatch'),
+    optional(objects, object, 'flightBooking'),
+    optional(objects, object, 'hotelBooking'),
+    optional(objects, object, 'rideOrder'),
+  ]);
+  return {
+    flightWatch: Boolean(flightWatch),
+    flightBooking: Boolean(flightBooking),
+    hotelBooking: Boolean(hotelBooking),
+    rideOrder: Boolean(rideOrder),
+  };
 }
 function validReport(observed: { observedAt: string; validUntil: string }, now: number) {
   const start = ms(observed.observedAt), end = ms(observed.validUntil);
@@ -59,21 +80,15 @@ const flightStatus = z.object({
   actualArrival: z.string().nullable(), destination: z.string().optional(),
 });
 
-async function bound(objects: Reader, object: ObjectRef, name: keyof typeof links, expected?: ObjectRef) {
-  if (!expected) return;
-  const value = await one(objects, object, name);
-  if (!same(value.ref, expected)) throw new Conflict('Itinerary source relationship changed');
-  return value;
-}
 async function routeMatches(objects: Reader, estimate: ObjectData, pickup: ObjectRef, destination: ObjectRef, now: number) {
   if (estimate.ref.type !== 'DidiDrivingEstimate' || ms(estimate.properties.expiresAt) <= now ||
       ms(estimate.properties.observedAt) > now + 5000 || !Number.isFinite(ms(estimate.properties.observedAt))) return false;
   const [from, to] = await Promise.all([objects.follow(estimate.ref, 'origin'), objects.follow(estimate.ref, 'destination')]);
   return from.length === 1 && to.length === 1 && same(from[0]!.ref, pickup) && same(to[0]!.ref, destination);
 }
-async function verifyFlightSourcePair(graph: Objects, sources: z.output<typeof itinerarySources>) {
-  if (!sources.flightWatch || !sources.flightBooking) return;
-  const [watch, order] = await Promise.all([graph.read(sources.flightWatch), graph.read(sources.flightBooking)]);
+async function verifyFlightSourcePair(graph: Objects, flightWatch?: ObjectRef, flightBooking?: ObjectRef) {
+  if (!flightWatch || !flightBooking) return;
+  const [watch, order] = await Promise.all([graph.read(flightWatch), graph.read(flightBooking)]);
   const native = z.object({ booking: objectRefSchema }).safeParse(watch.properties.bookedLeg);
   if (native.success) {
     if (!same(native.data.booking, order.ref)) throw new Conflict('Flight watch belongs to a different original ticket');
@@ -94,9 +109,12 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   const ref = watch.ref, facts = watch.properties, sources = itinerarySources.parse(facts.sources);
   const [plan, flight, transfer, hotel, pickup, destination, flightWatch, booking, order, estimate, flightBooking] = await Promise.all([
     one(graph, ref, 'plan'), one(graph, ref, 'flight'), one(graph, ref, 'transfer'), one(graph, ref, 'hotel'),
-    one(graph, ref, 'pickup'), one(graph, ref, 'destination'), bound(graph, ref, 'flightWatch', sources.flightWatch),
-    bound(graph, ref, 'hotelBooking', sources.hotelBooking), bound(graph, ref, 'rideOrder', sources.rideOrder),
-    bound(graph, ref, 'routeEstimate', sources.routeEstimate), bound(graph, ref, 'flightBooking', sources.flightBooking),
+    one(graph, ref, 'pickup'), one(graph, ref, 'destination'),
+    optional(graph, ref, 'flightWatch'),
+    optional(graph, ref, 'hotelBooking'),
+    optional(graph, ref, 'rideOrder'),
+    optional(graph, ref, 'routeEstimate'),
+    optional(graph, ref, 'flightBooking'),
   ]);
   const issues: string[] = [];
   for (const item of [flight, transfer, hotel]) {
@@ -124,9 +142,9 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   const observedAt = ms(flightWatch?.properties.observedAt);
   const isFlightFresh = providerFlight && ['monitoring', 'completed'].includes(String(flightWatch?.properties.state)) &&
     observedAt <= now + 5000 &&
-    (now - observedAt <= 30 * minute || providerFlight.status === 'arrived' || providerFlight.status === 'cancelled');
+    (now - observedAt <= 30 * minute || providerFlight.status === 'arrived' || providerFlight.status === 'canceled');
   if (flightWatch && isFlightFresh) {
-    if (['cancelled', 'diverted', 'returned', 'unknown'].includes(providerFlight.status)) {
+    if (['canceled', 'diverted', 'returned', 'unknown'].includes(providerFlight.status)) {
       issues.push('flight_requires_confirmation');
       arrival = NaN;
     } else {
@@ -140,7 +158,7 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   } else if (reportedFlight && validReport(reportedFlight, now)) {
     arrival = ms(reportedFlight.arrival);
     from = (await graph.read(reportedFlight.pickup)).ref;
-    if (reportedFlight.state === 'cancelled') issues.push('flight_requires_confirmation');
+    if (reportedFlight.state === 'canceled') issues.push('flight_requires_confirmation');
     flightEvidence = reportedFlight.evidence;
   } else if (flightWatch || reportedFlight) {
     issues.push('flight_evidence_unavailable');
@@ -148,7 +166,7 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   if (reportedHotel && validReport(reportedHotel, now)) {
     latest = ms(reportedHotel.latestArrival);
     to = (await graph.read(reportedHotel.destination)).ref;
-    if (reportedHotel.state === 'cancelled') issues.push('hotel_booking_cancelled');
+    if (reportedHotel.state === 'canceled') issues.push('hotel_booking_canceled');
     hotelEvidence = reportedHotel.evidence;
   } else if (reportedHotel) {
     issues.push('hotel_evidence_unavailable');
@@ -156,8 +174,8 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   if (booking) {
     const bookingState = booking.properties.state, verified = booking.properties.independentRead === true;
     if (!verified || bookingState !== 'confirmed') {
-      issues.push(verified && ['cancelled', 'closed'].includes(String(bookingState))
-        ? 'hotel_booking_cancelled' : 'hotel_booking_needs_verification');
+      issues.push(verified && ['canceled', 'closed'].includes(String(bookingState))
+        ? 'hotel_booking_canceled' : 'hotel_booking_needs_verification');
       if (verified) hotelEvidence = booking.properties.evidence === 'synthetic' ? 'synthetic' : 'provider';
     }
     // A provider date change can invalidate a previously recorded latest arrival time.
@@ -206,7 +224,7 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   if (candidate > ms(transfer.properties.start) && ms(transfer.properties.start) < now) issues.push('original_pickup_time_passed');
   const lookupBlocked = issues.some(issue => ['flight_requires_confirmation', 'flight_evidence_unavailable', 'flight_booking_needs_verification',
     'calendar_journey_requires_review',
-    'hotel_booking_cancelled', 'hotel_booking_needs_verification', 'hotel_evidence_unavailable',
+    'hotel_booking_canceled', 'hotel_booking_needs_verification', 'hotel_evidence_unavailable',
     'calendar_evidence_unavailable', 'calendar_conflict', 'successor_conflict'].includes(issue));
   const applied = itineraryPlanEdit.safeParse(facts.planEdit).data;
   const followsApprovedRoute = !!applied && applied.revision === transfer.revision &&
@@ -216,13 +234,13 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
   const pickupAt = !routeUnknown && Number.isFinite(candidate) ? iso(candidate) : null;
   const arrivalAt = pickupAt && duration > 0 ? iso(candidate + duration) : null;
   const rideOrderState = !order ? 'unrecorded' : rideCancellationReceipt.safeParse(order.properties.cancellationReceipt).success
-    ? 'original_cancelled' : order.properties.state === 'unknown' ? 'unknown' : 'original_active';
+    ? 'original_canceled' : order.properties.state === 'unknown' ? 'unknown' : 'original_active';
   const originalNeedsReview = rideOrderState === 'unknown' || rideOrderState === 'original_active' && (changed || issues.length > 0);
   const result = {
     pickupAt, arrivalAt, pickup: from, destination: to, latestHotelArrival: Number.isFinite(latest) ? iso(latest) : null,
     flightEvidence, hotelEvidence, issues: [...new Set(issues)], orderLinked: Boolean(order), rideOrderState,
     transferDisposition: originalNeedsReview ? 'review_original_order' : issues.includes('route_evidence_required') ? 'verify_route'
-      : lookupBlocked ? 'waiting' : changed || rideOrderState === 'original_cancelled' && !followsApprovedRoute ? 'propose' : 'keep',
+      : lookupBlocked ? 'waiting' : changed || rideOrderState === 'original_canceled' && !followsApprovedRoute ? 'propose' : 'keep',
     hotelDisposition: issues.some(issue => issue.startsWith('hotel_booking_') || issue.includes('terms_need')) ? 'verify_booking'
       : issues.includes('misses_hotel_checkin') ? 'confirm_late_arrival' : lookupBlocked || routeUnknown ? 'waiting' : 'keep',
   };
@@ -234,16 +252,17 @@ async function assess(graph: Objects, watch: ObjectData, now: number) {
     flightBooking?.ref ?? null, calendarInputs, calendarFacts]) };
 }
 
-function automationWatches(sources: z.output<typeof itinerarySources>) {
+function automationWatches(bound: BoundSources) {
   return [
     { properties: ['flightObservation', 'hotelObservation', 'sources'] },
     { path: ['plan', 'activities'], properties: ['start', 'end'] },
     { path: ['plan', 'availability'], properties: ['windows', 'busy', 'sourceVersion', 'observedAt', 'expiresAt', 'complete'] },
     { path: ['plan', 'calendarJourneys'], properties: ['state', 'calendar', 'timing'] },
-    ...(sources.flightWatch ? [{ path: ['flightWatch'], properties: ['status', 'state', 'observedAt'] }] : []),
-    ...(sources.flightBooking ? [{ path: ['flightBooking'], properties: ['issued', 'closed', 'independentRead'] }] : []),
-    ...(sources.hotelBooking ? [{ path: ['hotelBooking'], properties: ['state', 'selection', 'independentRead'] }] : []),
-    ...(sources.rideOrder ? [{ path: ['rideOrder'], properties: ['state', 'cancellationReceipt'] }] : []),
+    { path: ['routeEstimate'], properties: ['durationSeconds', 'observedAt', 'expiresAt'] },
+    ...(bound.flightWatch ? [{ path: ['flightWatch'], properties: ['status', 'state', 'observedAt'] }] : []),
+    ...(bound.flightBooking ? [{ path: ['flightBooking'], properties: ['issued', 'closed', 'independentRead'] }] : []),
+    ...(bound.hotelBooking ? [{ path: ['hotelBooking'], properties: ['state', 'selection', 'independentRead'] }] : []),
+    ...(bound.rideOrder ? [{ path: ['rideOrder'], properties: ['state', 'cancellationReceipt'] }] : []),
   ];
 }
 
@@ -256,7 +275,7 @@ function isCurrentProposal(watch: ObjectData, input: z.output<typeof applyItiner
 export function itineraryContinuityFunctions(db: Database, actions: () => Actions): ReadonlyMap<string, FunctionHandler> {
   const metadata = new Metadata(db), schedules = new ScheduledActions(db, metadata);
   const automation = () => new Automation(db, metadata, actions());
-  const register = async (graph: Objects, ref: ObjectRef, sources: z.output<typeof itinerarySources>,
+  const register = async (graph: Objects, ref: ObjectRef, bound: BoundSources,
     existing?: z.output<typeof itineraryAutomation>) => {
     const engine = automation(), name = 'Review itinerary ' + ref.id;
     const workflowId = existing?.workflowId ?? (await engine.workflow(graph.access, graph.model, {
@@ -265,7 +284,7 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
     const rule = await engine.rule(graph.access, graph.model, {
       ...(existing ? { id: existing.ruleId, revision: existing.ruleRevision } : {}),
       name, workflow: workflowId, enabled: true, query: { type: itineraryType, where: { id: ref.id } },
-      onModified: { watch: automationWatches(sources), includeAdded: true },
+      onModified: { watch: automationWatches(bound), includeAdded: true },
     }, graph.client);
     return { ruleId: rule.id, ruleRevision: rule.revision, workflowId };
   };
@@ -290,9 +309,7 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
             throw new Conflict('All itinerary activities must belong to the same original plan');
         }
         const edges: LinkData[] = [];
-        const sources: z.output<typeof itinerarySources> = {
-          flightWatch: input.flightWatch, flightBooking: input.flightBooking, hotelBooking: input.hotelBooking, rideOrder: input.rideOrder,
-        };
+        const sources: z.output<typeof itinerarySources> = {};
         for (const [key, [type, targetType]] of Object.entries(links)) {
           if (key === 'routeEstimate') continue;
           const to = input[key as Exclude<keyof typeof links, 'routeEstimate'>];
@@ -306,7 +323,7 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
           }
           edges.push({ type, from: ref, to });
         }
-        await verifyFlightSourcePair(graph, sources);
+        await verifyFlightSourcePair(graph, input.flightWatch, input.flightBooking);
         if (input.calendarJourney) {
           graph.access.action(graph.model, 'AttachCalendarJourneyToPlan');
           graph.access.function(graph.model, 'attachCalendarJourneyToPlan');
@@ -314,7 +331,13 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
         }
         const runAt = iso(Math.min(now + 1000, deadline));
         const scheduleId = digest([ref, context.operationId]);
-        const automatic = graph.model.links.has(calendarJourneyPlanLink) ? await register(graph, ref, sources) : undefined;
+        const bound: BoundSources = {
+          flightWatch: Boolean(input.flightWatch),
+          flightBooking: Boolean(input.flightBooking),
+          hotelBooking: Boolean(input.hotelBooking),
+          rideOrder: Boolean(input.rideOrder),
+        };
+        const automatic = graph.model.links.has(calendarJourneyPlanLink) ? await register(graph, ref, bound) : undefined;
         const properties = {
           id: ref.id, name: 'Itinerary continuity', state: 'watching',
           deadline: input.deadline, airportExitMinutes: input.airportExitMinutes, latestHotelArrival: input.latestHotelArrival,
@@ -350,7 +373,7 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
           }
           const key = source + 'Observation';
           const prior = watch.properties[key] as { observedAt?: string } | undefined;
-          if (Object.hasOwn(watch.properties,key) && !prior?.observedAt) throw new Conflict('Previous itinerary evidence is unavailable');
+          if (Object.hasOwn(watch.properties, key) && !prior?.observedAt) throw new Conflict('Previous itinerary evidence is unavailable');
           const next = { ...observation, evidence: input.evidence };
           if (prior && ms(observation.observedAt) <= ms(prior.observedAt)) {
             if (digest(prior) !== digest(next)) throw new Conflict('Itinerary observation is older than or conflicts with current evidence');
@@ -400,7 +423,7 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
         if (watch.revision !== input.revision || watch.properties.state === 'stopped' || ms(watch.properties.deadline) <= Date.now())
           throw new Conflict('Review the current active itinerary');
         if (watch.properties.automation !== undefined) throw new Conflict('Use the existing itinerary automation');
-        const registered = await register(graph, watch.ref, itinerarySources.parse(watch.properties.sources));
+        const registered = await register(graph, watch.ref, await boundSources(graph, watch.ref));
         await graph.edit(watch.ref, watch.revision, { automation: registered });
       });
     }],
@@ -447,23 +470,27 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
         const watch = await graph.read(input.continuity), source = await graph.read(input.source);
         if (watch.revision !== input.revision || watch.properties.state === 'stopped' || ms(watch.properties.deadline) <= Date.now())
           throw new Conflict('Review the current itinerary before binding a source');
-        const sources = itinerarySources.parse(watch.properties.sources);
-        if (sources[binding]) {
-          const current = await bound(graph, watch.ref, binding, sources[binding]);
-          if (!current || !same(current.ref, source.ref)) throw new Conflict('The existing original source must be resolved separately');
+        const existing = await optional(graph, watch.ref, binding);
+        if (existing) {
+          if (!same(existing.ref, source.ref)) throw new Conflict('The existing original source must be resolved separately');
           return;
         }
+        const sources = itinerarySources.parse(watch.properties.sources);
+        const updates: Record<string, unknown> = {};
         if (binding === 'hotelBooking') {
           const selection = z.object({ checkIn: z.iso.date() }).safeParse(source.properties.selection);
           if (!selection.success) throw new Conflict('Verify the hotel booking before following changes');
-          sources.originalHotelCheckIn = selection.data.checkIn;
+          updates.sources = { ...sources, originalHotelCheckIn: selection.data.checkIn };
         }
         await graph.link({ type: links[binding][0], from: watch.ref, to: source.ref });
-        const updated = { ...sources, [binding]: source.ref };
-        await verifyFlightSourcePair(graph, updated);
+        const [flightWatch, flightBooking] = await Promise.all([
+          optional(graph, watch.ref, 'flightWatch'),
+          optional(graph, watch.ref, 'flightBooking'),
+        ]);
+        await verifyFlightSourcePair(graph, flightWatch?.ref, flightBooking?.ref);
         const registered = itineraryAutomation.safeParse(watch.properties.automation).data;
-        const automatic = registered ? await register(graph, watch.ref, updated, registered) : undefined;
-        await graph.edit(watch.ref, watch.revision, { sources: updated, ...(automatic ? { automation: automatic } : {}) });
+        if (registered) updates.automation = await register(graph, watch.ref, await boundSources(graph, watch.ref), registered);
+        if (Object.keys(updates).length) await graph.edit(watch.ref, watch.revision, updates);
       });
     }],
     ['setItineraryTransferRoute', async (raw, context) => {
@@ -476,12 +503,11 @@ export function itineraryContinuityFunctions(db: Database, actions: () => Action
         const estimate = await graph.read(input.travel);
         if (current.issues.includes('pickup_airport_changed') || !await routeMatches(graph, estimate, current.pickup, current.destination, now))
           throw new Conflict('Route evidence must match the current pickup and destination');
-        const sources = itinerarySources.parse(watch.properties.sources);
-        const prior = await bound(graph, watch.ref, 'routeEstimate', sources.routeEstimate);
+        const prior = await optional(graph, watch.ref, 'routeEstimate');
         if (prior && !same(prior.ref, estimate.ref))
           await graph.unlink({ type: links.routeEstimate[0], from: watch.ref, to: prior.ref });
-        await graph.link({ type: links.routeEstimate[0], from: watch.ref, to: estimate.ref });
-        await graph.edit(watch.ref, watch.revision, { sources: { ...sources, routeEstimate: estimate.ref } });
+        if (!prior || !same(prior.ref, estimate.ref))
+          await graph.link({ type: links.routeEstimate[0], from: watch.ref, to: estimate.ref });
       });
     }],
     ['acknowledgeItineraryHandoff', async (raw, context) => {

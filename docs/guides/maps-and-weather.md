@@ -1,6 +1,6 @@
 # 高德地图与天气
 
-EIGOS 通过同一套 Ontology MCP 提供地图、路线和天气 Function。查询直接返回供应商结果。高德来源以 owner 授权，直接调用高德官方 Web 服务 REST API（`https://restapi.amap.com`）。参考 [Palantir Ontology MCP](https://www.palantir.com/docs/foundry/ontology-mcp)和[外部查询 Function](https://www.palantir.com/docs/foundry/data-connection/external-functions)。
+EIGOS 通过同一套 Ontology MCP 提供地图、路线和天气 Function，以及可持久化读回的高德观察 Action（见 [高德出行观察](amap-actions.md)，其中 `AmapQueryPoint` 实现 `Location`、`AmapDrivingEstimate` 实现 `DrivingEstimate`，统一归入 `Maps` TypeGroup）。查询 Function 直接返回供应商结果。高德来源以 owner 授权，直接调用高德官方 Web 服务 REST API（`https://restapi.amap.com`）。参考 [Palantir Ontology MCP](https://www.palantir.com/docs/foundry/ontology-mcp)和[外部查询 Function](https://www.palantir.com/docs/foundry/data-connection/external-functions)。
 
 | Ontology Function | 用途 |
 | --- | --- |

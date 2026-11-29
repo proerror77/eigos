@@ -48,6 +48,7 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
   'machinery_reviews', 'machinery_review', 'run_machinery_review',
   'machinery_next_actions', 'machinery_replan_changes', 'machinery_rule_bindings',
   'refresh_machinery_proposal_evidence', 'watch_machinery_process', 'cancel_machinery_watch',
+  'subscribe_changes', 'list_change_subscriptions', 'cancel_change_subscription',
 ]);
 
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });

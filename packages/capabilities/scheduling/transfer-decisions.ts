@@ -3,10 +3,11 @@ import { Conflict, NotFound, digest } from '../../core/identity.js';
 import {
   reviewTransferInput, transferDecisionType, transferEvidenceLink, transferJudgmentSchema, transferObservation,
   transferObservationFunction, transferObservationInput, transferObservationSource, transferObservationType,
-  transferOfferLink, transferPlanLink, transferResultSchema,
+  transferPlanLink, transferResultSchema, transferScenarioLink,
 } from '../../ontology/hotel-transfer-decisions.js';
+import type { Ontology } from '../../ontology/model.js';
 import { transferLessonReference, type ScenarioDecisionMemory } from '../../ontology/scenario-decision.js';
-import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
+import type { LinkData, ObjectData, ObjectRef } from '../../ontology/schema.js';
 import { Access, PermissionDenied } from '../../runtime/access.js';
 import type { Database } from '../../runtime/database.js';
 import { assertDecisionEvidenceVisible } from '../../runtime/decision-loop.js';
@@ -17,11 +18,18 @@ import type { SourceProjection } from '../../runtime/sources.js';
 import { z } from 'zod';
 
 const minute = 60_000;
-const offerType = 'RollingGoHotelOffer';
+const hotelOfferInterface = 'HotelOffer';
 const routeSlot = z.object({ start: z.iso.datetime({ offset: true }), end: z.iso.datetime({ offset: true }) });
-const matchFields = ['nativeId', 'bindingId', 'checkIn', 'evidence'];
+const matchFields = ['provider', 'nativeId', 'bindingId', 'checkIn', 'evidence'];
 const equal = (a: ObjectRef, b: ObjectRef) => a.type === b.type && a.id === b.id;
 const denied = (error: unknown) => error instanceof PermissionDenied || error instanceof NotFound;
+
+/** Return all concrete links connecting `HotelTransferDecision` to any `HotelOffer` implementation. */
+function offerDecisionLinks(model: Ontology) {
+  return [...model.links.values()].filter(
+    link => link.from.type === transferDecisionType && model.implements(link.to.type, hotelOfferInterface),
+  );
+}
 
 // Reuse Foundry's generic cross-account review evidence visibility check.
 const visible = assertDecisionEvidenceVisible;
@@ -34,10 +42,23 @@ function localSlot(value: string, timeZone: string) {
 }
 
 async function reviewTarget(db: Database, { model, owner, reviewer, client, review }: ScenarioDecisionContext) {
-  if (!db.sandboxEnabled || !model.objects.has(transferDecisionType)) return;
-  const offers = review.links.filter(link => !link.removed && link.type === offerType + 'Plan');
+  if (!db.sandboxEnabled || !model.objects.has(transferDecisionType) || !model.interfaces.has(hotelOfferInterface)) return;
+  const offerLinks = offerDecisionLinks(model);
+  const planLinksByType = new Map<string, string>();
+  for (const link of offerLinks) {
+    try {
+      planLinksByType.set(link.to.type, model.navigation(link.to.type, 'plans', hotelOfferInterface).link);
+    } catch {
+      continue;
+    }
+  }
+  const offers = review.links.filter(
+    link => !link.removed && planLinksByType.get(link.from.type) === link.type,
+  );
   if (offers.length !== 1) return;
   const { from: offerRef, to: planRef } = offers[0]!;
+  const offerLink = offerLinks.find(link => link.to.type === offerRef.type);
+  if (!offerLink) return;
   const slots = review.links.filter(link => !link.removed && link.type === 'ActivityPlan' && equal(link.to, planRef));
   if (slots.length !== 1) return;
   const proposed = review.objects.find(change => equal(change.ref, slots[0]!.from));
@@ -48,8 +69,9 @@ async function reviewTarget(db: Database, { model, owner, reviewer, client, revi
   const plan = await graph.read(planRef), offer = await graph.read(offerRef);
   visible(graph, reviewer, plan, ['timeZone']);
   visible(graph, reviewer, offer, matchFields);
-  author.source(model, 'RollingGo');
-  reviewer.source(model, 'RollingGo');
+  const provider = String(offer.properties.provider);
+  author.source(model, provider);
+  reviewer.source(model, provider);
   reviewer.read(model, transferDecisionType);
   if (offer.properties.evidence !== 'synthetic') return;
   const proposedPlan = review.objects.find(change => equal(change.ref, planRef));
@@ -57,7 +79,16 @@ async function reviewTarget(db: Database, { model, owner, reviewer, client, revi
   const { date, hour } = localSlot(slot.data.start, timeZone);
   if (date !== offer.properties.checkIn) return;
   const matchKey = digest([offer.properties.bindingId, offer.properties.nativeId, timeZone, hour]);
-  return { graph, planRef, offerRef, date, matchKey, departure: slot.data.start, arriveBy: slot.data.end };
+  return { graph, planRef, offerRef, offerLink, date, matchKey, departure: slot.data.start, arriveBy: slot.data.end };
+}
+
+async function linkedOffer(graph: Objects, decisionRef: ObjectRef) {
+  for (const link of offerDecisionLinks(graph.model)) {
+    const matches = await graph.follow(decisionRef, link.from.name);
+    if (matches.length === 1) return { offer: matches[0]!, link: link.apiName };
+    if (matches.length > 1) return undefined;
+  }
+  return undefined;
 }
 
 async function priorLesson(graph: Objects, reviewer: Access, item: ObjectData): Promise<ScenarioDecisionMemory['prior'][number] | undefined> {
@@ -67,14 +98,18 @@ async function priorLesson(graph: Objects, reviewer: Access, item: ObjectData): 
     const result = transferResultSchema.parse(item.properties.result);
     const judgment = transferJudgmentSchema.parse(item.properties.judgment);
     const [plan] = await graph.follow(item.ref, 'plan');
-    const [offer] = await graph.follow(item.ref, 'offer');
+    const offerMatch = await linkedOffer(graph, item.ref);
     const [observation] = await graph.follow(item.ref, 'observation');
-    if (!plan || !offer || !observation || observation.revision !== result.observationRevision) return;
-    for (const link of [transferPlanLink, transferOfferLink, transferEvidenceLink]) reviewer.definition(graph.model, 'link', link);
+    if (!plan || !offerMatch || !observation || observation.revision !== result.observationRevision) return;
+    const { offer, link: offerLinkName } = offerMatch;
+    for (const link of [transferPlanLink, offerLinkName, transferEvidenceLink]) reviewer.definition(graph.model, 'link', link);
     reviewer.source(graph.model, transferObservationSource);
     graph.access.source(graph.model, transferObservationSource);
     visible(graph, reviewer, plan, ['timeZone']);
     visible(graph, reviewer, offer, matchFields);
+    const provider = String(offer.properties.provider);
+    reviewer.source(graph.model, provider);
+    graph.access.source(graph.model, provider);
     visible(graph, reviewer, observation, Object.keys(transferObservation.shape));
     if (digest(transferObservation.parse(observation.properties)) !== result.observationDigest) return;
     const { expectedBufferMinutes, ...decisionJudgment } = judgment;
@@ -106,7 +141,7 @@ async function adoptedLessonIsCurrent(
   return Boolean(lesson && lesson.assessment !== 'insufficient' && lesson.version === reference.version);
 }
 
-export function transferDecisionSupport(db: Database): ScenarioDecisionSupport<ScenarioDecision,ScenarioDecisionMemory> {
+export function transferDecisionSupport(db: Database): ScenarioDecisionSupport<ScenarioDecision, ScenarioDecisionMemory> {
   return {
     parseDecision: input => scenarioDecisionApprovalSchema.parse(input),
     async inspect(context) {
@@ -134,7 +169,7 @@ export function transferDecisionSupport(db: Database): ScenarioDecisionSupport<S
     async capture(context, raw, approvedAt) {
       const target = await reviewTarget(db, context);
       if (!target) throw new Conflict('This Scenario has no eligible synthetic hotel transfer');
-      const { graph, planRef, offerRef, date, matchKey, departure, arriveBy } = target;
+      const { graph, planRef, offerRef, offerLink, date, matchKey, departure, arriveBy } = target;
       const { adoptedLesson, ...judgment } = raw;
       if (adoptedLesson && !await adoptedLessonIsCurrent(target, context.reviewer, adoptedLesson)) {
         throw new Conflict('The adopted transfer lesson is no longer applicable or verified');
@@ -165,10 +200,14 @@ export function transferDecisionSupport(db: Database): ScenarioDecisionSupport<S
         verifyBy: new Date(Date.parse(arriveBy) + 60 * minute).toISOString(),
         evidence: 'synthetic', ...recorded,
       });
-      await writer.linkBatch([
+      const edges: LinkData[] = [
         { type: transferPlanLink, from: decision, to: planRef },
-        { type: transferOfferLink, from: decision, to: offerRef },
-      ]);
+        { type: offerLink.apiName, from: decision, to: offerRef },
+      ];
+      if (graph.model.objects.has('OntologyScenario') && graph.model.links.has(transferScenarioLink)) {
+        edges.push({ type: transferScenarioLink, from: decision, to: { type: 'OntologyScenario', id: review.id } });
+      }
+      await writer.linkBatch(edges);
       await graph.access.refresh(context.client);
     },
     async validateApproval(context) {

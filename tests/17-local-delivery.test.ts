@@ -7,12 +7,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createApp } from '../apps/gateway/app.js';
 import { readConfig } from '../packages/core/config.js';
-import { deliveryAddressNames } from '../packages/ontology/delivery-addresses.js';
-import { objectPolicySchema } from '../packages/runtime/security.js';
-import { Access } from '../packages/runtime/access.js';
-import { Objects } from '../packages/runtime/objects.js';
-import { localDeliveryServices, type LocalDeliveryProvider } from '../packages/ontology/local-delivery.js';
+import { deliveryAddressNames, personalDeliveryAddressesRole } from '../packages/ontology/delivery-addresses.js';
+import {
+  localDeliveryAddressedSearchRead, localDeliveryInquiryInterface, localDeliverySearchRead,
+  localDeliverySearchType, localDeliveryServices, type LocalDeliveryProvider,
+} from '../packages/ontology/local-delivery.js';
 import type { ObjectRef } from '../packages/ontology/schema.js';
+import { Access, setGrants } from '../packages/runtime/access.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { objectPolicySchema } from '../packages/runtime/security.js';
 import { fixture, principal } from './fixture.js';
 
 test('local delivery Actions retain only owner-bound search results and report listing and inventory evidence separately', async () => {
@@ -105,9 +108,11 @@ test('local delivery Actions retain only owner-bound search results and report l
       assert(home);
       assert.deepEqual(Object.keys(home.properties).sort(), ['id', 'name', 'role']);
       await tools.get('complete_with_action')!.invoke({
-        action: { interface: { type: 'InstantDeliveryInquiry', implementation: 'TaobaoInstantDeliverySearch', action: 'searchAt' },
-          input: { query: '牛奶', destination: { source: 'personal', place: home.ref } } },
-        read: { function: 'readTaobaoInstantDeliveryAddressedSearch', resultParameter: 'search' },
+        action: {
+          interface: { type: localDeliveryInquiryInterface, implementation: localDeliverySearchType, action: 'searchAt' },
+          input: { provider: 'TaobaoInstantDelivery', query: '牛奶', destination: { source: 'personal', place: home.ref } },
+        },
+        read: { function: localDeliveryAddressedSearchRead, resultParameter: 'search' },
       });
     },
   }, undefined, undefined, undefined, { localDelivery: paths, localDeliveryFetch: provider });
@@ -119,6 +124,16 @@ test('local delivery Actions retain only owner-bound search results and report l
   const gateway = createApp(config, f.db, f.source, undefined, {}, { localDeliveryFetch: provider });
   const server = gateway.app.listen(0, '127.0.0.1');
   try {
+    // Verify provider-neutral Interface & unified ObjectType without pseudo-FK properties.
+    assert(f.model.interfaces.has(localDeliveryInquiryInterface));
+    assert(!f.model.interfaces.has('InstantDeliveryInquiry'));
+    assert(!f.model.interfaces.has('GroceryDeliveryInquiry'));
+    assert(!f.model.objects.has('TaobaoInstantDeliverySearch'));
+    assert(!f.model.objects.has('HemaProductSearch'));
+    const searchSchema = f.model.object(localDeliverySearchType);
+    assert(!('deliveryAddressKey' in searchSchema.properties));
+    assert(!('personalPlaceVersionKey' in searchSchema.properties));
+
     await once(server, 'listening');
     const address = server.address();
     assert(address && typeof address !== 'string');
@@ -133,11 +148,14 @@ test('local delivery Actions retain only owner-bound search results and report l
     };
     const payload = (result: { structuredContent?: unknown; content: { text: string }[] }) =>
       result.structuredContent ?? JSON.parse(result.content[0]!.text);
-    const complete = async (providerName: LocalDeliveryProvider, input: unknown, id: string, addressed = false) => {
-      const service = localDeliveryServices[providerName], names = deliveryAddressNames(providerName);
+    const complete = async (providerName: LocalDeliveryProvider, input: Record<string, unknown>, id: string, addressed = false) => {
       const result = await invoke('complete_with_action', {
-        requestId: id, action: { interface: { type: service.inquiry, implementation: service.object, action: addressed ? 'searchAt' : 'search' }, input },
-        read: { function: addressed ? names.readSearch : service.read, resultParameter: 'search' },
+        requestId: id,
+        action: {
+          interface: { type: localDeliveryInquiryInterface, implementation: localDeliverySearchType, action: addressed ? 'searchAt' : 'search' },
+          input: { provider: providerName, ...input },
+        },
+        read: { function: addressed ? localDeliveryAddressedSearchRead : localDeliverySearchRead, resultParameter: 'search' },
       });
       assert.notEqual(result.isError, true, result.content?.[0]?.text);
       const value = payload(result);
@@ -152,12 +170,15 @@ test('local delivery Actions retain only owner-bound search results and report l
       stockQuantity: null, stockEvidence: 'verification_required', variants: [], availability: 'unknown',
     });
     assert.equal(instant.provider, 'TaobaoInstantDelivery');
+    assert.equal(instant.search.type, localDeliverySearchType);
     assert.equal(instant.evidence, 'provider_mock');
     assert.equal(instant.complete, false);
     assert.deepEqual(await complete('TaobaoInstantDelivery', { query: '牛奶' }, 'instant'), instant);
     assert.deepEqual(calls, ['account_cross_search', 'account_retail_resolve_search']);
 
     const hema = await complete('Hema', { query: '牛奶' }, 'hema');
+    assert.equal(hema.provider, 'Hema');
+    assert.equal(hema.search.type, localDeliverySearchType);
     assert.equal(hema.items[0].stockQuantity, 4);
     assert.equal(hema.items[0].stockEvidence, 'verified');
     assert.deepEqual(hema.items[0].variants, [{ name: '950ml', quantity: 4, saleUnit: '瓶' }]);
@@ -196,9 +217,9 @@ test('local delivery Actions retain only owner-bound search results and report l
     const graph = new Objects(f.db, f.model, f.access);
     const [firstVersion] = await graph.follow(place, 'currentVersion');
     assert(firstVersion);
-    assert.deepEqual((await graph.follow(firstVersion.ref, names.personalNavigation)).map(row => row.ref), [deliveryAddress]);
+    assert.deepEqual((await graph.follow(firstVersion.ref, personalDeliveryAddressesRole)).map(row => row.ref), [deliveryAddress]);
     assert.deepEqual((await graph.follow(home.search, 'personalPlaceVersion')).map(row => row.ref), [firstVersion.ref]);
-    assert.deepEqual((await graph.follow(home.search, 'deliveryAddress', 'InstantDeliveryInquiry')).map(row => row.ref), [deliveryAddress]);
+    assert.deepEqual((await graph.follow(home.search, 'deliveryAddress', localDeliveryInquiryInterface)).map(row => row.ref), [deliveryAddress]);
 
     const task = await f.tasks.submit(principal, { requestId: 'deliver-home', message: '淘宝闪购送到我家，帮我查牛奶库存' });
     await f.worker.runOne();
@@ -209,8 +230,12 @@ test('local delivery Actions retain only owner-bound search results and report l
     // An unrelated supplier address cannot substitute for the address the user linked.
     taobaoSelection = otherAddressRef;
     const requireHome = (requestId: string) => invoke('complete_with_action', {
-      requestId, action: { interface: { type: 'InstantDeliveryInquiry', implementation: 'TaobaoInstantDeliverySearch', action: 'searchAt' },
-        input: { query: '牛奶', destination } }, read: { function: names.readSearch, resultParameter: 'search' },
+      requestId,
+      action: {
+        interface: { type: localDeliveryInquiryInterface, implementation: localDeliverySearchType, action: 'searchAt' },
+        input: { provider: 'TaobaoInstantDelivery', query: '牛奶', destination },
+      },
+      read: { function: localDeliveryAddressedSearchRead, resultParameter: 'search' },
     });
     const beforeMismatch = calls.length;
     const mismatch = await requireHome('wrong-address');
@@ -231,15 +256,15 @@ test('local delivery Actions retain only owner-bound search results and report l
     await f.db.query(`INSERT INTO ${f.schema}.object_policies (ontology,type,policy) VALUES($1,$2,$3)`,
       ['Eigos', 'ProviderDeliveryAddress', policy]);
     const hidden = new Objects(f.db, f.model, await Access.load(f.db, principal));
-    assert.deepEqual(await hidden.follow(firstVersion.ref, names.personalNavigation), []);
+    assert.deepEqual(await hidden.follow(firstVersion.ref, personalDeliveryAddressesRole), []);
     const moved = await save(otherAddress, 1, 'move-home');
     assert.notEqual(moved.isError, true, moved.content?.[0]?.text);
     await f.db.query(`DELETE FROM ${f.schema}.object_policies WHERE ontology=$1 AND type=$2`,
       ['Eigos', 'ProviderDeliveryAddress']);
     const [newVersion] = await graph.follow(place, 'currentVersion');
     assert.equal(newVersion?.properties.address, otherAddress);
-    assert.deepEqual(await graph.follow(newVersion!.ref, names.personalNavigation), []);
-    assert.deepEqual((await graph.follow(firstVersion.ref, names.personalNavigation)).map(row => row.ref), [deliveryAddress]);
+    assert.deepEqual(await graph.follow(newVersion!.ref, personalDeliveryAddressesRole), []);
+    assert.deepEqual((await graph.follow(firstVersion.ref, personalDeliveryAddressesRole)).map(row => row.ref), [deliveryAddress]);
     const oldAddress = await requireHome('old-address-after-policy-restored');
     assert.equal(oldAddress.isError, true);
     assert.match(oldAddress.content[0].text, /not linked to this personal place/);
@@ -252,12 +277,31 @@ test('local delivery Actions retain only owner-bound search results and report l
     // An inactive or misconfigured Taobao file cannot switch the request to the Hema account.
     const before = calls.length;
     await writeFile(paths.TaobaoInstantDelivery, JSON.stringify([hemaBinding]), { mode: 0o600 });
-    const revoked = await invoke('evaluate_ontology', { function: 'readTaobaoInstantDeliverySearch', input: { search: action } });
+    const revoked = await invoke('evaluate_ontology', { function: localDeliverySearchRead, input: { search: action } });
     assert.equal(revoked.isError, true);
     assert.match(revoked.content[0].text, /active owner-bound.*TaobaoInstantDelivery/);
     assert.equal(calls.length, before);
     hemaBlocked = false;
     assert.equal((await complete('Hema', { query: '牛奶' }, 'hema-after-taobao-revocation')).items[0].stockQuantity, 4);
+
+    // Revoking Taobao source permission blocks Taobao reads while leaving Hema authorized.
+    await setGrants(f.db, principal.owner, [
+      { resource: 'Eigos', permission: 'view_definition' },
+      { resource: 'Eigos/object/LocalDeliverySearch', permission: 'view_objects' },
+      { resource: 'Eigos/action/SearchLocalDelivery', permission: 'apply_action' },
+      { resource: 'Eigos/function/recordLocalDeliverySearch', permission: 'execute_function' },
+      { resource: 'Eigos/function/readLocalDeliverySearch', permission: 'execute_function' },
+      { resource: 'Eigos/source/Hema', permission: 'read_source' },
+    ]);
+    const deniedTaobao = await invoke('complete_with_action', {
+      requestId: 'taobao-denied-source',
+      action: { interface: { type: localDeliveryInquiryInterface, implementation: localDeliverySearchType, action: 'search' },
+        input: { provider: 'TaobaoInstantDelivery', query: '牛奶' } },
+      read: { function: localDeliverySearchRead, resultParameter: 'search' },
+    });
+    assert.equal(deniedTaobao.isError, true);
+    assert.match(deniedTaobao.content[0].text, /read_source/);
+    assert.equal((await complete('Hema', { query: '牛奶' }, 'hema-with-hema-only-source')).items[0].stockQuantity, 4);
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await f.close();

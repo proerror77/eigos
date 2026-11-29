@@ -19,4 +19,7 @@
 !scripts/generate-ontology-sdk.ts
 !scripts/eigos-administration.ts
 !scripts/ontology.ts
+!scripts/ontology-governance.ts
+!scripts/migrations/
+!scripts/migrations/**
 !scripts/account-command.ts

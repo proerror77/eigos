@@ -167,9 +167,9 @@ Machinery 使用已发布对象的枚举状态和原有编辑历史；Action Eng
 
 配置通过 `EIGOS_DINING_WEB_CONNECTION_FILE` 加载，由执行进程读取权限为 `0600` 的独立 JSON 文件。文件字段为 `owner`、`restaurant`、`city`、`timeZone` 和 `officialPage`。运行网页能力与订位回归测试需要 Google Chrome。隔离测试可额外配置 `sandboxOrigin`，值为带显式端口的 `http://127.0.0.1` 商家测试服务。
 
-`PrepareDiningTestReservation`、`SubmitDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`。测试商家收到提交前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
+`PrepareDiningTestReservation`、`SubmitDiningTestReservation`、`CancelDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`，并可选通过 `DiningReservationVenue` / `DiningReservationVisit` Link 关联原 `RestaurantSourceVenue` 和 `RestaurantVisitOption`。测试商家收到提交或取消前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回 `receipts`。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
 
-`DiningReservation` 还没有实现网络契约的 `TableReservation`。还差的四处见 [网络契约草案](network-contract.md#订位试点的差距)。
+`DiningReservation` 已正式实现网络契约 `NetTableReservation`（与 `TableCheckReservation` 共用 `confirm`、`cancel`、`reconcile` 约束，并定义 `DiningReservationStateLog` 的 Machinery 迁移）。详见 [网络契约草案](network-contract.md#订位试点的对齐)。
 
 ### 微信小程序订位
 
@@ -261,7 +261,11 @@ Action 检查自身应用权限，以及实际访问的对象、关系和来源�
 
 ### 供应商订单的状态与后续执行
 
-酒店预订的 `state` 与机票订单的 `issuanceState` 是业务对象的可枚举属性。Machinery 从同一属性的正式编辑历史投影 ProcessLog。滴滴跟单则沿原订单的 `watches` 关系读取 `DidiRideWatch`。参考图列出预期路径；实际状态由原订单的供应商详情和可验证回执更新。历史订单缺少出票证据时，下一次有效回查才填入出票状态。[Machinery 过程与日志](https://www.palantir.com/docs/foundry/machinery/core-concepts) · [输入状态、输出状态与自动化](https://www.palantir.com/docs/foundry/machinery/draw-a-graph)
+餐饮订单（`LuckinPickupOrder`、`McDonaldsDeliveryOrder`）实现供应商中立的 `FoodServiceOrder` Interface，飞猪酒店与国内机票预订（`FliggyHotelBooking`、`FliggyFlightBooking`）实现 `TravelBooking` Interface，供查询与接口 Action 统一解析。[Interface 实现](https://www.palantir.com/docs/foundry/interfaces/implement-interface) · [Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)
+
+来源绑定、任务追踪与摘要校验字段（`bindingId`、`connectionRef`、`sourceTaskId`、各类 digest、`authority`）保留在对象定义中用于来源授权与完整性核验，并通过 `renderHints.visibility = 'hidden'` 标记为默认隐藏，避免干扰常规业务视图。`ActionConfirmation` 作为 Machinery 过程对象保留，记录需要补充输入或用户确认的 Action 状态。[Object Type 属性](https://www.palantir.com/docs/foundry/object-link-types/create-object-type)
+
+酒店预订的 `state` 与机票订单的 `issuanceState` 是业务对象的可枚举属性。Machinery 从同一属性的正式编辑历史投影 ProcessLog。滴滴跟单则沿原订单的 `watches` 关系读取 `DidiRideWatch`。参考图列出预期路径；实际状态由原订单的供应商详情和可验证回执更新。历史订单缺少出票证据时，下一次有效回查才填入出票状态。对于严格单一起始状态、不可重入的业务操作（`SubmitLuckinPickup`、`SubmitMcDonaldsDelivery`、`AuthorizeEventTrip`、`ExecuteEventTrip`、`AuthorizeEventRegistration`、`ExecuteEventRegistration`），ProcessLog 在对应 transition 上声明 `execution.subject`，由运行时在 Action 预检与提交阶段执行声明式状态准入（幂等重放先返回原结果，不受拦截）。带外部副作用恢复、实时读回校验或目标状态幂等重入的 Action（TableCheck、MerchantAgentBooking、飞猪酒店与机票的 Create/Pay/Confirm/Cancel/Close）继续由 handler 结合 `external_operations` 记录守卫，不绑定纯状态 Machinery 准入，以免拦截合法的恢复与重放。[Machinery 过程与日志](https://www.palantir.com/docs/foundry/machinery/core-concepts) · [输入状态、输出状态与自动化](https://www.palantir.com/docs/foundry/machinery/draw-a-graph) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
 
 用户发起的取消和付款仍由 PA 确认原订单与金额。连接器在派发记录的事务内登记有截止时间的原单回查，由 Worker 执行已发布的刷新 Action。平台通过原任务身份和授权持续工作，Agent 可从对象和过程日志读取进度。用户配置的状态规则也可直接绑定单个 Action；需要多步执行时再引用已保存的 Workflow。规则、排程和直接请求最终都通过原 Action 执行入口。[Automate 条件与效果](https://www.palantir.com/docs/foundry/automate/overview) · [执行与验收边界](../guides/service-planning.md#订单后台观察)
 

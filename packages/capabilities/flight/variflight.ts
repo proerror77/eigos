@@ -18,12 +18,12 @@ const body = z.object({
   timestamp: z.iso.datetime({ offset: true }),
 });
 const statusByCode = new Map<number, z.infer<typeof flightStatus>['status']>([
-  [0, 'scheduled'], [1, 'airborne'], [2, 'arrived'], [3, 'cancelled'], [4, 'delayed'],
-  [5, 'diverted'], [11, 'returned'], [31, 'diverted'], [32, 'diverted'], [33, 'cancelled'],
-  [41, 'returned'], [42, 'returned'], [43, 'cancelled'], [73, 'cancelled'],
+  [0, 'scheduled'], [1, 'airborne'], [2, 'arrived'], [3, 'canceled'], [4, 'delayed'],
+  [5, 'diverted'], [11, 'returned'], [31, 'diverted'], [32, 'diverted'], [33, 'canceled'],
+  [41, 'returned'], [42, 'returned'], [43, 'canceled'], [73, 'canceled'],
 ]);
 const statusByLabel = new Map<string, z.infer<typeof flightStatus>['status']>([
-  ['计划', 'scheduled'], ['延误', 'delayed'], ['取消', 'cancelled'], ['提前取消', 'cancelled'],
+  ['计划', 'scheduled'], ['延误', 'delayed'], ['取消', 'canceled'], ['提前取消', 'canceled'],
   ['起飞', 'airborne'], ['到达', 'arrived'], ['备降', 'diverted'], ['返航', 'returned'],
 ]);
 const maxBytes = 512 * 1024;

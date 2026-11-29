@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { identityMap } from './primitives.js';
+import { foodServiceOrderInterfaceName, foodServiceOrderPropertyNames } from './order-contracts.js';
 import { json, time } from './service-contracts.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 
@@ -379,7 +381,16 @@ export const mcdonaldsDefinition: Pick<OntologyDocument, 'objectTypes' | 'linkTy
       primaryKey: 'id',
       titleProperty: 'name',
       properties: orderProperties,
-      interfaces: {},
+      interfaces: {
+        [foodServiceOrderInterfaceName]: {
+          properties: identityMap(foodServiceOrderPropertyNames),
+          links: {},
+          actions: {
+            submit: { action: 'SubmitMcDonaldsDelivery', parameters: { order: 'order' } },
+            refresh: { action: 'RefreshMcDonaldsDeliveryStatus', parameters: { order: 'order' } },
+          },
+        },
+      },
     },
     {
       apiName: mcdonaldsStoreType,

@@ -37,7 +37,7 @@ function bounded(response: Response) {
 
 export class AmapClient {
   constructor(private readonly key: string, private readonly fetcher: typeof fetch, private readonly guard: AmapGuard,
-    readonly authorityId?: string) {}
+    readonly authorityId?: string, readonly mocked = false) {}
 
   private async fetchResponse(target: string | URL | Request, init: RequestInit) {
     const response = await this.fetcher(target, init).catch((error: unknown) => {
@@ -140,7 +140,7 @@ export function configuredAmap(path?: string, fetcher: typeof fetch = fetch, bet
       if (options?.prechecked) return;
       await checkAccess();
       if ((await read()).binding !== binding) throw new Conflict('高德来源权限已变化。');
-    }, binding);
+    }, binding, fetcher !== fetch);
   };
 }
 

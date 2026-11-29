@@ -188,17 +188,17 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
     orderStatus = 8;
     await due();
     const ended = await view(booking);
-    assert.equal(ended.state, 'cancelled');
+    assert.equal(ended.state, 'canceled');
     assert.equal(ended.independentRead, true);
     assert.equal((await graph.read(booking)).properties.cancellationObservation, 'finished');
     assert.equal(await worker.runOne('scheduled'), false);
     const final = await status();
-    assert.equal(final.state, 'cancelled');
+    assert.equal(final.state, 'canceled');
     assert.equal(final.schedules[0]!.status, 'completed');
     assert.equal(final.schedules[0]!.nextCheckAt, null);
     const transitions = (await graph.follow(booking, 'stateLogs')).sort((a,b) =>
       Number(a.properties.sequence)-Number(b.properties.sequence));
-    assert.deepEqual(transitions.slice(-2).map(x => x.properties.newState), ['refund_pending','cancelled']);
+    assert.deepEqual(transitions.slice(-2).map(x => x.properties.newState), ['refund_pending','canceled']);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.external_operations WHERE state='unknown'`)).rowCount, 0);
     assert.equal(calls.filter(operation => operation === 'cancel').length, 1);
     // A synchronous cancellation still returns its independent provider confirmation immediately.
@@ -230,7 +230,7 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
     const automation = new Automation(f.db, f.metadata, actions);
     const rule = await automation.rule(await Access.load(f.db, principal), f.model, {
       name: 'Deliver synthetic hotel cancellation', enabled: true,
-      process: { type: 'FliggyHotelBookingStateLog', from: 'confirmed', to: 'cancelled' },
+      process: { type: 'FliggyHotelBookingStateLog', from: 'confirmed', to: 'canceled' },
       effect: { action: recordDelivery, input: { booking: { object: true } } },
     });
     const { plan } = await seedPlan(f);
@@ -245,7 +245,7 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
     await graph.link({ type: 'TripPlan', from: trip, to: plan });
     await act('BindTripHotelBooking', { trip, plan, booking: second, revision: (await graph.read(trip)).revision });
     await automation.rule(await Access.load(f.db, principal), f.model, {
-      name: 'Review dependent trips', enabled: true, process: { type: 'FliggyHotelBookingStateLog', to: 'cancelled' },
+      name: 'Review dependent trips', enabled: true, process: { type: 'FliggyHotelBookingStateLog', to: 'canceled' },
       effect: { action: 'ReviewTripHotelDependency', input: {},
         related: { path: ['dependentTrips'], sourceParameter: 'booking', transitionParameter: 'transition', targetParameter: 'trip' } },
     });
@@ -253,11 +253,11 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
 
     const cancelRequest = randomUUID();
     assert.deepEqual(await act('CancelFliggyHotelBooking', secondApproval, cancelRequest), second);
-    const cancelledDetailResponse = detailResponse;
-    const cancelled = await view(second);
-    assert.equal(cancelled.state, 'cancelled');
-    assert.equal(cancelled.independentRead, true);
-    const transition = (await graph.follow(second, 'stateLogs')).find(log => log.properties.newState === 'cancelled');
+    const canceledDetailResponse = detailResponse;
+    const canceled = await view(second);
+    assert.equal(canceled.state, 'canceled');
+    assert.equal(canceled.independentRead, true);
+    const transition = (await graph.follow(second, 'stateLogs')).find(log => log.properties.newState === 'canceled');
     assert(transition);
     assert.equal(transition.properties.requestId, cancelRequest);
 
@@ -287,9 +287,9 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
     }
     assert.equal(calls.filter(operation => operation === 'detail').length, detailCalls + 2);
     assert.equal(calls.filter(operation => operation === 'cancel').length, 2);
-    assert.deepEqual(await view(second), cancelled);
+    assert.deepEqual(await view(second), canceled);
     assert.deepEqual((await graph.follow(second, 'syntheticPAReports')).map(row => row.ref), [reportRef]);
-    assert.equal((await graph.follow(second, 'stateLogs')).filter(log => log.properties.newState === 'cancelled').length, 1);
+    assert.equal((await graph.follow(second, 'stateLogs')).filter(log => log.properties.newState === 'canceled').length, 1);
 
     // Wait for a scan after the replays and read back the committed downstream Action for this transition.
     const { rows: [clock] } = await f.db.query<{ now: Date }>('SELECT clock_timestamp() AS now');
@@ -313,13 +313,14 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
     assert.deepEqual(deliveries, [{ result: delivery }]);
     assert.deepEqual((await graph.follow(delivery, 'booking')).map(row => row.ref), [second]);
     await indexer.waitFor('dependent trip review', async () => {
-      const reviews = await graph.follow(plan, 'hotelDependencyReviews');
+      const reviews = await graph.follow(trip, 'hotelDependencyReviews');
       if (!reviews.length) return;
       assert.equal(reviews.length, 1);
       const [review] = reviews;
       assert.deepEqual(review!.properties.transition, transition.ref);
       assert.equal(review!.properties.authorizationState, 'awaiting_authorization');
       assert.deepEqual((await graph.follow(review!.ref, 'trip')).map(item => item.ref), [trip]);
+      assert.deepEqual((await graph.follow(review!.ref, 'booking')).map(item => item.ref), [second]);
       return true;
     });
     assert.equal(f.provider.flags.orderCreates, 0);
@@ -346,7 +347,7 @@ test('the hotel distribution Actions verify rated terms, approve exact orders an
           body.get('method') !== 'taobao.xhotel.order.distribution.detail' ||
           JSON.parse(body.get('order_base_req')).dis_order_id !== ${JSON.stringify(orderNumber)})
           throw new Error('Unexpected Indexer request');
-        return new Response(${JSON.stringify(cancelledDetailResponse)});
+        return new Response(${JSON.stringify(canceledDetailResponse)});
       };
     `);
     const readbackIndexer = fork(new URL('../apps/indexer/main.ts', import.meta.url), [], {

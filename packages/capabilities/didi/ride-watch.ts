@@ -9,6 +9,7 @@ import type { Database } from '../../runtime/database.js';
 import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
 import type { Objects } from '../../runtime/objects.js';
 import { ScheduledActions } from '../../runtime/scheduled-actions.js';
+import { recordTimeSeriesPoints } from '../time-series-writer.js';
 import { originalDidiOrderAuthority } from './original-order.js';
 import type { SourceResolver } from './functions.js';
 import type { z } from 'zod';
@@ -168,9 +169,21 @@ export function didiRideWatchFunctions(db: Database, resolveSource: SourceResolv
       ctx.signal.throwIfAborted();
       const now = Date.now();
       return ctx.edit(watch, async graph => {
-        const changes = isCanceled(await graph.read(order.ref)) ? canceledWatch(value)
-          : ended() ? expired : progress ? observedUpdate(value, progress, now) : sourceFailure(value, now);
-        await graph.edit(watch, row.revision, changes);
+        const orderCanceled = isCanceled(await graph.read(order.ref));
+        const hasExpired = ended();
+        const changes = orderCanceled ? canceledWatch(value)
+          : hasExpired ? expired : progress ? observedUpdate(value, progress, now) : sourceFailure(value, now);
+        const etaSeries = !orderCanceled && !hasExpired && progress && progress.etaMinutes !== null
+          ? (value.etaSeries ?? { sync: 'didi-ride-eta', seriesId: watch.id, valueKind: 'numeric' as const, unit: 'min' })
+          : undefined;
+        await graph.edit(watch, row.revision, { ...changes, ...(etaSeries ? { etaSeries } : {}) });
+        if (etaSeries && progress && progress.etaMinutes !== null) {
+          await recordTimeSeriesPoints(db, graph, {
+            sync: etaSeries.sync,
+            seriesId: etaSeries.seriesId,
+            points: [{ ts: progress.observedAt, value: progress.etaMinutes, observedAt: progress.observedAt }],
+          });
+        }
         if (changes.nextCheckAt) await schedules.continueAt(graph, task, changes.nextCheckAt);
       });
     }],

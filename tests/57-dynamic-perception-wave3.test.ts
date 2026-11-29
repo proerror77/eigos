@@ -65,7 +65,7 @@ function makeFlightWatch(id: string) {
 
 function makeFliggyHotelBooking(
   id: string,
-  state: 'pending_confirmation' | 'confirmed' | 'cancelled',
+  state: 'pending_confirmation' | 'confirmed' | 'canceled',
   observedAt: string,
   merchantOrderId: string | null,
 ) {
@@ -364,7 +364,7 @@ test('EIGOS v53 Wave 3 P4C: FliggyHotelBooking bitemporal: true isolates delayed
       t1,
     );
     await graph.ingestBatch(
-      [{ ref: bookingRef, properties: makeFliggyHotelBooking(bookingRef.id, 'cancelled', t2Cancel, null) }],
+      [{ ref: bookingRef, properties: makeFliggyHotelBooking(bookingRef.id, 'canceled', t2Cancel, null) }],
       'FliggyHotelDistribution',
       t2Cancel,
     );
@@ -377,9 +377,9 @@ test('EIGOS v53 Wave 3 P4C: FliggyHotelBooking bitemporal: true isolates delayed
       t1Delayed,
     );
 
-    // Live state remains cancelled on both PostgreSQL and Rust DataFusion Kernel v4.
+    // Live state remains canceled on both PostgreSQL and Rust DataFusion Kernel v4.
     const live = await graph.read(bookingRef);
-    assert.equal(live.properties.state, 'cancelled');
+    assert.equal(live.properties.state, 'canceled');
     assert.equal(live.properties.merchantOrderId, null);
 
     if (kernel) {
@@ -390,7 +390,7 @@ test('EIGOS v53 Wave 3 P4C: FliggyHotelBooking bitemporal: true isolates delayed
       });
       assert.ok(kRes);
       assert.equal(kRes.items.length, 1);
-      assert.equal(kRes.items[0]!.properties.state, 'cancelled');
+      assert.equal(kRes.items[0]!.properties.state, 'canceled');
     }
 
     // What EIGOS knew at K2 about T1+5m (before delayed receipt arrived): pending_confirmation.

@@ -60,6 +60,11 @@ async function one(objects: Reader, ref: ObjectRef, link: string) {
   if (items.length !== 1) throw new Conflict(`Expected one ${link}`);
   return items[0]!;
 }
+async function readComplete(objects: Reader, ref: ObjectRef, link: string) {
+  return objects instanceof Objects
+    ? objects.readCompleteRelationship(ref, link)
+    : { items: await objects.follow(ref, link), complete: true };
+}
 function timing(start: string, end: string, duration: number, wait: number, entry: number) {
   if (!Number.isFinite(ms(start)) || ms(end) <= ms(start) || duration <= 0)
     throw new Conflict('Invalid event or travel duration');
@@ -106,6 +111,8 @@ export function travelFunctions(
   };
   handlers.set('observeDidiDrivingTime', async (raw, context) => {
     const input = driveInput.parse(raw);
+    if (input.origin.type !== 'Place' || input.destination.type !== 'Place')
+      throw new Conflict('DiDi driving estimates require Place endpoints');
     if (!context.edit || context.objects.model.scenario)
       throw new Conflict('Observe driving time before scenario planning');
     const [origin, destination] = await Promise.all([
@@ -223,14 +230,12 @@ export function travelFunctions(
   }));
   handlers.set(tripHotelCurrent, async (raw, { objects }) => {
     const { trip } = tripRef.parse(raw);
-    const current = await objects.read(trip);
-    const booking = current.properties.hotelBooking;
-    // A stored reference distinguishes an unbound trip from a link hidden by current permissions.
-    if (booking === undefined) return true;
-    const expected = objectRefSchema.safeParse(booking);
-    if (!expected.success) return false;
-    const links = await objects.follow(trip, 'hotelBooking');
-    return links.length === 1 && same(expected.data, links[0]!.ref) &&
+    await objects.read(trip);
+    if (!objects.model.links.has(hotelDependencyLink)) return true;
+    const { items: links, complete } = await readComplete(objects, trip, 'hotelBooking');
+    if (!complete) return false;
+    if (links.length === 0) return true;
+    return links.length === 1 &&
       links[0]!.properties.state === 'confirmed' && links[0]!.properties.independentRead === true;
   });
   handlers.set('bindTripHotelBooking', async (raw, context) => {
@@ -243,20 +248,16 @@ export function travelFunctions(
       const booking = await graph.read(input.booking);
       if (trip.revision !== input.revision || trip.properties.state !== 'proposed' || !same(plan.ref, input.plan))
         throw new Conflict('Use the current proposed trip and its original plan');
-      if (booking.properties.independentRead !== true || !['confirmed', 'cancelled'].includes(String(booking.properties.state)))
+      if (booking.properties.independentRead !== true || !['confirmed', 'canceled'].includes(String(booking.properties.state)))
         throw new Conflict('Verify the original hotel booking before binding it to this trip');
-      if (!await graph.propertyVisible(trip.ref, 'hotelBooking'))
-        throw new Conflict('Trip hotel dependency is unavailable');
-      const previous = await graph.follow(trip.ref, 'hotelBooking');
-      const recorded = objectRefSchema.safeParse(trip.properties.hotelBooking);
-      if (trip.properties.hotelBooking !== undefined && (!recorded.success || previous.length !== 1 || !same(previous[0]!.ref, recorded.data)))
+      const { items: previous, complete } = await graph.readCompleteRelationship(trip.ref, 'hotelBooking');
+      if (!complete)
         throw new Conflict('Trip hotel dependency is unavailable');
       for (const prior of previous) {
         if (!same(prior.ref, input.booking))
           await graph.unlink({ type: hotelDependencyLink, from: trip.ref, to: prior.ref });
       }
       await graph.link({ type: hotelDependencyLink, from: trip.ref, to: booking.ref });
-      await graph.edit(trip.ref, trip.revision, { hotelBooking: booking.ref });
     });
   });
   handlers.set('replanTripHotelDependency', async (raw, context) => {
@@ -265,9 +266,12 @@ export function travelFunctions(
       throw new Conflict('Replan the original live trip');
     return context.edit(input.trip, async graph => {
       const trip = await graph.read(input.trip), review = await graph.read(input.dependencyReview);
-      const pending = objectRefSchema.safeParse(trip.properties.pendingHotelDependencyReview);
-      if (trip.revision !== input.revision || trip.properties.state !== 'proposed' || !pending.success ||
-          !same(pending.data, review.ref) || review.properties.authorizationState !== 'awaiting_authorization')
+      const { items: reviews, complete } = await graph.readCompleteRelationship(trip.ref, 'hotelDependencyReviews');
+      const pending = complete
+        ? reviews.find(item => item.properties.authorizationState === 'awaiting_authorization')
+        : undefined;
+      if (trip.revision !== input.revision || trip.properties.state !== 'proposed' || !pending ||
+          !same(pending.ref, review.ref) || review.properties.authorizationState !== 'awaiting_authorization')
         throw new Conflict('Use the current trip and its pending dependency review');
       const plan = await one(graph, trip.ref, 'plan');
       const event = await currentService(graph, (await one(graph, trip.ref, 'event')).ref);
@@ -311,22 +315,25 @@ export function travelFunctions(
         registration = await graph.read(input.permit.registration);
       if (trip.ref.type !== 'EventTrip' || trip.revision !== input.revision || trip.properties.state !== 'proposed')
         throw new Conflict('Trip changed after review');
-      if (trip.properties.hotelBooking !== undefined && !context.directAction)
+      const hotelLinks = graph.model.links.has(hotelDependencyLink)
+        ? await graph.readCompleteRelationship(trip.ref, 'hotelBooking')
+        : { items: [], complete: true };
+      if (!hotelLinks.complete)
+        throw new Conflict('Trip hotel dependency is unavailable');
+      const hasHotelBooking = hotelLinks.items.length > 0;
+      if (hasHotelBooking && !context.directAction)
         throw new Conflict('The PA must explicitly authorize the reviewed hotel trip');
-      const pending = trip.properties.pendingHotelDependencyReview;
-      if (pending !== undefined && !await graph.propertyVisible(trip.ref, 'pendingHotelDependencyReview'))
+      const reviewLinks = graph.model.links.has('TripHotelReviewTrip')
+        ? await graph.readCompleteRelationship(trip.ref, 'hotelDependencyReviews')
+        : { items: [], complete: true };
+      if (!reviewLinks.complete)
         throw new Conflict('The current trip dependency review is unavailable');
-      let dependencyReview: ObjectData | undefined;
-      if (pending !== undefined && pending !== null) {
-        const expected = objectRefSchema.safeParse(pending);
-        if (!expected.success) throw new Conflict('The current trip dependency review is unavailable');
-        dependencyReview = await graph.read(expected.data);
-        if (dependencyReview.properties.authorizationState !== 'awaiting_authorization' ||
-            !same((await one(graph, dependencyReview.ref, 'trip')).ref, trip.ref))
-          throw new Conflict('Trip dependency review is no longer awaiting authorization');
-        if (dependencyReview.properties.plannedTripRevision !== trip.revision)
-          throw new Conflict('Revalidate the current trip revision before approving the dependency review');
-      }
+      const pendingReviews = reviewLinks.items.filter(item => item.properties.authorizationState === 'awaiting_authorization');
+      if (pendingReviews.length > 1)
+        throw new Conflict('Multiple trip dependency reviews are awaiting authorization');
+      const dependencyReview = pendingReviews[0];
+      if (dependencyReview && dependencyReview.properties.plannedTripRevision !== trip.revision)
+        throw new Conflict('Revalidate the current trip revision before approving the dependency review');
       if (trip.properties.sourceAuthority !== (source.authorityId ?? digest(source.bindingId)))
         throw new Conflict('Ride source authority changed after planning');
       await currentService(graph, event.ref);
@@ -352,7 +359,6 @@ export function travelFunctions(
         runAt = iso(Math.max(Date.now(), ms(trip.properties.callAt) - 10 * 60000));
       await graph.edit(input.trip, trip.revision, {
         state: 'authorized', permit: input.permit, scheduleId: id,
-        ...(dependencyReview ? { pendingHotelDependencyReview: null } : {}),
       });
       if (dependencyReview) {
         await graph.edit(dependencyReview.ref, dependencyReview.revision, {
@@ -362,7 +368,7 @@ export function travelFunctions(
       await graph.link({ type: 'TripRegistration', from: input.trip, to: input.permit.registration });
       await schedules.enqueue(graph, {
         id,
-        action: trip.properties.hotelBooking === undefined ? 'ExecuteEventTrip' : executeHotelDependentTrip,
+        action: hasHotelBooking ? executeHotelDependentTrip : 'ExecuteEventTrip',
         arguments: { trip: input.trip },
         runAt,
         deadline: input.permit.latestCall,
@@ -466,11 +472,10 @@ export function travelFunctions(
     const checkCancellation = async (objects: Reader, trip: ObjectData) => {
       const booking = await one(objects, trip.ref, 'hotelBooking');
       const log = await objects.read(input.transition);
-      const expected = objectRefSchema.safeParse(trip.properties.hotelBooking);
-      if (!expected.success || !same(expected.data, input.booking) || !same(booking.ref, input.booking) ||
+      if (!same(booking.ref, input.booking) ||
           booking.ref.type !== hotelBookingType || log.ref.type !== hotelCancellationLog ||
-          booking.properties.state !== 'cancelled' || booking.properties.independentRead !== true ||
-          log.properties.processId !== booking.ref.id || log.properties.newState !== 'cancelled')
+          booking.properties.state !== 'canceled' || booking.properties.independentRead !== true ||
+          log.properties.processId !== booking.ref.id || log.properties.newState !== 'canceled')
         throw new Conflict('The original confirmed cancellation no longer applies to this trip');
       return log;
     };
@@ -503,7 +508,7 @@ export function travelFunctions(
       const [latest] = await readProcessTransitions(db, graph.model, graph.owner, target, graph.client, { latestFor: input.booking.id });
       if (latest?.sequence !== log.properties.sequence)
         throw new Conflict('The original confirmed cancellation no longer applies to this trip');
-      const plan = await one(graph, trip.ref, 'plan');
+      await one(graph, trip.ref, 'plan');
       const scheduleId = typeof trip.properties.scheduleId === 'string' ? trip.properties.scheduleId : undefined;
       const effect = scheduleId ? await effects.inspect(graph.owner, scheduleId, graph.client) : null;
       let [order] = await graph.follow(trip.ref, 'order');
@@ -527,14 +532,13 @@ export function travelFunctions(
         suspendedScheduleId = scheduleId;
       }
       if (requiresAuthorization && orderState === 'not_submitted') {
-        const previous = objectRefSchema.safeParse(trip.properties.pendingHotelDependencyReview);
-        if (previous.success) {
-          const older = await graph.read(previous.data);
+        const { items: priorReviews } = await graph.readCompleteRelationship(trip.ref, 'hotelDependencyReviews');
+        for (const older of priorReviews) {
           if (older.properties.authorizationState === 'awaiting_authorization')
             await graph.edit(older.ref, older.revision, { authorizationState: 'superseded' });
         }
         await graph.edit(trip.ref, trip.revision, {
-          state: 'proposed', permit: null, scheduleId: null, nextCheckAt: null, pendingHotelDependencyReview: ref,
+          state: 'proposed', permit: null, scheduleId: null, nextCheckAt: null,
         });
       }
       await graph.create(ref, {
@@ -548,11 +552,9 @@ export function travelFunctions(
         ...(suspendedScheduleId ? { suspendedScheduleId } : {}),
       });
       const links: LinkData[] = [
-        { type: 'TripHotelReviewPlan', from: ref, to: plan.ref },
         { type: 'TripHotelReviewTrip', from: ref, to: trip.ref },
         { type: 'TripHotelReviewBooking', from: ref, to: input.booking },
       ];
-      if (order) links.push({ type: 'TripHotelReviewOrder', from: ref, to: order.ref });
       await graph.linkBatch(links);
     });
   });
@@ -686,11 +688,15 @@ export function travelFunctions(
     const trip = await context.objects.read(ref),
       permit = permitSchema.parse(trip.properties.permit),
       call = execution.task.input.scheduledAction;
+    const hotelLinks = context.objects.model.links.has(hotelDependencyLink)
+      ? await readComplete(context.objects, ref, 'hotelBooking')
+      : { items: [], complete: true };
     if (
       ref.type !== 'EventTrip' ||
       trip.properties.state !== 'authorized' ||
       trip.properties.scheduleId !== call.scheduleId ||
-      (trip.properties.hotelBooking !== undefined) !== (call.action === executeHotelDependentTrip)
+      !hotelLinks.complete ||
+      (hotelLinks.items.length > 0) !== (call.action === executeHotelDependentTrip)
     )
       throw new Conflict('Trip authorization is unavailable');
     const source = await resolve(context.principal.owner);
