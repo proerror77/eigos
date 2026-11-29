@@ -49,6 +49,11 @@ export const diningReservationCancelInput = diningReservationRef.extend({
   reason: cancelCommitmentInput.shape.reason,
 });
 export const diningSyntheticReceipt = observedReceipt.extend({ evidence: z.literal('synthetic') });
+export const diningReservationLegacyData = z.strictObject({
+  id: digest, name: venueName, terms: diningReservationTerms,
+  environment: z.literal('synthetic'), channel: z.enum(['web', 'miniprogram']), binding: digest,
+  state: z.enum(['prepared', 'unknown', 'confirmed']), receipt: diningBookingReceipt.nullable(),
+});
 export const diningReservationData = z.strictObject({
   id: digest, name: venueName, terms: diningReservationTerms,
   restaurant: venueName, city: venueName, branch: venueName.optional(),
@@ -105,6 +110,48 @@ const edits = [
 
 const identity = (names: readonly string[]) => Object.fromEntries(names.map(name => [name, name]));
 
+export const submitDiningTestReservationV2Definition: OntologyDocument['functionTypes'][number] & { version: string } = {
+  apiName: 'submitDiningTestReservation',
+  version: '2.0.0',
+  description: 'Submit a prepared synthetic reservation through its recorded channel with approval and contact. Look up its original reference if the response is lost.',
+  parameters: json(diningReservationConfirmInput),
+  returns: json(objectRefSchema),
+  edits: true,
+  typeClasses: [sandboxAgentCapability],
+  dependencies: { objectTypes: [diningReservationType] },
+};
+
+export const readDiningReservationV2Definition: OntologyDocument['functionTypes'][number] & { version: string } = {
+  apiName: 'readDiningReservation',
+  version: '2.0.0',
+  typeClasses: [sandboxAgentCapability],
+  parameters: json(diningReservationRef),
+  dependencies: { objectTypes: [diningReservationType] },
+  returns: json(diningReservationData.omit({ binding: true })),
+  description: 'Read this reservation’s recorded state, exact terms and verified merchant receipt.',
+};
+
+/** Historical v50 unversioned dining reservation Function contracts preserved for seamless release upgrades. */
+export const diningReservationLegacyFunctionTypes: OntologyDocument['functionTypes'] = [
+  {
+    apiName: 'submitDiningTestReservation',
+    description: 'Submit a prepared synthetic reservation through its recorded channel. Look up its original reference if the response is lost.',
+    parameters: json(diningReservationRef),
+    returns: json(objectRefSchema),
+    edits: true,
+    typeClasses: [sandboxAgentCapability],
+    dependencies: { objectTypes: [diningReservationType] },
+  },
+  {
+    apiName: 'readDiningReservation',
+    typeClasses: [sandboxAgentCapability],
+    parameters: json(diningReservationRef),
+    dependencies: { objectTypes: [diningReservationType] },
+    returns: json(diningReservationLegacyData.omit({ binding: true })),
+    description: 'Read this reservation’s recorded state, exact terms and verified merchant receipt.',
+  },
+];
+
 export const diningReservations: Pick<OntologyDocument, 'objectTypes' | 'functionTypes' | 'actionTypes'> = {
   objectTypes: [{
     apiName: diningReservationType, typeClasses: [sandboxAgentCapability], displayName: '餐厅订位', primaryKey: 'id', titleProperty: 'name',
@@ -136,17 +183,16 @@ export const diningReservations: Pick<OntologyDocument, 'objectTypes' | 'functio
       returns: json(diningMiniProgramAvailability), dependencies: {},
       description: 'Ask the original PA to read available table times in the configured official WeChat mini program for the exact restaurant branch, local date and number of guests.',
     },
-    ...edits.map(action => ({
-      apiName: action.function, description: action.description, parameters: action.parameters, returns: json(objectRefSchema),
-      ...(action.apiName === 'PrepareDiningMiniProgramTestReservation' ? { source: diningMiniProgramSource } :
-        action.apiName === 'PrepareDiningTestReservation' ? { source: diningWebSource } : {}),
-      edits: true, typeClasses: [sandboxAgentCapability], dependencies: { objectTypes: [diningReservationType] },
-    })),
-    {
-      apiName: 'readDiningReservation', typeClasses: [sandboxAgentCapability], parameters: json(diningReservationRef), dependencies: { objectTypes: [diningReservationType] },
-      returns: json(diningReservationData.omit({ binding: true })),
-      description: 'Read this reservation’s recorded state, exact terms and verified merchant receipt.',
-    },
+    ...edits
+      .filter(action => action.apiName !== 'SubmitDiningTestReservation')
+      .map(action => ({
+        apiName: action.function, description: action.description, parameters: action.parameters, returns: json(objectRefSchema),
+        ...(action.apiName === 'PrepareDiningMiniProgramTestReservation' ? { source: diningMiniProgramSource } :
+          action.apiName === 'PrepareDiningTestReservation' ? { source: diningWebSource } : {}),
+        edits: true, typeClasses: [sandboxAgentCapability], dependencies: { objectTypes: [diningReservationType] },
+      })),
+    submitDiningTestReservationV2Definition,
+    readDiningReservationV2Definition,
   ],
   actionTypes: edits,
 };

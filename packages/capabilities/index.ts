@@ -13,7 +13,8 @@ import { registerDocumentFunction } from '../ontology/documents.js';
 import { registerSchedulePlanDocument } from './documents.js';
 import { dianpingFunctions } from './dining/dianping.js';
 import { diningResearch } from './dining/research.js';
-import { diningReservationFunctions } from './dining/reservations.js';
+import { diningReservationFunctions, diningReservationV2Versions } from './dining/reservations.js';
+import { diningReservationLegacyFunctionTypes } from '../ontology/dining-reservations.js';
 import { merchantAgentFunctions } from './merchant-agents.js';
 import { configuredFlightradar24 } from './flight/flightradar24.js';
 import { fliggyHotelFunctions } from './fliggy/hotel-booking.js';
@@ -177,7 +178,10 @@ export function createCapabilities(
   ]);
   const didi = didiCapabilities(db, source, () => sources, getFunctions);
   const scenarioDecisions = db.sandboxEnabled ? transferDecisionSupport(db) : undefined;
-  const capabilities = assembleRuntime(db, new Ontology(businessDefinition).resolvedDocument.functionTypes,
+  const capabilities = assembleRuntime(db, [
+      ...new Ontology(businessDefinition).resolvedDocument.functionTypes,
+      ...diningReservationLegacyFunctionTypes,
+    ],
     new Map([...handlers, ...didi.handlers]),
     new Map([
       ...didi.projections,
@@ -185,7 +189,7 @@ export function createCapabilities(
       [transferObservationSource, transferObservationProjection],
       [itineraryDecisionObservationSource, itineraryDecisionObservationProjection],
     ]),
-    { functions: [localEmbeddingVersion, ...(extensions.functions ?? [])],
+    { functions: [localEmbeddingVersion, ...diningReservationV2Versions(db, connections.diningWeb, connections.diningMiniProgram), ...(extensions.functions ?? [])],
       effects: new Map([...(extensions.effects ?? []), ...notifications.handlers]), sources: extensions.sources,
       componentSources: extensions.componentSources, componentModels: extensions.componentModels, scenarioDecisions },
     notifications.committed);

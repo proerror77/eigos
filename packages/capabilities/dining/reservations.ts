@@ -5,12 +5,14 @@ import {
   diningBookingReceipt, diningMiniProgramCapabilities, diningMiniProgramSource, diningMiniProgramTerms,
   diningMiniProgramTestAttempt, diningMiniProgramTestLookup, diningMiniProgramTestRequest,
   diningReservationCancelInput, diningReservationConfirmInput,
-  diningReservationData, diningReservationRef, diningReservationType, diningWebQuery, diningWebSource, diningWebTerms,
+  diningReservationData, diningReservationLegacyData, diningReservationRef, diningReservationType,
+  diningWebQuery, diningWebSource, diningWebTerms,
+  readDiningReservationV2Definition, submitDiningTestReservationV2Definition,
 } from '../../ontology/dining-reservations.js';
 import { canonicalTermsDigest } from '../../ontology/network-federation.js';
 import type { Database, Sql } from '../../runtime/database.js';
 import { ExternalOperations, UnknownExternalOperation } from '../../runtime/external-operations.js';
-import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
+import type { FunctionContext, FunctionHandler, VersionedFunction } from '../../runtime/functions.js';
 import { Metadata } from '../../runtime/metadata.js';
 import { Objects } from '../../runtime/objects.js';
 import { diningSandbox, diningSandboxOrigin } from './sandbox.js';
@@ -47,7 +49,7 @@ function match(terms: { restaurant: string; city: string }, binding: z.infer<typ
   return normalize(terms.restaurant) === normalize(binding.restaurant) && normalize(terms.city) === normalize(binding.city);
 }
 
-export function diningReservationFunctions(db: Database, path?: string, miniPath?: string): ReadonlyMap<string, FunctionHandler> {
+function createDiningReservationCore(db: Database, path?: string, miniPath?: string) {
   const effects = new ExternalOperations(db);
   async function resolve(owner: string) {
     if (!path) return;
@@ -66,24 +68,30 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
     channel === 'miniprogram' ? resolveDiningMiniProgram(miniPath, owner) : resolve(owner);
   const sourceFor = (channel: 'web' | 'miniprogram') => channel === 'miniprogram' ? diningMiniProgramSource : diningWebSource;
 
-  async function update(raw: Record<string, unknown>, context: FunctionContext, submit: boolean) {
+  async function update(raw: Record<string, unknown>, context: FunctionContext, submit: boolean, legacy = false) {
     if (!context.edit || !context.assertDispatch || context.objects.model.scenario)
       throw new Conflict('Apply a formal test reservation Action');
-    const parsedInput = submit ? diningReservationConfirmInput.parse(raw) : diningReservationRef.parse(raw);
+    const parsedInput = submit && !legacy ? diningReservationConfirmInput.parse(raw) : diningReservationRef.parse(raw);
     const { reservation } = parsedInput, owner = context.principal.owner;
     if (reservation.type !== diningReservationType) throw new Conflict('Reference the original reservation');
-    const read = async (objects: Pick<Objects, 'read'>) => diningReservationData.parse((await objects.read(reservation)).properties);
+    const read = async (objects: Pick<Objects, 'read'>) => {
+      const props = (await objects.read(reservation)).properties;
+      return legacy ? diningReservationLegacyData.parse(props) : diningReservationData.parse(props);
+    };
     const record = await read(context.objects), binding = await resolveChannel(owner, record.channel);
-    if (record.state === 'canceled') throw new Conflict('Canceled dining reservations cannot be submitted or refreshed');
-    if (canonicalTermsDigest(record.terms) !== record.termsDigest) {
-      throw new Conflict('Stored dining reservation termsDigest does not match terms');
-    }
-    if (submit) {
-      const { approval } = parsedInput as z.infer<typeof diningReservationConfirmInput>;
-      if (approval.termsDigest !== record.termsDigest) {
-        throw new Conflict('Approval termsDigest does not match the prepared dining reservation terms');
+    if (!legacy) {
+      const v2Record = record as z.infer<typeof diningReservationData>;
+      if (v2Record.state === 'canceled') throw new Conflict('Canceled dining reservations cannot be submitted or refreshed');
+      if (canonicalTermsDigest(v2Record.terms) !== v2Record.termsDigest) {
+        throw new Conflict('Stored dining reservation termsDigest does not match terms');
       }
-      assertFreshApproval(approval.approvedAt);
+      if (submit) {
+        const { approval } = parsedInput as z.infer<typeof diningReservationConfirmInput>;
+        if (approval.termsDigest !== v2Record.termsDigest) {
+          throw new Conflict('Approval termsDigest does not match the prepared dining reservation terms');
+        }
+        assertFreshApproval(approval.approvedAt);
+      }
     }
     context.objects.access.source(context.objects.model, sourceFor(record.channel));
     if (!binding || record.binding !== binding.identity || !match(record.terms, binding))
@@ -170,7 +178,19 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
     }
 
     return context.edit(reservation, async graph => {
-      const latest = await graph.read(reservation), current = diningReservationData.parse(latest.properties);
+      const latest = await graph.read(reservation);
+      if (legacy) {
+        const current = diningReservationLegacyData.parse(latest.properties);
+        if (current.binding !== record.binding || digest(current.terms) !== digest(record.terms))
+          throw new Conflict('The original reservation terms changed');
+        if (current.state === 'confirmed' || (!receipt && current.state === 'unknown')) return;
+        await graph.edit(reservation, latest.revision, {
+          state: receipt ? 'confirmed' : 'unknown',
+          receipt: receipt ?? null,
+        });
+        return;
+      }
+      const current = diningReservationData.parse(latest.properties);
       if (current.binding !== record.binding || digest(current.terms) !== digest(record.terms))
         throw new Conflict('The original reservation terms changed');
       if (current.state === 'confirmed' || current.state === 'canceled' || (!receipt && current.state === 'unknown')) return;
@@ -258,35 +278,70 @@ export function diningReservationFunctions(db: Database, path?: string, miniPath
       }));
     });
   };
-  return new Map<string, FunctionHandler>([
-    ['readDiningWebAvailability', async (raw, context) => {
-      const query = diningWebQuery.parse(raw), binding = await resolve(context.principal.owner);
-      if (!binding?.officialPage || !match(query, binding)) return { status: 'unavailable', reason: 'venue-not-connected' };
-      const today = dayIn(binding.timeZone);
-      const days = (Date.parse(query.date) - Date.parse(today)) / 86400000;
-      if (days < 0 || days > 60) return { status: 'unavailable', reason: 'date-out-of-range' };
-      try {
-        const observed = await checkPublicDiningPage(binding.officialPage, binding.timeZone, query, context.signal);
-        await binding.assertCurrent();
-        return { ...query, ...observed, status: 'observed', evidence: 'live', timeZone: binding.timeZone, observedAt: new Date().toISOString() };
-      } catch {
-        context.signal.throwIfAborted();
-        return { status: 'unavailable', reason: 'page-unavailable' };
-      }
-    }],
-    ['readDiningMiniProgramAvailability', (raw, context) => readDiningMiniProgramAvailability(miniPath, raw, context)],
-    ['prepareDiningTestReservation', prepare('web')],
-    ['prepareDiningMiniProgramTestReservation', prepare('miniprogram')],
-    ['submitDiningTestReservation', (raw, context) => update(raw, context, true)],
-    ['cancelDiningTestReservation', (raw, context) => cancel(raw, context)],
-    ['refreshDiningTestReservation', (raw, context) => update(raw, context, false)],
-    ['readDiningReservation', async (raw, context) => {
-      const { reservation } = diningReservationRef.parse(raw);
-      if (reservation.type !== diningReservationType) throw new Conflict('Reference a dining reservation');
-      const { binding: _binding, ...record } = diningReservationData.parse((await context.objects.read(reservation)).properties);
-      return record;
-    }],
-  ]);
+
+  const readV2: FunctionHandler = async (raw, context) => {
+    const { reservation } = diningReservationRef.parse(raw);
+    if (reservation.type !== diningReservationType) throw new Conflict('Reference a dining reservation');
+    const { binding: _binding, ...record } = diningReservationData.parse((await context.objects.read(reservation)).properties);
+    return record;
+  };
+
+  const readLegacy: FunctionHandler = async (raw, context) => {
+    const { reservation } = diningReservationRef.parse(raw);
+    if (reservation.type !== diningReservationType) throw new Conflict('Reference a dining reservation');
+    const { binding: _binding, ...record } = diningReservationLegacyData.parse((await context.objects.read(reservation)).properties);
+    return record;
+  };
+
+  return {
+    functions: new Map<string, FunctionHandler>([
+      ['readDiningWebAvailability', async (raw, context) => {
+        const query = diningWebQuery.parse(raw), binding = await resolve(context.principal.owner);
+        if (!binding?.officialPage || !match(query, binding)) return { status: 'unavailable', reason: 'venue-not-connected' };
+        const today = dayIn(binding.timeZone);
+        const days = (Date.parse(query.date) - Date.parse(today)) / 86400000;
+        if (days < 0 || days > 60) return { status: 'unavailable', reason: 'date-out-of-range' };
+        try {
+          const observed = await checkPublicDiningPage(binding.officialPage, binding.timeZone, query, context.signal);
+          await binding.assertCurrent();
+          return { ...query, ...observed, status: 'observed', evidence: 'live', timeZone: binding.timeZone, observedAt: new Date().toISOString() };
+        } catch {
+          context.signal.throwIfAborted();
+          return { status: 'unavailable', reason: 'page-unavailable' };
+        }
+      }],
+      ['readDiningMiniProgramAvailability', (raw, context) => readDiningMiniProgramAvailability(miniPath, raw, context)],
+      ['prepareDiningTestReservation', prepare('web')],
+      ['prepareDiningMiniProgramTestReservation', prepare('miniprogram')],
+      ['submitDiningTestReservation', (raw, context) => update(raw, context, true, true)],
+      ['cancelDiningTestReservation', (raw, context) => cancel(raw, context)],
+      ['refreshDiningTestReservation', (raw, context) => update(raw, context, false)],
+      ['readDiningReservation', readLegacy],
+    ]),
+    v2Submit: ((raw, context) => update(raw, context, true, false)) as FunctionHandler,
+    v2Read: readV2,
+  };
+}
+
+export function diningReservationFunctions(db: Database, path?: string, miniPath?: string): ReadonlyMap<string, FunctionHandler> {
+  return createDiningReservationCore(db, path, miniPath).functions;
+}
+
+/** Versioned v2.0.0 NetTableReservation dining handlers (coexists with historical v50 unversioned contracts). */
+export function diningReservationV2Versions(db: Database, path?: string, miniPath?: string): VersionedFunction[] {
+  const core = createDiningReservationCore(db, path, miniPath);
+  return [
+    {
+      definition: submitDiningTestReservationV2Definition,
+      implementationId: 'eigos.dining.submitDiningTestReservation@2.0.0',
+      handler: core.v2Submit,
+    },
+    {
+      definition: readDiningReservationV2Definition,
+      implementationId: 'eigos.dining.readDiningReservation@2.0.0',
+      handler: core.v2Read,
+    },
+  ];
 }
 
 /**
