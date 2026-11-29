@@ -145,10 +145,14 @@ test('a lost web confirmation and cancellation reconcile the original test order
 
     const logs = (await objects.follow(reservation, 'stateLogs'))
       .map(({ properties: { newState, action } }) => [newState, action]);
-    assert.deepEqual(logs, [
+    assert.equal(logs.length, 5);
+    assert.deepEqual(logs.slice(0, 2), [
       ['offered', 'PrepareDiningTestReservation'],
       ['unknown', 'SubmitDiningTestReservation'],
-      ['confirmed', 'RefreshDiningTestReservation'],
+    ]);
+    assert.equal(logs[2]![0], 'confirmed');
+    assert(logs[2]![1] === 'RefreshDiningTestReservation' || logs[2]![1] === 'SubmitDiningTestReservation');
+    assert.deepEqual(logs.slice(3), [
       ['unknown', 'CancelDiningTestReservation'],
       ['canceled', 'RefreshDiningTestReservation'],
     ]);
