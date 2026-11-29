@@ -1,16 +1,25 @@
 import { z } from 'zod';
-import { json, time } from './service-contracts.js';
+import {
+  cents,
+  defineLink,
+  defineObject,
+  isoTimestamp as time,
+  jsonSchema as json,
+  positiveInt,
+  sha256Digest,
+  trimmedText,
+} from './primitives.js';
 import { coordinates, requestLocationForService, serviceLocation } from './location.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 
-const id = z.number().int().positive().safe();
-const text = z.string().trim().min(1).max(300);
-const minor = z.number().int().nonnegative().safe();
+const id = positiveInt;
+const text = trimmedText(300);
+const minor = cents;
 export const luckinSource = 'Luckin';
 export const pickupOrderType = 'LuckinPickupOrder';
 export const luckinShopType = 'LuckinShop';
 export const luckinPickupShopLink = 'LuckinPickupShop';
-export const proofHash = z.string().regex(/^[a-f0-9]{64}$/);
+export const proofHash = sha256Digest;
 export const luckinOrderId = z.string().regex(/^[0-9]{1,30}$/);
 export const luckinShop = z.strictObject({
   shopId: id, name: text, address: text, ...coordinates,
@@ -98,8 +107,6 @@ const orderShape = {
   merchantOrderId: luckinOrderId.nullable(), evidence: z.literal('pa_reported'),
 };
 export const pickupOrder = z.strictObject(orderShape);
-const properties = Object.fromEntries(Object.entries(orderShape).map(([name, schema]) =>
-  [name, { description: name, required: true, schema: json(schema) }]));
 const definitions = [
   { action: 'PreviewLuckinPickup', fn: 'previewLuckinPickup', parameters: json(pickupInput), objectParameters: {},
     description: 'After the PA confirms the Luckin pickup store and SKUs with quantities, record the official preview. To place an order, use apply_action to prepare the preview and then SubmitLuckinPickup on the same task.' },
@@ -110,18 +117,22 @@ const definitions = [
 ];
 
 export const luckinDefinition: Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes'> = {
-  objectTypes: [{ apiName: pickupOrderType, displayName: '瑞幸到店自取订单',
-    description: 'Supplier-backed Luckin preview, precise approved terms and, after PA confirmation, the original merchant order ID.',
-    primaryKey: 'id', titleProperty: 'name', properties, interfaces: {} },
-  { apiName: luckinShopType, displayName: '瑞幸门店', description: 'A Luckin store observed in a verified pickup quote.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {},
-    properties: Object.fromEntries(Object.entries({ id: proofHash, ...luckinShop.shape, observedAt: time }).map(([name, schema]) =>
-      [name, { description: name, schema: json(schema), required: !schema.isOptional() }])) }],
-  linkTypes: [{
+  objectTypes: [
+    defineObject({
+      apiName: pickupOrderType, displayName: '瑞幸到店自取订单',
+      description: 'Supplier-backed Luckin preview, precise approved terms and, after PA confirmation, the original merchant order ID.',
+      shape: orderShape,
+    }),
+    defineObject({
+      apiName: luckinShopType, displayName: '瑞幸门店', description: 'A Luckin store observed in a verified pickup quote.',
+      shape: { id: proofHash, ...luckinShop.shape, observedAt: time },
+    }),
+  ],
+  linkTypes: [defineLink({
     apiName: luckinPickupShopLink, description: 'The store that issued this pickup quote.',
     from: { type: pickupOrderType, name: 'shop', cardinality: 'one' },
     to: { type: luckinShopType, name: 'pickupOrders', cardinality: 'many' },
-  }],
+  })],
   functionTypes: [
     ...Object.entries(luckinReads).map(([apiName, operation]) => ({
       apiName, source: luckinSource, parameters: json(operation.input),

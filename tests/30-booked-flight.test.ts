@@ -228,7 +228,7 @@ test('authorized two-week booking interest follows the confirmed ticket, samples
             link: 'itineraryWatches',
             process: 'FlightWatchStateLog',
             complete: ['completed'],
-            stop: ['ended', 'cancelled'],
+            stop: ['ended', 'canceled'],
           },
         },
       ],

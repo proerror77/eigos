@@ -24,11 +24,13 @@ async function readReceipt(page: Page, terms: DiningTerms, reference: string, ve
     time: element.getAttribute('data-time'),
     partySize: Number(element.getAttribute('data-party-size')),
     ...(element.hasAttribute('data-branch') ? { branch: element.getAttribute('data-branch') } : {}),
+    ...(element.hasAttribute('data-seating') ? { seating: element.getAttribute('data-seating') } : {}),
+    status: element.getAttribute('data-status') ?? 'confirmed',
   }));
   const receipt = diningBookingReceipt.parse({
     ...details, verifiedBy, observedAt: new Date().toISOString(), evidence: 'synthetic',
   });
-  const { bookingId: _bookingId, reference: actual, verifiedBy: _verifiedBy, observedAt: _observedAt,
+  const { bookingId: _bookingId, reference: actual, status: _status, verifiedBy: _verifiedBy, observedAt: _observedAt,
     evidence: _evidence, ...actualTerms } = receipt;
   if (actual !== reference || digest(actualTerms) !== digest(terms)) {
     throw new Conflict('The test merchant returned a different reservation');
@@ -38,7 +40,12 @@ async function readReceipt(page: Page, terms: DiningTerms, reference: string, ve
 
 export function diningSandbox(raw: string, timeZone: string) {
   const origin = diningSandboxOrigin.parse(raw);
-  const browse = <T>(path: string, signal: AbortSignal, usePage: (page: Page, admit: (fields: Record<string, string>) => void) => Promise<T>) =>
+  const browse = <T>(
+    path: string,
+    signal: AbortSignal,
+    usePage: (page: Page, admit: (fields: Record<string, string>) => void) => Promise<T>,
+    allowPost = false,
+  ) =>
     withDiningPage(timeZone, signal, async (page, context) => {
       let authorizedFields: Record<string, string> | undefined, sent = false;
       const target = origin + path;
@@ -46,7 +53,7 @@ export function diningSandbox(raw: string, timeZone: string) {
         const request = route.request(), method = request.method();
         if (request.url() !== target || !request.isNavigationRequest()) return route.abort();
         if (method !== 'GET') {
-          if (method !== 'POST' || path !== reservePath || !authorizedFields || sent) return route.abort();
+          if (method !== 'POST' || !allowPost || !authorizedFields || sent) return route.abort();
           const body = new URLSearchParams(request.postData() ?? '');
           const expected = Object.entries(authorizedFields);
           if (body.size !== expected.length || expected.some(([key, value]) => body.get(key) !== value)) return route.abort();
@@ -75,7 +82,11 @@ export function diningSandbox(raw: string, timeZone: string) {
         const response = await page.goto(origin + reservePath, { waitUntil: 'domcontentloaded' });
         if (!response?.ok()) throw new Conflict('The test merchant form is unavailable');
         const form = page.locator('form[data-eigos-dining="synthetic"][method="post"][action="/reserve"]');
-        const fields = Object.fromEntries(Object.entries({ ...terms, reference }).map(([key, value]) => [key, String(value)]));
+        const fields = Object.fromEntries(
+          Object.entries({ ...terms, reference })
+            .filter(([, value]) => value !== undefined)
+            .map(([key, value]) => [key, String(value)]),
+        );
         for (const [name, value] of Object.entries(fields)) {
           await form.locator(`input[name="${name}"]`).fill(value);
         }
@@ -85,17 +96,54 @@ export function diningSandbox(raw: string, timeZone: string) {
           signal.throwIfAborted();
           admit(fields);
           await button.click();
-          return readReceipt(page, terms, reference, 'confirmation-page');
+          const receipt = await readReceipt(page, terms, reference, 'confirmation-page');
+          if ((receipt.status ?? 'confirmed') !== 'confirmed') {
+            throw new Conflict('The test merchant did not confirm the reservation');
+          }
+          return receipt;
         });
-      });
+      }, true);
     },
-    async lookup(terms: DiningTerms, reference: string, signal: AbortSignal) {
+    async cancel(
+      terms: DiningTerms,
+      reference: string,
+      reason: string,
+      signal: AbortSignal,
+      dispatch: (submitForm: () => Promise<Receipt>) => Promise<Receipt>,
+    ) {
+      const refId = diningBookingReceipt.shape.reference.parse(reference);
+      const path = `/reservations/${refId}/cancel`;
+      return browse(path, signal, async (page, admit) => {
+        const response = await page.goto(origin + path, { waitUntil: 'domcontentloaded' });
+        if (!response?.ok()) throw new Conflict('The test merchant cancellation form is unavailable');
+        const form = page.locator(`form[data-eigos-dining-cancel="synthetic"][method="post"][action="${path}"]`);
+        const fields = { reference: refId, reason };
+        for (const [name, value] of Object.entries(fields)) {
+          await form.locator(`input[name="${name}"]`).fill(value);
+        }
+        const button = form.getByRole('button', { name: 'Cancel test reservation', exact: true });
+        await button.click({ trial: true });
+        return dispatch(async () => {
+          signal.throwIfAborted();
+          admit(fields);
+          await button.click();
+          const receipt = await readReceipt(page, terms, refId, 'confirmation-page');
+          if (receipt.status !== 'canceled') {
+            throw new Conflict('The test merchant did not confirm cancellation');
+          }
+          return receipt;
+        });
+      }, true);
+    },
+    async lookup(terms: DiningTerms, reference: string, signal: AbortSignal, expectedStatus?: 'confirmed' | 'canceled') {
       const path = `/reservations/${diningBookingReceipt.shape.reference.parse(reference)}`;
       return browse(path, signal, async page => {
         const response = await page.goto(origin + path, { waitUntil: 'domcontentloaded' });
         if (response?.status() === 404) return undefined;
         if (!response?.ok()) throw new Conflict('The original test reservation could not be read');
-        return readReceipt(page, terms, reference, 'original-order-lookup');
+        const receipt = await readReceipt(page, terms, reference, 'original-order-lookup');
+        if (expectedStatus && (receipt.status ?? 'confirmed') !== expectedStatus) return undefined;
+        return receipt;
       });
     },
   };

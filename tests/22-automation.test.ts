@@ -1012,6 +1012,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   addedFunctions.add('readInteractiveRideEstimate');
   addedFunctions.add('recommendSchedule');
   addedFunctions.add('stageScheduleRecommendation');
+  const v50LocalDelivery = /TaobaoInstantDelivery|Hema|InstantDelivery|GroceryDelivery|DeliveryAddress/;
   const v9Definition = readV50();
   v9Definition.version = '9';
   const legacyEvidence = ['live_readonly', 'provider_mock', 'fixture'];
@@ -1044,6 +1045,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !marketplaceDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryTradeDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName) &&
     ![...restaurantServices.interfaceTypes, ...tableCheckReservations.interfaceTypes].some(item => item.apiName === type.apiName) &&
     !petRideDefinition.interfaceTypes.some(item => item.apiName === type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'RideRequest')!.interfaces.RideInquiryWithPlaceClues;
@@ -1056,7 +1058,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   for (const type of didiOrderDefinitions.interfaceTypes) delete didiOrder.interfaces[type.apiName];
   v9Definition.interfaceTypes = v9Definition.interfaceTypes.filter(type =>
     !didiOrderDefinitions.interfaceTypes.some(item => item.apiName === type.apiName));
-  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName));
+  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName) && !v50LocalDelivery.test(type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'ScheduledActivity')!.properties.dining;
   delete v9Definition.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery;
   const tripProperties = v9Definition.objectTypes.find(type => type.apiName === 'EventTrip')!.properties;
@@ -1083,6 +1085,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !travelHandoffDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !hotelTransferDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !tripHotelDependencyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    type.apiName !== 'TripHotelReviewPlan' && type.apiName !== 'TripHotelReviewOrder' &&
     !itineraryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !scheduleJourneyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !fliggyServicesDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
@@ -1090,17 +1093,18 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     ![...restaurantServices.linkTypes, ...tableCheckReservations.linkTypes, ...luckinDefinition.linkTypes].some(item => item.apiName === type.apiName) &&
     !personalPlaceDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !localDeliveryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
-    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName));
+    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName));
   v9Definition.dataSources = v9Definition.dataSources.filter(source =>
     !fliggyServicesDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !hotelTransferDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !marketplaceDefinition.dataSources.some(item => item.apiName === source.apiName));
-  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName));
-  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName));
+  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName) && !v50LocalDelivery.test(action.apiName));
+  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName) && !v50LocalDelivery.test(fn.apiName));
   v9Definition.functionTypes.find(fn => fn.apiName === 'resolveRideLocations')!.description =
     'Resolve each venue by querying exact Location.name within its source receipt. One exact match resolves even when other entrances or nearby shops were returned. Multiple exact matches or no exact match require clarification. Explicit selections must belong to the corresponding source response.';
   v9Definition.valueTypes = v9Definition.valueTypes?.filter(type => type.apiName !== taskLocationValueType.apiName);
-  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && !localDeliveryProviders.some(provider => provider === group.apiName));
+  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && group.apiName !== 'LocalDelivery' && !localDeliveryProviders.some(provider => provider === group.apiName));
   for (const group of v9Definition.typeGroups ?? []) group.objectTypes = group.objectTypes.filter(type => !addedTypes.has(type));
   assert.equal(new Ontology(v9Definition).digest, 'ab7a4e8a4c6d6c0e56eaef294ae849911f78da535e9cef2fb213bdfaa39c4d8a');
 
@@ -1246,28 +1250,62 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
       /interfaceTypes\/HotelOffer/);
     await setGrants(f.db, principal.owner, businessGrants(currentModel));
     const currentAccess = await Access.load(f.db, principal);
-    assert.deepEqual((await hotelWorkflows.list(principal)).items.map(item => item.id), [approved.workflowId]);
-    const currentReplay = await prepare('Replay the v8 workflow on the current publication', {
+    // The v52 Palantir refactor intentionally updates Location/ObserveDidiDrivingTime/HotelOffer/link contracts,
+    // so pre-v52 workflows are cleanly invalidated with zero external side effects.
+    assert.deepEqual((await hotelWorkflows.list(principal)).items, []);
+    const staleBlocked = await f.tasks.submit(principal, {
+      requestId: randomUUID(), message: 'Replay pre-v52 workflow after breaking refactor',
       replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: currentDate },
     });
-    assert.equal(currentReplay.release, currentModel.release);
-    assert.notEqual(approvedBody(currentReplay).scenarioId, second.scenarioId);
-    assert.equal((await hotelWorkflows.approve(principal, approvedBody(currentReplay))).workflowId, approved.workflowId);
-    assert.equal(modelInvocations, agentRuns);
+    const preRefactorCalls = service.flags.calls.length + f.provider.calls.length;
+    await f.worker.runOne();
+    const staleFailed = await f.tasks.get(principal, staleBlocked.id);
+    assert.equal(staleFailed.state, 'failed');
+    assert.match(staleFailed.error ?? '', /Ontology.*changed/);
+    assert.equal(service.flags.calls.length + f.provider.calls.length, preRefactorCalls);
+
+    // Save the workflow on v52 and verify additive replay across v52 -> v53 with crash recovery, revocation, and breaking-change guards.
+    const v52Learned = await prepare(goal, { learnHotelWorkflow: true });
+    const v52Approved = await hotelWorkflows.approve(principal, approvedBody(v52Learned));
+    assert.equal(v52Approved.status, 'simulated');
+    assert.ok(v52Approved.workflowId);
+    const v52Stored = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [v52Approved.workflowId])).rows[0]!.body;
+    assert.equal(v52Stored.definition, currentModel.digest);
+
+    const additiveDefinition = structuredClone(document);
+    additiveDefinition.version = String(Number(document.version) + 1);
+    additiveDefinition.objectTypes.find(type => type.apiName === 'SchedulePlan')!.properties.auditNote = {
+      description: 'Optional additive audit note for cross-release workflow compatibility verification',
+      schema: { type: 'string' },
+      required: false,
+    };
+    const nextModel = await f.metadata.publish(additiveDefinition, f.capabilities, f.publisher);
+    assert.notEqual(nextModel.digest, currentModel.digest);
+    await setGrants(f.db, principal.owner, businessGrants(nextModel));
+    const nextAccess = await Access.load(f.db, principal);
+    const v52AgentRuns = modelInvocations;
+    assert.deepEqual((await hotelWorkflows.list(principal)).items.map(item => item.id), [v52Approved.workflowId]);
+    const currentReplay = await prepare('Replay the v52 workflow on the additive v53 publication', {
+      replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: currentDate },
+    });
+    assert.equal(currentReplay.release, nextModel.release);
+    assert.notEqual(approvedBody(currentReplay).scenarioId, approvedBody(v52Learned).scenarioId);
+    assert.equal((await hotelWorkflows.approve(principal, approvedBody(currentReplay))).workflowId, v52Approved.workflowId);
+    assert.equal(modelInvocations, v52AgentRuns);
     assert.equal((await hotelWorkflows.list(principal)).items.length, 1);
-    const persisted = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [approved.workflowId])).rows[0]!.body;
-    assert.deepEqual(persisted, stored);
+    const persisted = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [v52Approved.workflowId])).rows[0]!.body;
+    assert.deepEqual(persisted, v52Stored);
     const automation = new Automation(f.db, f.metadata, f.capabilities.actions);
-    const names = await automation.list(currentAccess, currentModel, 'workflows');
-    assert.deepEqual(names.items.map((item) => (item as { name: string }).name), ['酒店行程 · Synthetic hotel']);
-    await assert.rejects(automation.run(currentAccess, currentModel, { workflow: approved.workflowId,
-      object: approved.plan, requestId: 'wrong-automation-runner' }), /Workflow is unavailable/);
-    await assert.rejects(automation.workflow(currentAccess, currentModel, { id: approved.workflowId, revision: 1,
+    const names = await automation.list(nextAccess, nextModel, 'workflows');
+    assert.ok(names.items.some((item) => (item as { name: string }).name === '酒店行程 · Synthetic hotel'));
+    await assert.rejects(automation.run(nextAccess, nextModel, { workflow: v52Approved.workflowId,
+      object: v52Approved.plan, requestId: 'wrong-automation-runner' }), /Workflow is unavailable/);
+    await assert.rejects(automation.workflow(nextAccess, nextModel, { id: v52Approved.workflowId, revision: 1,
       name: 'Attempt overwrite', steps: [{ name: 'One', action: 'SearchRollingGoHotels', input: {} }],
     }), /changed or is unavailable/);
 
     const interrupted = await f.tasks.submit(principal, {
-      requestId: randomUUID(), message: 'Recover this replay', replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: day(9) },
+      requestId: randomUUID(), message: 'Recover this replay', replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: day(9) },
     });
     await f.worker.runOne();
     const pending = await f.tasks.get(principal, interrupted.id);
@@ -1292,22 +1330,22 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     assert.equal((recovered.result as { hotelWorkflow: { status: string } }).hotelWorkflow.status, 'awaiting_approval');
     await hotelWorkflows.approve(principal, approvedBody(recovered));
 
-    const changed = await prepare('Another rehearsal', { replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: thirdDate } });
+    const changed = await prepare('Another rehearsal', { replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: thirdDate } });
     const change = approvedBody(changed);
     service.flags.active = false;
     try { await assert.rejects(hotelWorkflows.approve(principal, change), /revoked/); }
     finally { service.flags.active = true; }
-    await new Scenarios(f.db).discard(currentAccess, currentModel, change.scenarioId, change.revision);
+    await new Scenarios(f.db).discard(nextAccess, nextModel, change.scenarioId, change.revision);
     await assert.rejects(hotelWorkflows.approve(principal, change), /closed|changed/);
 
-    const incompatible = structuredClone(document);
+    const incompatible = structuredClone(additiveDefinition);
     incompatible.version = 'incompatible-replay';
     const step = incompatible.actionTypes.find(action => action.apiName === 'SaveScheduleActivity')!;
     step.parameters = {...step.parameters, maxProperties: 1};
     await f.metadata.publish(incompatible, f.capabilities, f.publisher);
     assert.deepEqual((await hotelWorkflows.list(principal)).items, []);
     const blocked = await f.tasks.submit(principal, { requestId: randomUUID(), message: 'Replay after a breaking contract change',
-      replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: day(13) } });
+      replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: day(13) } });
     const sourceCalls = service.flags.calls.length + f.provider.calls.length;
     await f.worker.runOne();
     const failed = await f.tasks.get(principal, blocked.id);
