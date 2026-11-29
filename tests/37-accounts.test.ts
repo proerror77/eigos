@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { provisionPublicPlaceCatalogue } from '../packages/capabilities/public-places/catalogue.js';
 import { readConfig } from '../packages/core/config.js';
-import type { Principal } from '../packages/core/identity.js';
+import { digest, type Principal } from '../packages/core/identity.js';
 import { publicPlacesOntology } from '../packages/ontology/public-places.js';
+import { Ontology } from '../packages/ontology/model.js';
 import { Access, businessGrants, setGrants, syncAccountGrants, syncAccountGrantsAfterActivation } from '../packages/runtime/access.js';
 import { Accounts, accountGroup, emailDigest, initializeAccounts } from '../packages/runtime/accounts.js';
 import type { Database } from '../packages/runtime/database.js';
@@ -17,7 +18,7 @@ const accountGroupGrants = async (db: Database) => new Set((await db.query(
   `SELECT permission||':'||resource AS entry FROM ${db.schema}.resource_grants WHERE subject=$1`, ['group:' + accountGroup])).rows.map(row => row.entry as string));
 
 test('account portal configuration requires secrets and owner isolation for sign-up', () => {
-  assert.equal(readConfig(portalEnv).EIGOS_SIGNUP, 'open');
+  assert.equal(readConfig(portalEnv).EIGOS_SIGNUP, 'invite');
   assert.throws(() => readConfig({ ...portalEnv, EIGOS_ENFORCE_OWNER_RLS: undefined }), /Self sign-up requires EIGOS_ENFORCE_OWNER_RLS=true/);
   assert.throws(() => readConfig({ ...portalEnv, EIGOS_SIGNUP: 'invite', EIGOS_ENFORCE_OWNER_RLS: 'false' }), /Self sign-up requires/);
   assert.equal(readConfig({ ...portalEnv, EIGOS_SIGNUP: 'closed', EIGOS_ENFORCE_OWNER_RLS: undefined }).EIGOS_SIGNUP, 'closed');
@@ -139,13 +140,25 @@ test('activation, suspension, lookup and concurrent provisioning follow the stor
   try {
     const open = new Accounts(f.db, 'open'), invite = new Accounts(f.db, 'invite'), closed = new Accounts(f.db, 'closed');
     const owner = '4'.repeat(64), email = emailDigest('dave@example.test'), session = { owner, email_hash: email };
-    const code = await invite.invite('Dave@example.test', 1);
+    await assert.rejects(invite.invite('Dave@example.test', 1), /No pending application/);
+    assert.equal(await invite.apply(session, 'other@example.test', 'Look up flights'), false);
+    assert.equal(await invite.apply(session, 'Dave@example.test', 'Look up flights'), true);
+    assert.deepEqual((await invite.applications()).map(({ owner, email, purpose }) => [owner, email, purpose]),
+      [[owner, 'Dave@example.test', 'Look up flights']]);
+    const earlier = await invite.invite('Dave@example.test', 1);
+    const code = await invite.invite(owner, 1);
+    assert.equal(await invite.applicationStatus(session), 'invited');
+    assert.equal(await invite.activate(session, earlier), 'invalid');
+    assert.equal(await invite.activate({ owner: '6'.repeat(64), email_hash: email }, code), 'invalid');
     assert.equal(await closed.activate(session, code), 'invalid');
     assert.equal(await invite.activate({ owner, email_hash: emailDigest('other@example.test') }, code), 'invalid');
     assert.equal(await invite.activate(session, 'x'.repeat(43)), 'invalid');
     assert.equal(await invite.account(owner), undefined);
     assert.equal(await invite.activate(session, code), 'activated');
     assert.equal((await invite.account(owner))?.email_hash, email);
+    assert.deepEqual(await invite.applications(), []);
+    await invite.apply({ owner: '6'.repeat(64), email_hash: email }, 'Dave@example.test', 'Use as a separate identity');
+    await assert.rejects(invite.invite('Dave@example.test', 1), /Multiple identities match this email/);
     assert.equal(await invite.activate({ owner: '6'.repeat(64), email_hash: email }, code), 'invalid');
     assert.equal(await invite.activate(session, 'x'.repeat(43)), 'activated');
     await setGrants(f.db, '5'.repeat(64), [{ resource: 'Eigos', permission: 'view_definition' }]);
@@ -245,11 +258,15 @@ test('upgrading the legacy member schema keeps accounts and invitations, and can
     await f.db.query(`INSERT INTO ${s}.member_accounts(owner,approved_at) VALUES($1,now())`, [owner]);
     await f.db.query(`INSERT INTO ${s}.member_invitations(code_hash,email_hash,expires_at,redeemed_by)
       VALUES('legacy-code','legacy-email',now()+interval '1 hour',$1)`, [owner]);
+    const unredeemedCode = 'a'.repeat(43), recipient = { owner: 'b'.repeat(64), email_hash: emailDigest('legacy@example.test') };
+    await f.db.query(`INSERT INTO ${s}.member_invitations(code_hash,email_hash,expires_at)
+      VALUES($1,$2,now()+interval '1 hour')`, [digest(unredeemedCode), recipient.email_hash]);
     await initializeAccounts(f.db);
     await initializeAccounts(f.db);
     const account = await new Accounts(f.db, 'open').account(owner);
     assert.deepEqual([account?.status, account?.suspended_at, account?.suspended_reason, account?.email_hash], ['active', null, null, null]);
     assert.ok(account?.approved_at);
+    assert.equal(await new Accounts(f.db, 'invite').activate(recipient, unredeemedCode), 'activated');
     assert.equal((await f.db.query(`SELECT to_regclass($1) AS legacy`, [s + '.member_accounts'])).rows[0]?.legacy, null);
     await assert.rejects(f.db.query(`UPDATE ${s}.accounts SET status='deleted' WHERE owner=$1`, [owner]), /accounts_status_check/);
     await assert.rejects(f.db.query(`UPDATE ${s}.accounts SET status=NULL WHERE owner=$1`, [owner]), /not-null constraint/);
@@ -259,29 +276,35 @@ test('upgrading the legacy member schema keeps accounts and invitations, and can
   } finally { await f.close(); }
 });
 
-test('account grants follow the published business resources', async () => {
+test('account grants cover only the five queries and their result readback', async () => {
   const f = await fixture();
   try {
     await syncAccountGrants(f.db, f.model);
     const rows = (await f.db.query(`SELECT resource,permission FROM ${f.db.schema}.resource_grants WHERE subject=$1`, ['group:' + accountGroup])).rows;
-    assert.deepEqual(new Set(rows.map(r => r.permission + ':' + r.resource)),
-      new Set(businessGrants(f.model, f.db.sandboxEnabled).map(g => g.permission + ':' + g.resource)));
-    assert.ok(rows.every(r => !['edit_definition', 'manage_definition'].includes(r.permission)));
+    const names = (permission: string) => rows.filter(r => r.permission === permission).map(r => r.resource.split('/').at(-1)!).sort();
+    assert.deepEqual(names('execute_function'), ['findRestaurants', 'readFliggyFlights', 'readFliggyHotels', 'readMapPlace', 'readRestaurantSearch',
+      'readServiceSearch', 'readServiceSearchPages', 'readWeather', 'searchFliggyFlights', 'searchFliggyHotels', 'searchMapPlaces']);
+    assert.deepEqual(names('apply_action'), ['FindRestaurants', 'SearchFliggyFlights', 'SearchFliggyHotels']);
+    assert.deepEqual(names('read_source'), ['Amap', 'Fliggy']);
+    assert.deepEqual(names('view_objects'), ['FliggyFlightOffer', 'FliggyFlightSearch', 'FliggyHotelOffer', 'FliggyHotelSearch', 'RestaurantSearchResult', 'RestaurantSourceVenue']);
+    assert.deepEqual(names('view_definition'), ['Eigos']);
+    assert.equal(rows.length, 23);
   } finally { await f.close(); }
 });
 
-test('syncing the account group replaces its grants, follows the sandbox switch and joins a caller transaction', async () => {
+test('syncing the account group replaces broad legacy grants and joins a caller transaction', async () => {
   const f = await fixture(undefined, undefined, undefined, undefined, undefined, {}, { sandbox: true });
   try {
-    const retired = { resource: 'Eigos/object/Retired', permission: 'view_objects' } as const;
-    await setGrants(f.db, 'group:' + accountGroup, [retired]);
+    const broad = businessGrants(f.model, true);
+    await setGrants(f.db, 'group:' + accountGroup, broad);
     // Inside a caller's transaction the sync is committed or rolled back with it.
     await assert.rejects(f.db.transaction(async client => { await syncAccountGrants(f.db, f.model, client); throw new Error('roll back'); }), /roll back/);
-    assert.deepEqual(await accountGroupGrants(f.db), new Set([grantKey(retired)]));
+    assert.deepEqual(await accountGroupGrants(f.db), new Set(broad.map(grantKey)));
     await syncAccountGrants(f.db, f.model);
-    // The sync replaces what the group held, and the database's sandbox switch decides which resources count as business grants.
-    assert.ok(businessGrants(f.model, true).length > businessGrants(f.model, false).length);
-    assert.deepEqual(await accountGroupGrants(f.db), new Set(businessGrants(f.model, true).map(grantKey)));
+    const fixed = await accountGroupGrants(f.db);
+    assert.equal(fixed.size, 23);
+    assert(!fixed.has('apply_action:Eigos/action/EstimateRide'));
+    assert(!fixed.has('read_source:Eigos/source/Didi'));
   } finally { await f.close(); }
 });
 
@@ -301,15 +324,16 @@ test('after an activation only the business Ontology feeds the account group', a
     assert.deepEqual(await accountGroupGrants(f.db), new Set([grantKey(retired)]));
     // The business Ontology does sync.
     await syncAccountGrantsAfterActivation(f.db, await f.metadata.activate(f.model.release, f.capabilities, deployer));
-    assert.deepEqual(await accountGroupGrants(f.db), new Set(businessGrants(f.model).map(grantKey)));
+    assert.equal((await accountGroupGrants(f.db)).size, 23);
   } finally { await f.close(); }
 });
 
-test('a branch merge leaves every authorization row alone, so the operator syncs the account group by activating again', async () => {
+test('merging and reactivating a release with a new resource cannot widen account grants', async () => {
   const f = await fixture();
   try {
-    const retired = { resource: 'Eigos/object/Retired', permission: 'view_objects' } as const, governance = new Governance(f.db, f.metadata, f.capabilities);
-    // Only the merged release has this object type, so the account group can only hold it after a sync from the merged release.
+    const governance = new Governance(f.db, f.metadata, f.capabilities);
+    await syncAccountGrants(f.db, f.model);
+    const fixed = await accountGroupGrants(f.db);
     const body = structuredClone(f.model.document);
     body.version = 'account-sync';
     body.objectTypes.push({ apiName: 'AccountProbe', displayName: 'Account probe', description: 'Synthetic type for the account group sync',
@@ -317,7 +341,6 @@ test('a branch merge leaves every authorization row alone, so the operator syncs
     const branch = await governance.create(f.publisher, { ontology: 'Eigos', name: 'Account sync', body });
     const prepared = await governance.prepare(f.publisher, { id: branch.id, revision: branch.revision });
     const approved = await governance.review(f.publisher, { id: prepared.id, revision: prepared.revision, release: prepared.release });
-    await setGrants(f.db, 'group:' + accountGroup, [retired]);
     // The runtime role cannot write authorization tables, so a merge must not write resource_grants at all.
     // xmin also exposes a row that was rewritten with the same values.
     const grantRows = async () => (await f.db.query(`SELECT xmin::text AS written_by,subject,resource,permission
@@ -328,10 +351,26 @@ test('a branch merge leaves every authorization row alone, so the operator syncs
     assert.equal(merged.release, prepared.release);
     assert.ok(businessGrants(merged).some(grant => grant.resource === 'Eigos/object/AccountProbe'));
     assert.deepEqual(await grantRows(), before);
-    assert.deepEqual(await accountGroupGrants(f.db), new Set([grantKey(retired)]));
+    assert.deepEqual(await accountGroupGrants(f.db), fixed);
     // The operator activates the merged release again with the admin role, which is what `npm run ontology:activate <release>` does.
     await syncAccountGrantsAfterActivation(f.db, await f.metadata.activate(merged.release, f.capabilities, f.publisher));
-    assert.deepEqual(await accountGroupGrants(f.db), new Set(businessGrants(merged).map(grantKey)));
+    assert.deepEqual(await accountGroupGrants(f.db), fixed);
+  } finally { await f.close(); }
+});
+
+test('a published query Action cannot acquire declared effects for Beta accounts', async () => {
+  const f = await fixture();
+  try {
+    const owner = '3'.repeat(64), accounts = new Accounts(f.db, 'open');
+    await accounts.provision(owner, emailDigest('beta@example.test'));
+    await accounts.approve(owner);
+    await syncAccountGrants(f.db, f.model);
+    const access = await Access.load(f.db, { owner, scopes: ['tasks:read', 'tasks:write'], memberAccess: true });
+    assert.doesNotThrow(() => access.action(f.model, 'FindRestaurants'));
+    const body = structuredClone(f.model.document);
+    const action = body.actionTypes.find(action => action.apiName === 'FindRestaurants')!;
+    action.effects = [{ name: 'SearchNotice', handler: 'SyntheticSearchNotice', payload: { query: { parameter: 'query' } } }];
+    assert.throws(() => access.action(new Ontology(body), 'FindRestaurants'), /The shared Beta query Action changed its contract/);
   } finally { await f.close(); }
 });
 

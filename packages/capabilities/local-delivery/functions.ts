@@ -1,29 +1,37 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, digest } from '../../core/identity.js';
 import { yuanToFen } from '../../core/private-source.js';
+import { localDeliverySearchAddressLink, localDeliverySearchVersionLink } from '../../ontology/delivery-addresses.js';
 import {
-  deliveryMerchantId, deliveryRecord, deliveryReportRef, deliverySearchReport,
-  hemaSearchInput, instantDeliveryInput, localDeliveryProviders, localDeliveryServices, type LocalDeliveryProvider,
+  addressedDeliveryReport, deliveryMerchantId, deliveryRecord, deliveryReportRef, deliverySearchReport,
+  localDeliveryAddressedSearchAction, localDeliveryAddressedSearchEdit, localDeliveryAddressedSearchInput,
+  localDeliveryAddressedSearchRead, localDeliverySearchAction, localDeliverySearchEdit, localDeliverySearchInput,
+  localDeliverySearchRead, localDeliverySearchType, localDeliveryServices, type LocalDeliveryProvider,
 } from '../../ontology/local-delivery.js';
+import { sha256Digest, trimmedText } from '../../ontology/primitives.js';
+import type { Database } from '../../runtime/database.js';
 import type { FunctionHandler } from '../../runtime/functions.js';
+import { ProviderBudgets } from '../../runtime/provider-budgets.js';
+import { confirmDeliveryDestination, persistDeliveryAddress, recheckPersonalDestination, resolveDeliveryDestination } from './addresses.js';
 import { configuredDelivery, deliveryFailure, DeliveryReadFailure, deliveryMcp, type DeliveryCall, type DeliveryConnectionPaths } from './mcp.js';
 
 type Report = z.infer<typeof deliverySearchReport>;
 type Item = Report['items'][number];
-type Search = z.infer<typeof instantDeliveryInput>;
+type Search = z.infer<typeof localDeliverySearchInput>;
 type Data = Pick<Report, 'status' | 'complete' | 'stores' | 'items'>;
 type Owner = { platformId: 'taobao' | 'hema'; accountRef: string };
 const ttl = 5 * 60 * 1000;
 const stockChecks = 3;
-const short = z.string().trim().min(1).max(300);
-const addressRef = z.string().regex(/^[a-f0-9]{64}$/);
+const short = trimmedText(300);
 const price = z.union([z.string(), z.number()]).nullish();
 const catalogItem = z.object({
   id: deliveryMerchantId, name: short, price,
   priceUnit: z.string().max(300).optional(), availability: z.enum(['available', 'sold-out', 'outside-sale-time', 'unknown']),
 });
-const group = z.object({ shopId: deliveryMerchantId, shopName: z.string().max(300), addressRef,
-  state: z.enum(['ready', 'deferred', 'error']), hasMore: z.boolean() });
+const group = z.object({
+  shopId: deliveryMerchantId, shopName: z.string().max(300), addressRef: sha256Digest,
+  state: z.enum(['ready', 'deferred', 'error']), hasMore: z.boolean(),
+});
 const groupError = z.object({ code: z.string().optional(), message: z.string().optional() });
 const scope = (provider: LocalDeliveryProvider, input: Search): Report['scope'] =>
   provider === 'Hema' ? 'delivery_groups'
@@ -39,21 +47,23 @@ function listing(item: z.infer<typeof catalogItem>, merchantId: string, merchant
   };
 }
 
-async function taobaoStoreData(call: DeliveryCall, owner: Owner, input: Search): Promise<Data> {
+async function taobaoStoreData(call: DeliveryCall, owner: Owner, input: Search, expectedAddress?: string): Promise<Data> {
   const query = input.query?.normalize('NFKC').toLowerCase() ?? '';
   const matches = (name: string) => name.normalize('NFKC').toLowerCase().includes(query);
   if (input.mode === 'stores') {
     const page = z.object({ platformId: z.literal('taobao'), scope: z.literal('nearby-recommendations'),
-      nextCursor: z.unknown(), shops: z.array(z.object({ id: deliveryMerchantId, name: short })).max(100) })
-      .parse(await call('account_nearby_shops', owner));
+      addressRef: sha256Digest.optional(), nextCursor: z.unknown(), shops: z.array(z.object({ id: deliveryMerchantId, name: short })).max(100) })
+      .parse(await call('account_nearby_shops', { ...owner, ...(expectedAddress ? { addressRef: expectedAddress } : {}) }));
+    if (expectedAddress && page.addressRef !== expectedAddress) throw new DeliveryReadFailure('address_required');
     const stores = page.shops.filter(shop => matches(shop.name)).map(({ id, name }) => ({ merchantId: id, name }));
     const complete = page.nextCursor === null && stores.length <= input.limit;
     return { status: complete ? 'available' : 'partial', complete, stores: stores.slice(0, input.limit), items: [] };
   }
   if (!input.merchantId) throw new InvalidInput('A selected merchant is required');
-  const page = z.object({ platformId: z.literal('taobao'), shopId: deliveryMerchantId,
+  const page = z.object({ platformId: z.literal('taobao'), shopId: deliveryMerchantId, addressRef: sha256Digest.optional(),
     categories: z.array(z.object({ items: z.array(catalogItem).max(5000) })).max(100),
-  }).parse(await call('account_probe_menu', { ...owner, shopId: input.merchantId }));
+  }).parse(await call('account_probe_menu', { ...owner, shopId: input.merchantId, ...(expectedAddress ? { addressRef: expectedAddress } : {}) }));
+  if (expectedAddress && page.addressRef !== expectedAddress) throw new DeliveryReadFailure('address_required');
   if (page.shopId !== input.merchantId) throw new DeliveryReadFailure('unavailable');
   const matchesById = new Map(page.categories.flatMap(category => category.items).filter(item => matches(item.name)).map(item => [item.id, item]));
   const items = [...matchesById.values()].slice(0, input.limit).map(item => listing(item, page.shopId, null));
@@ -61,7 +71,7 @@ async function taobaoStoreData(call: DeliveryCall, owner: Owner, input: Search):
   return { status: complete ? 'available' : 'partial', complete, items, stores: [{ merchantId: page.shopId, name: null }] };
 }
 
-async function catalogData(call: DeliveryCall, owner: Owner, query: string, limit: number): Promise<Data> {
+async function catalogData(call: DeliveryCall, owner: Owner, query: string, limit: number, expectedAddress?: string): Promise<Data> {
   const response = z.object({ keyword: z.literal(query), platforms: z.array(z.object({
     platformId: z.literal(owner.platformId), accountRef: z.literal(owner.accountRef),
     scope: z.enum(['platform', 'delivery-stores', 'unavailable']),
@@ -71,6 +81,8 @@ async function catalogData(call: DeliveryCall, owner: Owner, query: string, limi
   if (page.state === 'error' || page.state === 'unavailable')
     throw new DeliveryReadFailure(deliveryFailure(page.error?.code, page.error?.message));
 
+  if (expectedAddress && page.groups.some(raw => group.parse(raw).addressRef !== expectedAddress))
+    throw new DeliveryReadFailure('address_required');
   const rows: { item: Item; stock?: () => Promise<void> }[] = [];
   const stores = new Map<string, string>();
   if (owner.platformId === 'taobao') {
@@ -147,50 +159,81 @@ async function catalogData(call: DeliveryCall, owner: Owner, query: string, limi
   };
 }
 
-export function localDeliveryFunctions(paths: DeliveryConnectionPaths, mockFetch?: typeof fetch): ReadonlyMap<string, FunctionHandler> {
-  const handlers = new Map<string, FunctionHandler>();
-  for (const provider of localDeliveryProviders) {
+export function localDeliveryFunctions(db: Database, paths: DeliveryConnectionPaths, mockFetch?: typeof fetch): ReadonlyMap<string, FunctionHandler> {
+  const budgets = new ProviderBudgets(db);
+  const runSearch = (addressed: boolean): FunctionHandler => async (raw, ctx) => {
+    if (!ctx.edit || !ctx.operationId || ctx.objects.model.scenario) throw new Conflict('Use a live delivery search Action');
+    const parsed = addressed ? localDeliveryAddressedSearchInput.parse(raw) : localDeliverySearchInput.parse(raw);
+    const destination = addressed ? (parsed as z.infer<typeof localDeliveryAddressedSearchInput>).destination : undefined;
+    const provider = parsed.provider;
     const service = localDeliveryServices[provider];
-    handlers.set(service.edit, async (raw, ctx) => {
-      if (!ctx.edit || !ctx.operationId || ctx.objects.model.scenario) throw new Conflict('Use a live delivery search Action');
-      const input: Search = provider === 'Hema' ? hemaSearchInput.parse(raw) : instantDeliveryInput.parse(raw);
-      const connection = await configuredDelivery(paths[provider], provider, ctx);
-      const owner = { platformId: service.platformId, accountRef: connection.accountRef };
-      let data: Data;
-      try {
-        data = await deliveryMcp(connection, ctx.signal, call => {
-          if (input.mode === 'stores' || input.mode === 'menu') return taobaoStoreData(call, owner, input);
-          if (!input.query) throw new InvalidInput('A product or dish keyword is required');
-          return catalogData(call, owner, input.query, input.limit);
-        }, mockFetch ?? fetch);
-      } catch (error) {
-        ctx.signal.throwIfAborted();
-        if (!(error instanceof DeliveryReadFailure || error instanceof z.ZodError)) throw error;
-        data = { status: error instanceof DeliveryReadFailure ? error.state : 'unavailable', complete: false, stores: [], items: [] };
+    const connection = await configuredDelivery(paths[provider], provider, ctx, budgets);
+    const owner = { platformId: service.platformId, accountRef: connection.accountRef };
+    let data: Data, usedAddress: Awaited<ReturnType<typeof resolveDeliveryDestination>> | undefined;
+    try {
+      data = await deliveryMcp(connection, ctx.signal, async call => {
+        const chosen = destination && await resolveDeliveryDestination(call, ctx, provider, owner, destination);
+        const search = async () => {
+          if (parsed.mode === 'stores' || parsed.mode === 'menu') return taobaoStoreData(call, owner, parsed, chosen?.nativeRef);
+          if (!parsed.query) throw new InvalidInput('A product or dish keyword is required');
+          return catalogData(call, owner, parsed.query, parsed.limit, chosen?.nativeRef);
+        };
+        const result = await search();
+        if (chosen) {
+          await confirmDeliveryDestination(call, ctx, provider, owner, chosen.address);
+          usedAddress = chosen;
+        }
+        return result;
+      }, mockFetch ?? fetch);
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (!(error instanceof DeliveryReadFailure || error instanceof z.ZodError)) throw error;
+      data = { status: error instanceof DeliveryReadFailure ? error.state : 'unavailable', complete: false, stores: [], items: [] };
+    }
+    await connection.check();
+    const now = Date.now();
+    const ref = {
+      type: localDeliverySearchType,
+      id: digest([ctx.principal.owner, provider, addressed ? localDeliveryAddressedSearchAction : localDeliverySearchAction, ctx.operationId]),
+    };
+    const result = deliveryRecord.parse({
+      id: ref.id, name: service.displayName + '查询', bindingId: connection.id,
+      provider, scope: scope(provider, parsed), query: parsed.query ?? null, ...data,
+      observedAt: new Date(now).toISOString(), expiresAt: new Date(now + ttl).toISOString(),
+      evidence: mockFetch ? 'provider_mock' : 'live_readonly', currency: 'CNY',
+    });
+    return ctx.edit(ref, async graph => {
+      await connection.assertBinding();
+      if (destination && usedAddress) {
+        await recheckPersonalDestination(graph, provider, destination, usedAddress.address, usedAddress.personalVersion);
+        await persistDeliveryAddress(graph, usedAddress.address, provider, usedAddress.text);
       }
-      await connection.check();
-      const now = Date.now(), ref = { type: service.object, id: digest([ctx.principal.owner, service.action, ctx.operationId]) };
-      const result = deliveryRecord.parse({
-        id: ref.id, name: service.displayName + '查询', bindingId: connection.id,
-        provider, scope: scope(provider, input), query: input.query ?? null, ...data,
-        observedAt: new Date(now).toISOString(), expiresAt: new Date(now + ttl).toISOString(),
-        evidence: mockFetch ? 'provider_mock' : 'live_readonly', currency: 'CNY',
-      });
-      return ctx.edit(ref, async graph => {
-        await connection.assertBinding();
-        await graph.create(ref, result);
-      });
+      await graph.create(ref, result);
+      if (usedAddress) await graph.link({ type: localDeliverySearchAddressLink, from: ref, to: usedAddress.address });
+      if (usedAddress?.personalVersion)
+        await graph.link({ type: localDeliverySearchVersionLink, from: ref, to: usedAddress.personalVersion });
     });
-    handlers.set(service.read, async (raw, ctx) => {
-      const { search } = deliveryReportRef.parse(raw);
-      if (search.type !== service.object) throw new Conflict('Use the matching delivery search result');
-      const connection = await configuredDelivery(paths[provider], provider, ctx);
-      const { id: _id, name: _name, bindingId, ...report } = deliveryRecord.parse((await ctx.objects.read(search)).properties);
-      if (bindingId !== connection.id || report.provider !== provider || Date.parse(report.expiresAt) <= Date.now())
-        throw new Conflict('The delivery search has expired or its account binding changed; run a new search');
-      await connection.check();
-      return { ...report, search };
-    });
-  }
-  return handlers;
+  };
+
+  const readSearch = (addressed: boolean): FunctionHandler => async (raw, ctx) => {
+    const { search } = deliveryReportRef.parse(raw);
+    if (search.type !== localDeliverySearchType) throw new Conflict('Use the matching delivery search result');
+    const { id: _id, name: _name, bindingId, ...report } = deliveryRecord.parse((await ctx.objects.read(search)).properties);
+    const connection = await configuredDelivery(paths[report.provider], report.provider, ctx, budgets);
+    if (bindingId !== connection.id || Date.parse(report.expiresAt) <= Date.now())
+      throw new Conflict('The delivery search has expired or its account binding changed; run a new search');
+    await connection.check();
+    if (!addressed) return { ...report, search };
+    const [address] = await ctx.objects.follow(search, 'deliveryAddress');
+    if (!address && (report.status === 'available' || report.status === 'partial'))
+      throw new Conflict('Run an address-bound search for a verified delivery address');
+    return addressedDeliveryReport.parse({ ...report, search, deliveryAddress: address?.ref ?? null });
+  };
+
+  return new Map<string, FunctionHandler>([
+    [localDeliverySearchEdit, runSearch(false)],
+    [localDeliveryAddressedSearchEdit, runSearch(true)],
+    [localDeliverySearchRead, readSearch(false)],
+    [localDeliveryAddressedSearchRead, readSearch(true)],
+  ]);
 }

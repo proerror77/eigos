@@ -1,3 +1,4 @@
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -85,7 +86,7 @@ export async function provider() {
   const connector = new DidiMcpConnector({ bindingId: 'synthetic', keyFile, keySha256: createHash('sha256').update(key).digest('hex'), environment: 'production' }, fetcher, true);
   const source: DidiSource = { bindingId: 'synthetic', connector, async assertCurrent() { if (!flags.active) throw new Error('Source revoked'); } };
   source.orders={environment:'mock',supportedCurrencies:['CNY'],async assertAvailable(){if(!flags.orderEnabled)throw new Error('DIDI_ORDER_EXECUTION_DISABLED');},async quote(_input,category){return {traceId:'PRIVATE_ORDER_TOKEN',amountMinor:flags.amountMinor,currency:'CNY',category};},async create(_quote,_signal,guard){await guard();flags.orderCreates++;if(flags.loseOrderReply)throw new Error('Synthetic lost reply');return {orderId:'synthetic-original-order',status:'Created by fixture',state:'created',independentRead:false,evidence:'synthetic',observedAt:new Date().toISOString(),contentDigest:digest('created')};},async query(orderId){flags.orderQueries++;return {orderId,status:'Independent fixture status',state:'reported',independentRead:true,evidence:'synthetic',observedAt:new Date().toISOString(),contentDigest:digest('queried')};},async cancel(){throw new Error('No synthetic cancellation requested');}};
-  return { source, calls, inputs, flags, close: () => rm(directory, { recursive: true, force: true }) };
+  return { source, fetcher, calls, inputs, flags, close: () => rm(directory, { recursive: true, force: true }) };
 }
 export async function fixture(driver: AgentDriver = new FixtureAgent(),services?:ServiceResolver,stripe?:StripeSandboxResolver,definition=document,
   connections?: Parameters<typeof createCapabilities>[5], extensions: RuntimeExtensions = {},
@@ -100,9 +101,15 @@ export async function fixture(driver: AgentDriver = new FixtureAgent(),services?
   await setGrants(db, principal.owner, businessGrants(new Ontology(definition), db.sandboxEnabled));
   const access = await Access.load(db, principal);
   const source = async (owner: string) => { if (owner !== principal.owner) throw new Error('Wrong source owner'); return p.source; };
-  const capabilities = createCapabilities(db, source, extensions, services, stripe, connections), model = await metadata.publish(definition, capabilities, publisher), agent = new OntologyAgent(db, metadata, tasks, capabilities, driver, agentOptions), worker = new Worker(tasks, agent,new ScheduledActions(db,metadata),new ScheduledActionRunner(db,metadata,tasks,capabilities.actions));
+  const capabilities = createCapabilities(db, source, extensions, services, stripe, connections), model = await metadata.publish(definition, capabilities, publisher), agent = new OntologyAgent(db, metadata, tasks, capabilities, driver, agentOptions), worker = new Worker(tasks, agent,new ScheduledActions(db,metadata,capabilities.scheduledTerminals),new ScheduledActionRunner(db,metadata,tasks,capabilities.actions));
   return { db, schema, model, metadata, tasks, capabilities, access, publisher, agent, worker, source, provider: p,
     submit: () => tasks.submit(principal, { requestId: randomUUID(), message: '从青禾虚构园区到前滩太古里，只询价', route }),
-    async close() { worker.stop(); await db.query(`DROP SCHEMA ${db.schema} CASCADE`); await db.close(); await p.close(); },
+    async close() {
+      worker.stop();
+      await flushFunctionInvocations(db);
+      await db.query(`DROP SCHEMA ${db.schema} CASCADE`);
+      await db.close();
+      await p.close();
+    },
   };
 }

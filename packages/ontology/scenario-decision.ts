@@ -1,7 +1,8 @@
 import { z } from 'zod';
+import { sha256Digest, trimmedText } from './primitives.js';
 import { objectRefSchema } from './schema.js';
 
-const explanation = z.string().trim().min(1).max(1000);
+const explanation = trimmedText(1000);
 export const scenarioDecisionSchema = z.strictObject({
   reason: explanation,
   alternative: explanation,
@@ -11,7 +12,7 @@ export const scenarioDecisionSchema = z.strictObject({
 });
 export const transferLessonReference = z.strictObject({
   decision: objectRefSchema,
-  version: z.string().regex(/^[a-f0-9]{64}$/),
+  version: sha256Digest,
 });
 export const scenarioDecisionApprovalSchema = scenarioDecisionSchema.extend({
   adoptedLesson: transferLessonReference.optional(),

@@ -7,6 +7,7 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { scenarioObjectType } from '../packages/ontology/scenario-definition.js';
 import { scenarioMetadataRead, scenarioMetadataQuery } from '../packages/runtime/scenario-metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { latestCommit } from '../packages/runtime/change-feed.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { PARequests } from '../packages/runtime/pa.js';
 import { OntologyClient, OntologyHttpError } from '../packages/sdk/client.js';
@@ -27,6 +28,86 @@ async function lifecycleFixture(driver=new PlanningFixtureAgent()){
   const access=await Access.load(f.db,principal);
   return {...f,model,access,scenarios:new Scenarios(f.db)};
 }
+
+test('open persisted Scenarios follow compatible live changes and stop at a conflict until an explicit rebase', async () => {
+  const f = await lifecycleFixture();
+  try {
+    const document = structuredClone(f.model.document);
+    document.objectTypes.find(type => type.apiName === 'Route')!.properties.distance = { description: 'Synthetic distance', schema: { type: 'number' }, required: false };
+    const model = await f.metadata.publish(document, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = () => Access.load(f.db, principal);
+    const live = new Objects(f.db, model, await access());
+    const route = { type: 'Route', id: 'synced-route' }, other = { type: 'Route', id: 'unrelated-route' };
+    await live.create(route, { id: route.id, name: 'Before', distance: 1 });
+    await live.create(other, { id: other.id, name: 'Unrelated', distance: 1 });
+    const scene = await f.scenarios.create(await access(), model, { requestId: 'auto-sync', name: 'Synced proposal' });
+    const draft = new Objects(f.db, await f.scenarios.view(await access(), model, scene.id), await access());
+    await draft.edit(route, 1, { name: 'Proposed' });
+    const state = async () => (await f.db.query<{ revision: string; sync_state: string; sync_error: string | null; sync_position: string }>(
+      `SELECT revision::text, sync_state, sync_error, sync_position::text FROM ${f.db.schema}.scenarios WHERE id=$1`, [scene.id])).rows[0]!;
+    const sync = async () => { await f.db.query(`UPDATE ${f.db.schema}.scenarios SET synced_at=NULL WHERE id=$1`, [scene.id]); return f.scenarios.syncOne(f.metadata); };
+    const read = async () => (await new Objects(f.db, await f.scenarios.view(await access(), model, scene.id), await access()).read(route)).properties;
+    // A commit that does not touch the Scenario's objects only advances its position.
+    const staged = await state();
+    await live.edit(other, 1, { distance: 2 });
+    assert.equal(await sync(), true);
+    assert.equal((await state()).revision, staged.revision);
+    assert.equal((await state()).sync_position, await latestCommit(f.db, principal.owner, f.db.pool));
+    // A compatible live change to a staged object is brought into the Scenario, which keeps its own edit.
+    await live.edit(route, 1, { distance: 5 });
+    assert.equal(await sync(), true);
+    assert.deepEqual({ name: (await read()).name, distance: (await read()).distance }, { name: 'Proposed', distance: 5 });
+    assert.equal((await state()).sync_state, 'current');
+    assert.equal(Number((await state()).revision), Number(staged.revision) + 1);
+    // A live change to the field the Scenario edited conflicts: sync stops and records why, until an explicit rebase.
+    await live.edit(route, 2, { name: 'Live rename' });
+    assert.equal(await sync(), true);
+    const stopped = await state();
+    assert.equal(stopped.sync_state, 'conflict');
+    assert.match(stopped.sync_error ?? '', /same property/);
+    assert.equal((await read()).name, 'Proposed');
+    assert.equal(await sync(), false, 'a conflicted Scenario is not synced again');
+    // The author takes the live value for that field; an explicit rebase then succeeds and resumes automatic sync.
+    const author = new Objects(f.db, await f.scenarios.view(await access(), model, scene.id), await access());
+    await author.edit(route, (await author.read(route)).revision, { name: 'Live rename' });
+    const current = await f.scenarios.inspect(await access(), model, scene.id);
+    await f.scenarios.rebase(await access(), model, scene.id, current.revision);
+    assert.equal((await state()).sync_state, 'current');
+    assert.equal((await read()).name, 'Live rename');
+  } finally { await f.close(); }
+});
+
+test('a Scenario created before automatic sync joins it at its first explicit rebase', async () => {
+  const f = await lifecycleFixture();
+  try {
+    const document = structuredClone(f.model.document);
+    document.objectTypes.find(type => type.apiName === 'Route')!.properties.distance = { description: 'Synthetic distance', schema: { type: 'number' }, required: false };
+    const model = await f.metadata.publish(document, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = () => Access.load(f.db, principal);
+    const live = new Objects(f.db, model, await access());
+    const route = { type: 'Route', id: 'legacy-route' };
+    await live.create(route, { id: route.id, name: 'Before', distance: 1 });
+    const scene = await f.scenarios.create(await access(), model, { requestId: 'legacy-sync', name: 'Legacy proposal' });
+    await new Objects(f.db, await f.scenarios.view(await access(), model, scene.id), await access()).edit(route, 1, { name: 'Proposed' });
+    // As stored before automatic sync: no creator and no position.
+    await f.db.query(`UPDATE ${f.db.schema}.scenarios SET principal=NULL, sync_position=NULL WHERE id=$1`, [scene.id]);
+    const sync = async () => { await f.db.query(`UPDATE ${f.db.schema}.scenarios SET synced_at=NULL WHERE id=$1`, [scene.id]); return f.scenarios.syncOne(f.metadata); };
+    const read = async () => (await new Objects(f.db, await f.scenarios.view(await access(), model, scene.id), await access()).read(route)).properties;
+    await live.edit(route, 1, { distance: 5 });
+    assert.equal(await sync(), false, 'a Scenario without a creator is not synced');
+    assert.equal((await read()).distance, 1);
+    await f.scenarios.rebase(await access(), model, scene.id, (await f.scenarios.inspect(await access(), model, scene.id)).revision);
+    const recorded = (await f.db.query<{ principal: { owner: string } | null }>(`SELECT principal FROM ${f.db.schema}.scenarios WHERE id=$1`, [scene.id])).rows[0]!;
+    assert.equal(recorded.principal?.owner, principal.owner);
+    assert.deepEqual({ name: (await read()).name, distance: (await read()).distance }, { name: 'Proposed', distance: 5 });
+    // From then on it follows compatible live changes like any other.
+    await live.edit(route, 2, { distance: 7 });
+    assert.equal(await sync(), true);
+    assert.equal((await read()).distance, 7);
+  } finally { await f.close(); }
+});
 
 test('temporary scenarios are bound to owned sessions and close and TTL cleanup remove their deltas',async()=>{
   const f=await lifecycleFixture();try{
@@ -100,6 +181,8 @@ test('persisted Scenario objects are linkable through Actions and shared readers
 test('definitions without Scenario metadata continue creating isolated scenarios',async()=>{
   const f=await lifecycleFixture();try{
     const document=structuredClone(f.model.document);document.objectTypes=document.objectTypes.filter(type=>type.apiName!=='OntologyScenario');
+    document.linkTypes=document.linkTypes.filter(link=>link.from.type!=='OntologyScenario'&&link.to.type!=='OntologyScenario');
+    document.actionTypes=document.actionTypes.filter(action=>!action.rules?.some(rule=>rule.op==='reviewScenario'));
   for(const group of document.typeGroups??[])group.objectTypes=group.objectTypes.filter(type=>type!=='OntologyScenario');
     const model=await f.metadata.publish(document,f.capabilities,f.publisher);
     await setGrants(f.db,principal.owner,businessGrants(model));const access=await Access.load(f.db,principal);
@@ -243,6 +326,63 @@ test('generic Scenario merge rechecks staged Action submission criteria against 
     await live.edit(request, 2, { status: 'requested' });
     await merge();
     assert.equal((await live.read(route)).properties.name, 'Proposed name');
+  } finally { await f.close(); }
+});
+
+test('submission criteria apply in the execution context they name, and a merge rechecks live criteria', async () => {
+  const f = await lifecycleFixture();
+  try {
+    const text = { type: 'string' };
+    const object = { type: 'object', properties: { type: text, id: text }, required: ['type', 'id'], additionalProperties: false };
+    const parameters = (properties: Record<string, unknown>) => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
+    const condition = {
+      apiName: 'RequestIsOpen', description: 'Confirm that the request is open', version: '1',
+      parameters: parameters({ request: object }), returns: { type: 'boolean' }, dependencies: { objectTypes: ['RideRequest'] },
+    };
+    const document = structuredClone(f.model.document);
+    document.functionTypes.push(condition);
+    const result = { type: 'Route', id: { parameter: 'route', path: ['id'] } };
+    const stage = (apiName: string, executionContext: 'live' | 'scenario', name: string) => ({
+      apiName, description: `Rename a route when the request is open in the ${executionContext} context`,
+      parameters: parameters({ route: object, request: object, revision: { type: 'integer' } }),
+      objectParameters: { route: 'Route', request: 'RideRequest' },
+      submissionCriteria: [{ function: condition.apiName, arguments: { request: { parameter: 'request' } }, executionContext, message: `The request must be open (${executionContext})` }],
+      rules: [{ op: 'editObject', object: { parameter: 'route' }, expectedRevision: { parameter: 'revision' }, properties: { name: { literal: name } } }],
+      result,
+    });
+    document.actionTypes.push(stage('RenameWhenLiveOpen', 'live', 'Renamed live-checked') as never, stage('RenameWhenProposedOpen', 'scenario', 'Renamed scenario-checked') as never, {
+      apiName: 'MergeRenamedRoute', description: 'Merge reviewed route renames',
+      parameters: parameters({ route: object, scenarioId: text, revision: { type: 'integer' } }),
+      objectParameters: { route: 'Route' }, submissionCriteria: [],
+      rules: [{ op: 'applyScenario', scenario: { parameter: 'scenarioId' }, expectedRevision: { parameter: 'revision' }, objectTypes: ['Route'], linkTypes: [] }],
+      result,
+    } as never);
+    const capabilities = createCapabilities(f.db, f.source, { functions: [{ definition: condition, implementationId: 'request-is-open-1',
+      handler: async (input, context) => (await context.objects.read(input.request as ObjectRef)).properties.status === 'requested' }] });
+    const model = await f.metadata.publish(document, capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const access = () => Access.load(f.db, principal);
+    const live = new Objects(f.db, model, await access());
+    const route = { type: 'Route', id: 'route-in-context' }, request = { type: 'RideRequest', id: 'request-in-context' };
+    await live.create(route, { id: route.id, name: 'Before' });
+    await live.create(request, { id: request.id, name: 'Before', status: 'quoted', requestedAt: new Date().toISOString() });
+    const scene = await f.scenarios.create(await access(), model, { requestId: 'contexts', name: 'Execution contexts' });
+    const view = await f.scenarios.view(await access(), model, scene.id);
+    // The request is not open. A live criterion does not apply in the Scenario, and a Scenario criterion does not apply live.
+    await capabilities.actions.apply(await access(), view, 'RenameWhenLiveOpen', { route, request, revision: 1 }, 'scenario-live-checked');
+    await assert.rejects(capabilities.actions.apply(await access(), model, 'RenameWhenLiveOpen', { route, request, revision: 1 }, 'live-live-checked'), /must be open \(live\)/);
+    await assert.rejects(capabilities.actions.apply(await access(), view, 'RenameWhenProposedOpen', { route, request, revision: 2 }, 'scenario-scenario-checked'), /must be open \(scenario\)/);
+    // Merging replays the Scenario's Actions on the live data, where their live criteria apply again.
+    const inspected = await f.scenarios.inspect(await access(), model, scene.id);
+    const merge = async () => capabilities.actions.apply(await access(), model, 'MergeRenamedRoute', { route, scenarioId: scene.id, revision: inspected.revision }, 'merge-renamed-route');
+    await assert.rejects(merge(), /submission criteria|must be open/);
+    assert.equal((await live.read(route)).properties.name, 'Before');
+    await live.edit(request, 1, { status: 'requested' });
+    await merge();
+    assert.equal((await live.read(route)).properties.name, 'Renamed live-checked');
+    // The Scenario criterion does not stop the Action on live data.
+    await capabilities.actions.apply(await access(), model, 'RenameWhenProposedOpen', { route, request, revision: 2 }, 'live-scenario-checked');
+    assert.equal((await live.read(route)).properties.name, 'Renamed scenario-checked');
   } finally { await f.close(); }
 });
 

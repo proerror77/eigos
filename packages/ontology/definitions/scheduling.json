@@ -563,7 +563,7 @@
       },
       "to": {
         "type": "CalendarAvailability",
-        "name": "plans",
+        "name": "plan",
         "cardinality": "one"
       }
     }
