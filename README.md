@@ -195,7 +195,7 @@ Luma 活动、RollingGo 酒店和 Shopify 商品实现各自的 Interface，并�
 
 Luma 默认沿用原 PA 已连接的 MCP。未来执行需要 PA 持续处理 `list_pa_requests`；只有一个已登录但离线的聊天会话不足以保证无人值守。连接配置、调用契约、价格边界和当前验收范围见 [服务接口与定时出行](docs/guides/service-planning.md)。
 
-淘宝闪购与盒马支持按已选配送地址查询外卖和商超商品。接入、权限与库存证据见 [淘宝闪购与盒马](docs/guides/local-delivery.md)。
+淘宝闪购与盒马支持按已选配送地址查询外卖和商超商品。接入、权限与库存证据见 [淘宝闪购与盒马](docs/guides/local-delivery.md)。麦当劳中国官方 MCP 通过 PA 本机模式接入活动、优惠券、营养成分与麦乐送点餐及回查，见 [麦当劳中国 MCP](docs/guides/mcdonalds.md)。
 
 ## Ontology 运行服务
 
