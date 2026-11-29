@@ -153,6 +153,8 @@ EIGOS 用两种方式组织容器：
 依赖，直接调用也做同样的检查。为守卫验证完整性时，关系使用相同的
 PostgreSQL 事务快照。 [Machinery 状态与转换](https://www.palantir.com/docs/foundry/machinery/core-concepts/) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria/)
 
+EIGOS v61 为全部 28 个业务 `ProcessLog` 模型统一配置了非终态停留目标 `states[].dwellSeconds` 与节点/边聚合条件色阶 `machinery.metrics.{node,edge}.colors`（含订单金额、就餐人数、接驾缓冲分钟数、轮询次数等数值聚合与绿/黄/红阈值），并在 `EventTripStateLog`、`MerchantAgentBookingStateLog`、`DidiRideWatchStateLog`、`LocalDeliveryCheckoutObservationLog`（同对象并行流程守卫）与 `SyntheticPartnerRideOrderStateLog` 上声明跨流程 `execution.requires` 门控。
+
 ### 已提交变化触发的局部重规划
 
 调用 `watch_machinery_process`，传入流程对象 `object`、幂等键 `requestId` 和接收通知的 `conversationId`。订阅从当前提交位置开始，固定在创建时的发布版本。调用者需要读取依赖对象和关系、写入 Ontology 及提交任务的权限。用返回的订阅 ID 调用 `cancel_machinery_watch` 可结束订阅。

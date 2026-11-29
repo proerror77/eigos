@@ -40,4 +40,6 @@ MCP 工具为 `ontology_trial_scenarios`，SDK 方法为 `trialScenarios`。调�
 
 例如，先用 `SaveScheduleActivity` 排入原时间再检查，与先校验再排入另一时段进行比较。两组共用 `validateSchedule` 和相同日历覆盖。试跑报告可显示通过数、被拒绝的步骤、尝试步数和已配置的业务指标。报告里可以比较计划或活动状态，供应商等待、订单结果和真实审批仍由正式执行中的证据衡量。
 
-目前可试跑声明式编辑和已登记的排程/出行 Function，例如 `SaveScheduleActivity`、`PlanEventTrip`、`findScheduleSlots` 和 `validateSchedule`。试跑使用当前发布的 Action 和实现，合并、外部来源调用及依赖 PA 回传的 Function 走各自已有入口。Machinery 挖掘到的实例可以作为选取案例的依据。实际选择一个候选用于运营时，使用正式 Scenario 重新提出，按其当前修订完成审阅和合并。
+目前可试跑声明式编辑和已登记的排程/出行 Function，例如 `SaveScheduleActivity`、`StageScheduleRecommendation`、`PlanEventTrip`、`findScheduleSlots`、`validateSchedule`、`evaluateSchedulePlanMetrics` 和 `evaluateTripBufferMetrics`。试跑使用当前发布的 Action 和实现，合并、外部来源调用及依赖 PA 回传的 Function 走各自已有入口。Machinery 挖掘到的实例可以作为选取案例的依据。实际选择一个候选用于运营时，使用正式 Scenario 重新提出，按其当前修订完成审阅和合并。
+
+EIGOS v61 发布了只读多维量化评估指标 `evaluateSchedulePlanMetrics`（可行性、硬冲突数、最小/平均衔接缓冲分钟数、总跨度、剩余空闲分钟数、日历利用率与风险分档）与 `evaluateTripBufferMetrics`（前置时间、到达余量、路线新鲜度与出发风险分），并提供幂等预置服务 `ontology_provision_scenario_evaluations`（或管理命令 `provision-scenario-evaluations`），一键在当前账号下创建固定证据修订的真实排程样本、3 个持久对比 Scenario（紧凑直达 vs 安全缓冲 vs 晚间扩充复盘）以及可重复运行的离线评测集（[Palantir Scenarios](https://www.palantir.com/docs/foundry/scenarios/overview)）。

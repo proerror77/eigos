@@ -87,13 +87,31 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
   // 1. Every non-ProcessLog ObjectType must belong to a TypeGroup and have active status.
   for (const object of document.objectTypes) {
     if (isProcessLog(object)) {
-      // 2. Every ProcessLog ObjectType must declare a Machinery state-transition model.
+      // 2. Every ProcessLog ObjectType must declare a Machinery state-transition model, SLA dwell targets, and conditional color metrics.
       if (!object.machinery || !object.machinery.states.length || !object.machinery.transitions.length) {
         violations.push({
           rule: 'machinery-required',
           resource: object.apiName,
           message: `ProcessLog ${object.apiName} must define machinery states and transitions`,
         });
+      } else {
+        const nonTerminalStates = object.machinery.states.filter(state => !state.terminal);
+        if (nonTerminalStates.length > 0 && !nonTerminalStates.some(state => typeof state.dwellSeconds === 'number' && state.dwellSeconds > 0)) {
+          violations.push({
+            rule: 'machinery-dwell-required',
+            resource: object.apiName,
+            message: `ProcessLog ${object.apiName} must declare dwellSeconds on non-terminal states`,
+          });
+        }
+        const nodeColors = object.machinery.metrics?.node?.colors;
+        const edgeColors = object.machinery.metrics?.edge?.colors;
+        if (!nodeColors || nodeColors.length < 2 || !edgeColors || edgeColors.length < 2) {
+          violations.push({
+            rule: 'machinery-color-metrics-required',
+            resource: object.apiName,
+            message: `ProcessLog ${object.apiName} must declare machinery.metrics.{node,edge}.colors thresholds`,
+          });
+        }
       }
       continue;
     }
@@ -229,6 +247,92 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
         message: `ObjectType ${objectType} must implement provider-neutral Interface ${interfaceType}`,
       });
     }
+  }
+
+  // 8. Palantir TypeClasses hygiene across semantic primitives, Objects, Properties, Interfaces, Actions, and Functions.
+  for (const sp of document.sharedProperties ?? []) {
+    if (!sp.typeClasses?.length) {
+      violations.push({
+        rule: 'type-classes-required',
+        resource: `SharedProperty:${sp.apiName}`,
+        message: `SharedProperty ${sp.apiName} must declare semantic typeClasses`,
+      });
+    }
+  }
+  for (const vt of document.valueTypes ?? []) {
+    if (!vt.typeClasses?.length) {
+      violations.push({
+        rule: 'type-classes-required',
+        resource: `ValueType:${vt.apiName}@${vt.version}`,
+        message: `ValueType ${vt.apiName}@${vt.version} must declare semantic typeClasses`,
+      });
+    }
+  }
+  for (const st of document.structTypes ?? []) {
+    if (!st.typeClasses?.length) {
+      violations.push({
+        rule: 'type-classes-required',
+        resource: `StructType:${st.apiName}`,
+        message: `StructType ${st.apiName} must declare semantic typeClasses`,
+      });
+    }
+  }
+  for (const object of document.objectTypes) {
+    const resolvedObj = model.object(object.apiName);
+    if (!object.typeClasses?.length) {
+      violations.push({
+        rule: 'type-classes-required',
+        resource: `ObjectType:${object.apiName}`,
+        message: `ObjectType ${object.apiName} must declare typeClasses`,
+      });
+    }
+    const pkProp = resolvedObj.properties[object.primaryKey];
+    if (!pkProp?.typeClasses?.some(tag => tag.kind === 'identity' && tag.name === 'primary_key')) {
+      violations.push({
+        rule: 'primary-key-type-class',
+        resource: `${object.apiName}.${object.primaryKey}`,
+        message: `${object.apiName}.${object.primaryKey} must carry typeClass identity:primary_key`,
+      });
+    }
+    const titleProp = resolvedObj.properties[object.titleProperty];
+    if (!titleProp?.typeClasses?.some(tag => tag.kind === 'hubble' && tag.name === 'title')) {
+      violations.push({
+        rule: 'title-property-type-class',
+        resource: `${object.apiName}.${object.titleProperty}`,
+        message: `${object.apiName}.${object.titleProperty} must carry typeClass hubble:title`,
+      });
+    }
+  }
+  for (const iface of document.interfaceTypes) {
+    if (!iface.typeClasses?.length) {
+      violations.push({
+        rule: 'type-classes-required',
+        resource: `InterfaceType:${iface.apiName}`,
+        message: `InterfaceType ${iface.apiName} must declare typeClasses`,
+      });
+    }
+  }
+
+  // 9. Cross-process Machinery execution gates & Scenario evaluation metrics presence.
+  const crossProcessGatedLogs = document.objectTypes.filter(obj =>
+    obj.machinery?.transitions.some(t => Boolean(t.execution?.requires?.length)),
+  );
+  if (crossProcessGatedLogs.length < 5) {
+    violations.push({
+      rule: 'machinery-cross-process-gates-required',
+      resource: document.id,
+      message: `Ontology must declare cross-process execution.requires gates on at least 5 ProcessLogs (found ${crossProcessGatedLogs.length})`,
+    });
+  }
+  const scenarioMetricFns = document.functionTypes.filter(fn =>
+    fn.typeClasses?.some(tag => tag.kind === 'evaluation' && tag.name === 'scenario_metric'),
+  );
+  if (scenarioMetricFns.length < 2) {
+    violations.push({
+      rule: 'scenario-evaluation-metrics-required',
+      resource: document.id,
+      message: `Ontology must publish at least 2 quantitative Scenario evaluation metric Functions (found ${scenarioMetricFns.length})`,
+    });
   }
 
   return violations;

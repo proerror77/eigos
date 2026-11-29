@@ -231,3 +231,10 @@ Grok 可用 `list_learned_hotel_workflows` 查找当前账号的已保存行程�
 工作台「我的状态触发规则」按当前账号与过程类型显示已配置的条件、效果、启用状态和本修订最近可见运行。转换统计分别展示模型预期和日志中观察到的来源或 Action。某条预期转换出现并不意味着已启用一条规则。
 
 升级数据库时运行 `npm run db:upgrade`。直接效果的运行无需关联已保存 Workflow，因此 `workflow_runs.workflow_id` 允许为空；`object_rules.effect_release` 记录效果绑定时的发布。已使用列级授权的管理服务需核对该列的读写权限。
+
+## EIGOS 业务实时监测规则与工作流预置包
+
+通过 `ontology_provision_eigos_automations` 服务（或管理命令 `provision-automations`）可按账号幂等装配 EIGOS 标准实时监测规则与工作流（对齐 [Palantir Automate](https://www.palantir.com/docs/foundry/automate/overview)）：
+
+- **运维与认知提案工作流**：餐位留座超时自动释放工作流、即时打车未知态原始订单回读工作流、行程连续性跨源联动重检工作流（具备 `manage_definition` 时自动发布至对应对象类型），以及在隔离 Scenario 内生成经 `validateSchedule` 校验方案的行程受阻认知重排提案工作流。
+- **实时状态与跨对象监测规则**：覆盖状态停留超时执行 Action（`TableCheckReservation` 留座超时释放、`DidiImmediateRide` 与 `LocalDeliveryCheckout` 状态不明回读）、跨关系级联复核（`FliggyHotelBooking` 退订沿 `dependentTrips` 触发 `ReviewTripHotelDependency`）、对象集关联字段变更触发（`ItineraryContinuity` 监测航班与酒店观测字段变化触发重检工作流）以及关键节点停留超时通知（`EventTrip` 授权未发车、`FliggyHotelBooking` 待确认超时）。
