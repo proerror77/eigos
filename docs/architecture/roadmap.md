@@ -4,6 +4,7 @@
 - 查询内核：[查询内核](query-kernel.md)
 - Functions、Scenarios 和 Machinery：[Palantir 对标计划](palantir-parity.md)
 - 动态感知本体后续演进（P1–P5，Wave 1–4）：[动态感知本体演进蓝图](dynamic-perception-ontology.md)
+- 商业交付底座（D1–D4，数据管线 / 跨层治理 / AI FDE / Apollo）：[商业交付底座架构与演进路线](delivery-platform-roadmap.md)
 
 规模按 PR 数估计，是当前的判断，会随调研调整。每个阶段都按项目规则交付：
 - PR 写明依据链接、实现边界和测试；
@@ -106,7 +107,20 @@ F1 的设计决定，以调研为依据，修正了对标计划原先"沿用 spa
 | 04.3 / 04.4 | 热点对象与自适应并发；统一资源预留 | 06.1–06.3 | 热点对象上的并发编辑不再整体排队 | 2 PR |
 | 09 规模化 | 分区、Saga、事件风暴、供应商治理、分层 Agent 运行时 | 上述各项 | [Foundry 设计与验收](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry/blob/main/docs/scaling.md) | 按瓶颈实施 |
 
+## 线五：商业交付底座（D1–D4）
+
+随着 Foundry `0.9.0`（含 `Organizations` 组织共享图谱与增量投影）与动态感知本体 Wave 1–4 落地，中段业务执行引擎已具备基础完整度；面向多客户复制交付的主要短板集中在上游数据工程、跨层变更联合验收、AI FDE 实施闭环与 Apollo 持续运维。总体设计与六维“第二个客户陌生 CRM”北极星验收见 [商业交付底座架构与演进路线](delivery-platform-roadmap.md)，D1 详细契约与数据模型见 [D1 实施方案](plans/delivery-d1-pipeline-fleet.md)。
+
+| 阶段 | 内容 | 依赖 | 验收 |
+| --- | --- | --- | --- |
+| D1 数据管线与 Fleet 清单 | 通用来源登记（文件 + Postgres）、输入快照、DataFusion + Wasm 多步转换构建、Data Expectations、入 `Indexing` 前的行级隔离（`quarantined_rows`）、字段级血缘；并行补两套独立安装的回执上报与 Fleet Registry | Foundry `0.9.0`（`Organizations`、F1、`Indexing`、`EntityResolution`） | 100 行输入可逐行解释（93 对象 + 4 归并 + 3 隔离），重跑幂等、权限覆盖样本与隔离行、Fleet 展示两套安装实时版本 |
+| D2 跨层候选与联合验收 | Candidate Bundle Manifest（管线 + 本体 + 组件 + Agent + 应用）、血缘影响分析、历史样本新旧双跑 diff、异步评测回执 + `requireReleaseEvaluation` 同步门禁 | D1、`Governance` | 字段语义变更可列出影响面并展示判定差异；评测失败阻断激活；`user_wins` 人工编辑保留 |
+| D3 AI FDE 与 AIP 运营 | MandoForge 受限实施工具（受治理采样 → 生成管线/映射草案 → 预览 diff → 分支提案）；打通 `agentRunId` 与 `execution_trace` / `buildId` 及版本化 Eval 门禁 | D2、`ModelEgress`、`eval:agent` | 陌生脱敏 CRM 样本下能产出可运行提案并标出歧义；单次 Agent Run 可追溯至授权、Action、对象与来源构建 |
+| D4 多客户 Solution 与 Apollo | 参数化行业 Solution 包与客户覆盖项；Apollo Release Channels、兼容矩阵、健康暂停晋级、召回标记与现场恢复演练 | D1–D3、`ontology-packages`、`deploy.mjs` | 同一 Solution 安装至两套隔离客户环境；单环境升级失败并 `recover` 时另一环境版本稳定无影响 |
+
 ## 顺序
+
+> **2026-11-29 优先级调整：** 商业交付纵切线 **D1–D4** 排为当前最高优先级，以“第二个客户陌生 CRM”作为端到端验收标尺；中段引擎其余深化项（C5/C6 基准、S2–S4、M2–M3、04.3/04.4、09 规模化）及可视化画布 / 传统 ML ModelOps 转为按客户场景或容量瓶颈触发推进。
 
 1. **第 0 波（现在）：**
    - K1 内核上线，直接用路由模式；
