@@ -7,7 +7,7 @@
 | 查餐厅 | `RestaurantDiscovery.search` | `RestaurantSearchResult` | `readRestaurantSearch`，绑定 `search` |
 | 查指定门店、日期、人数 | `RestaurantVisitReview.review` | `RestaurantVisitOption` | `readRestaurantVisit`，绑定 `visit` |
 | 选择 TableCheck 时段 | `RestaurantReservationOffer.prepare` | `TableCheckReservation` | `readTableCheckReservation`，绑定 `reservation` |
-| 确认、取消、对账 | `NetTableReservation.confirm`、`cancel`、`reconcile` | 传原 `TableCheckReservation` 引用 | `readTableCheckReservation`，绑定 `reservation` |
+| 确认、取消、对账 | `NetTableReservation.confirm`、`cancel`、`reconcile` | 传原 `TableCheckReservation` 或 `DiningReservation` 引用 | `readTableCheckReservation` / `readDiningReservation`，绑定 `reservation` |
 
 搜索接受 `query`、`city`、可选的 `providers`、`center`（GCJ-02）、`radiusMeters` 和每个来源的 `limit`。默认查高德、点评、TableCheck 和美团企业版。每路返回状态，同名门店按各供应商的原始标识分别保留。用搜索结果里的门店引用提交 `review`，输入 `venue`、当地 `date`、`partySize` 和可选的 `channel`。读回中的 `handoff` 表示有可打开的订座页。只有状态为 `observed` 的 `availableTimes` 是指定日期和人数的空位观察。
 

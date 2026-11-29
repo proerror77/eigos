@@ -1,6 +1,6 @@
 # 网络契约草案
 
-二期让用户的 PA、EIGOS 和商户 agent 用同一套 Ontology 契约协作。对话可以用自然语言，承诺必须是 Interface Action，带类型化参数并返回回执。第一版草案定义在 `packages/ontology/network-contract.ts`，作为独立的 `EigosNetwork` v1 文档发布。业务定义从 v46 起固定导入 v1 为 `Net`，由 `TableCheckReservation` 实现 `NetTableReservation`。
+二期让用户的 PA、EIGOS 和商户 agent 用同一套 Ontology 契约协作。对话可以用自然语言，承诺必须是 Interface Action，带类型化参数并返回回执。第一版草案定义在 `packages/ontology/network-contract.ts`，作为独立的 `EigosNetwork` v1 文档发布。业务定义从 v46 起固定导入 v1 为 `Net`，由 `TableCheckReservation` 和 `DiningReservation` 共同实现 `NetTableReservation`。
 
 ## 依据
 
@@ -56,16 +56,16 @@ imports: [{ ontology: 'EigosNetwork', version: '1', digest, namespace: 'Net', do
 
 `TableCheckReservation` 关联原 `RestaurantVisitOption` 和 `RestaurantSourceVenue`。准备操作记录确切供应商门店、当地日期、时间、人数和时段对应的绝对时间。确认 Action 用原条款摘要校验授权，使用 Distribution 在已批准门店锁位并提交。确认和取消分别记录外部操作，独立回查同一供应商预订。回执不完整时保留 `unknown`，用 `reconcile` 查原单。见[餐厅服务](../guides/restaurant-services.md)。
 
-## 订位试点的差距
+## 订位试点的对齐
 
-`tests/36-network-contract.test.ts` 逐项验证。现有 `DiningReservation` 补齐以下四处后能通过发布校验，缺任何一处都会失败：
+`tests/36-network-contract.test.ts` 逐项验证。`DiningReservation` 已补齐以下四处，并在发布定义中直接实现 `NetTableReservation`（与 `TableCheckReservation` 并列；缺任何一处都会在发布校验失败）：
 
-1. 条款字段（餐厅、城市、门店、日期、时间、人数）和 `termsDigest`、`receipts` 成为可映射的顶层属性。现在条款放在一个 `terms` 结构里。
-2. `state` 对齐契约的枚举：`prepared` 改为 `offered`，并增加 `canceled`。
-3. 增加取消 Action，映射到 `cancel`。
-4. `SubmitDiningTestReservation` 接收 `approval` 和 `contact`。
+1. 条款字段（`restaurant`、`city`、可选 `branch`、`date`、`time`、`partySize`、可选 `seating`）以及 `termsDigest`、`expiresAt`、`receipts` 均提升为可映射的顶层属性。
+2. `state` 对齐 `NetCommitment` 枚举（`offered`、`held`、`confirmed`、`fulfilled`、`canceled`、`expired`、`unknown`），原 `prepared` 改为 `offered`，并补齐 `DiningReservationStateLog` 的 Machinery 状态迁移。
+3. 新增 `CancelDiningTestReservation` 映射到 `NetTableReservation.cancel`，与 `SubmitDiningTestReservation`（`confirm`）和 `RefreshDiningTestReservation`（`reconcile`）构成完整闭环。
+4. `SubmitDiningTestReservation` 接收 `approval`（`termsDigest`、`approvedAt`）和 `contact`，核对条款摘要且不向对象持久化联系电话。
 
-试点现有的字段约束（名称长度、`HH:MM` 时间格式、最多 8 人）已经在契约范围内，不需要改。`hold` 是可选约束，试点不实现。
+试点现有的字段约束（名称长度、`HH:MM` 时间格式、最多 8 人）都在契约范围内。`hold` 是可选约束，试点不实现。`DiningReservation` 同时通过 `DiningReservationVenue` / `DiningReservationVisit` Link 关联 `RestaurantSourceVenue` 和可选 `RestaurantVisitOption`。
 
 ## 边界与后续
 
@@ -79,6 +79,6 @@ imports: [{ ontology: 'EigosNetwork', version: '1', digest, namespace: 'Net', do
 
 后续顺序：
 
-1. 订位试点补齐上述四处，定义升版，迁移 synthetic 数据。
+1. 订位试点已对齐 `NetTableReservation`（定义升版时迁移既有 synthetic 数据）。
 2. 做 A2A 扩展：Agent Card 声明契约摘要和实现的 Interface，消息的数据部件携带 Interface Action 调用，EIGOS 校验签名和条款摘要。
 3. 商户注册时，用 synthetic 数据把 `hold`、`confirm`、`cancel`、`reconcile` 跑一遍。回包通过契约校验、回执能验签，才能上架。
