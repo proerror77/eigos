@@ -688,7 +688,8 @@ const structMatchKeys = (schema: Record<string, unknown>, expectedKeys: readonly
 };
 
 for (const type of [...businessDefinition.objectTypes, ...businessDefinition.interfaceTypes]) {
-  for (const [propName, property] of Object.entries(type.properties)) {
+  type.properties = Object.fromEntries(Object.entries(type.properties).map(([propName, rawProperty]) => {
+    const property = structuredClone(rawProperty);
     const schema = property.schema;
     if (isNonNullStringSchema(schema)) {
       if (!property.sharedProperty) {
@@ -725,7 +726,8 @@ for (const type of [...businessDefinition.objectTypes, ...businessDefinition.int
         property.struct = { type: 'Money' };
       }
     }
-  }
+    return [propName, property];
+  }));
 }
 
 // TypeGroups covering 100% of business ObjectTypes (assigned AFTER all domains are composed).
@@ -736,7 +738,7 @@ businessDefinition.typeGroups = [
     description: 'Places, routes, immediate bookings, confirmations and source-backed price estimates',
     objectTypes: [...ride.objectTypes.map(type => type.apiName), petRideType, immediateRideType, 'ActionConfirmation'],
   },
-  amapTypeGroup,
+  structuredClone(amapTypeGroup),
   {
     apiName: 'Scheduling',
     displayName: '排程',
