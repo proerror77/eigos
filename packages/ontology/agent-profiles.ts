@@ -14,7 +14,9 @@ import {
 } from './local-delivery-trade.js';
 import { bookWithEndpoints, estimateWithEndpoints, immediateRideRouteLink } from './didi-ride-endpoints.js';
 import { bookImmediateRideAction, immediateRideInterface, immediateRideType, reconcileImmediateRideAction } from './didi-immediate-ride.js';
-import { amapObservations } from './amap-observations.js';
+import {
+  amapDrivingEstimateType, amapObservations, amapPointType, observeAmapDrivingAction,
+} from './amap-observations.js';
 import type { OntologyDocument } from './schema.js';
 
 export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
@@ -26,9 +28,9 @@ export const businessAgentProfiles: AgentProfile[] = [
     apiName: 'AmapTransport',
     terms: ['高德路线', '公交', '地铁', '骑行', '测距', '距离测量', '路况', '地理编码', '地址转坐标',
       'cycling route', 'transit route', 'traffic conditions', 'measure distance', 'geocode'],
-    objects: Object.values(amapObservations).map(item => item.type),
-    interfaces: Object.values(amapObservations).map(item => item.iface),
-    actions: Object.values(amapObservations).map(item => item.action),
+    objects: [...Object.values(amapObservations).map(item => item.type), amapPointType, amapDrivingEstimateType],
+    interfaces: [...Object.values(amapObservations).map(item => item.iface), 'Location', 'DrivingEstimate'],
+    actions: [...Object.values(amapObservations).map(item => item.action), observeAmapDrivingAction],
     functions: ['readAmapObservation'],
     instructions: [
       { action: 'ResolveAmapAddress', function: 'readAmapObservation',
@@ -39,6 +41,8 @@ export const businessAgentProfiles: AgentProfile[] = [
         text: 'Use MapDistanceMeasurement.measure for multiple origin points and one chosen destination. Report the requested distance mode.' },
       { action: 'InspectAmapTraffic', function: 'readAmapObservation',
         text: 'Use MapTrafficInspection.inspect for a known geographic rectangle. Preserve the observation time and unknown traffic status.' },
+      { action: observeAmapDrivingAction, function: 'readAmapObservation',
+        text: 'Use DrivingEstimate.observe on AmapDrivingEstimate for driving duration and distance between verified Location endpoints with explicit GCJ-02 or WGS-84 coordinates.' },
     ],
   },
   {

@@ -9,7 +9,7 @@ import { assertOntologyGovernance } from '../scripts/ontology-governance.js';
 
 test('five schema kinds resolve properties, directional links and action parameters', () => {
   const model = new Ontology(document);
-  assert.deepEqual(model.concreteTypes('Location'), ['Place']);
+  assert.deepEqual(new Set(model.concreteTypes('Location')), new Set(['Place', 'AmapQueryPoint']));
   assert.equal(model.propertyName('RideEstimate', 'PriceEstimate', 'amount'), 'estimatedAmount');
   assert.equal(model.navigation('Route', 'origin', 'RideEstimatable').target, 'Place');
   assert.equal(model.navigation('Place', 'departingRoutes').forward, false);

@@ -39,14 +39,14 @@ import { fliggyServicesDefinition as fliggy, marketplaceDefinition as marketplac
 import { fliggyFlightBookingDefinition } from '../../ontology/fliggy-flight-booking.js';
 import { fliggyHotelDefinition } from '../../ontology/fliggy-hotel.js';
 import { immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
-import { amapObservationDefinition } from '../../ontology/amap-observations.js';
+import { amapObservationDefinition, amapTypeGroup } from '../../ontology/amap-observations.js';
 import { didiReadDefinitions } from '../../ontology/didi-reads.js';
 import { didiOrderDefinitions, travelDefinition as travel } from '../../ontology/travel.js';
 import { paymentsDefinition as payments } from '../../ontology/payments.js';
 import { diningEvidence, diningResearchFunctions } from '../../ontology/dining.js';
 import { dianpingResearchFunctions } from '../../ontology/dianping.js';
 import { restaurantServices } from '../../ontology/restaurant-services.js';
-import { diningReservations, diningReservationType } from '../../ontology/dining-reservations.js';
+import { diningReservationMachinery, diningReservations, diningReservationType } from '../../ontology/dining-reservations.js';
 import { diningActivityInputSchema, jsonSchema, recommendScheduleSchema, scheduleRecommendationSchema, stageScheduleSchema } from '../../capabilities/scheduling/contracts.js';
 import { businessAgentProfiles } from '../../ontology/agent-profiles.js';
 
@@ -340,15 +340,7 @@ objectByName('TableCheckReservationStateLog').machinery = {
   ],
 };
 
-objectByName('DiningReservationStateLog').machinery = {
-  states: [{ name: 'prepared' }, { name: 'unknown' }, { name: 'confirmed', terminal: true }],
-  transitions: [
-    { from: null, to: 'prepared' },
-    { from: 'prepared', to: 'confirmed', action: 'SubmitDiningTestReservation' },
-    { from: 'prepared', to: 'unknown', action: 'SubmitDiningTestReservation' },
-    { from: 'unknown', to: 'confirmed', action: 'RefreshDiningTestReservation' },
-  ],
-};
+objectByName('DiningReservationStateLog').machinery = diningReservationMachinery;
 
 objectByName('ActionConfirmationStateLog').machinery = {
   states: [
@@ -750,12 +742,7 @@ businessDefinition.typeGroups = [
     description: 'Places, routes, immediate bookings, confirmations and source-backed price estimates',
     objectTypes: [...ride.objectTypes.map(type => type.apiName), petRideType, immediateRideType, 'ActionConfirmation'],
   },
-  {
-    apiName: 'Maps',
-    displayName: '地图与地理',
-    description: 'Geographic query points, route options, distance legs, traffic areas and map observations',
-    objectTypes: amapObservationDefinition.objectTypes.map(type => type.apiName),
-  },
+  amapTypeGroup,
   {
     apiName: 'Scheduling',
     displayName: '排程',
