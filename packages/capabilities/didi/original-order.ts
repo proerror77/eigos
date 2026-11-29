@@ -5,7 +5,8 @@ import type { FunctionContext } from '../../runtime/functions.js';
 
 export async function originalDidiRide(objects: FunctionContext['objects'], order: ObjectRef) {
   const trips = await objects.follow(order, 'trips');
-  const immediate = objects.model.links.has(immediateOrderLink) ? await objects.follow(order, 'immediateRides') : [];
+  const immediateLink = objects.model.links.get(immediateOrderLink);
+  const immediate = immediateLink ? await objects.follow(order, immediateLink.to.name) : [];
   const sources = [...trips, ...immediate];
   if (sources.length !== 1) throw new Conflict('Original ride authority is unavailable');
   return sources[0]!;

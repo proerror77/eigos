@@ -1,7 +1,16 @@
 import { z } from 'zod';
+import {
+  defineLink,
+  defineObject,
+  defineProperties,
+  identityMap,
+  isoTimestamp as time,
+  jsonSchema as json,
+  minorAmountString,
+  sha256Digest,
+} from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { classificationSchema } from './classification.js';
-import { json, time } from './service-contracts.js';
 import { didiOrderEvidence } from './travel.js';
 
 export const immediateRideType = 'DidiImmediateRide';
@@ -12,8 +21,8 @@ export const bookImmediateRideAction = 'BookDidiImmediateRide';
 export const immediateRideApprovalCapability = 'ride.confirm_immediate_order';
 export const immediateApprovalLink = 'ImmediateDidiApproval';
 export const immediateOrderLink = 'ImmediateDidiOrder';
-const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const amount = z.string().regex(/^(0|[1-9]\d{0,17})$/);
+const digest = sha256Digest;
+const amount = minorAmountString;
 export const immediateFare = z.strictObject({
   category: z.string().min(1).max(500),
   vehicle: z.string().min(1).max(500),
@@ -54,30 +63,27 @@ export const immediateRideResult = immediateRideRecord.omit({ sourceAuthority: t
 
 export function didiImmediateRideDefinition(parameters: Record<string, unknown>):
   Pick<OntologyDocument, 'objectTypes' | 'interfaceTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes'> {
-  const properties = Object.fromEntries(Object.entries(immediateRideRecord.shape).map(([name, shape]) =>
-    [name, { description: name, required: !shape.isOptional(), schema: json(shape) }]));
+  const properties = defineProperties(immediateRideRecord.shape);
   const scope = { objectTypes: [immediateRideType, 'DidiRideOrder'], linkTypes: [immediateOrderLink] };
   const functionName = 'bookDidiImmediateRide';
   const description = 'Resolve pickup and destination, then book a DiDi ride now only after the authenticated PA confirms an exact available vehicle and fare estimate on this task.';
   const reconcileDescription = 'Verify the original DiDi dispatch and update the existing ride from the original receipt and readback.';
   return {
-    objectTypes: [{
-      apiName: immediateRideType, displayName: '滴滴即时叫车', description, primaryKey: 'id', titleProperty: 'name', classificationProperty: 'locationClassification', properties,
+    objectTypes: [defineObject({
+      apiName: immediateRideType, displayName: '滴滴即时叫车', description, classificationProperty: 'locationClassification', properties,
       interfaces: { [immediateRideInterface]: { properties: { state: 'state' }, links: {}, actions: {
-        book: { action: bookImmediateRideAction, parameters: Object.fromEntries(
-          Object.keys(parameters.properties as Record<string, unknown>).map(name => [name, name])),
-        },
+        book: { action: bookImmediateRideAction, parameters: identityMap(Object.keys(parameters.properties as Record<string, unknown>)) },
       } } },
-    }],
+    })],
     interfaceTypes: [{
       apiName: immediateRideInterface, description, properties: { state: properties.state! }, optionalProperties: [],
       links: {}, actions: { book: { parameters, objectParameters: {}, required: true } },
     }],
-    linkTypes: [{
+    linkTypes: [defineLink({
       apiName: immediateOrderLink, description: 'Original DiDi order acknowledged for an immediate booking.',
       from: { type: immediateRideType, name: 'order', cardinality: 'one' },
-      to: { type: 'DidiRideOrder', name: 'immediateRides', cardinality: 'one' },
-    }],
+      to: { type: 'DidiRideOrder', name: 'immediateRide', cardinality: 'one' },
+    })],
     functionTypes: [{
       apiName: functionName, description, source: 'Didi', edits: true, parameters, returns: json(objectRefSchema),
       dependencies: { ...scope, objectTypes: [...scope.objectTypes, 'Place', 'SourceReceipt'], dataSources: ['DidiPlaces', 'DidiEstimates'],

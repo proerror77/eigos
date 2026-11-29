@@ -5,6 +5,7 @@ import { document, fixture, principal } from './fixture.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Metadata, PublishedOntology } from '../packages/runtime/metadata.js';
 import { digest } from '../packages/core/identity.js';
+import { assertOntologyGovernance } from '../scripts/ontology-governance.js';
 
 test('five schema kinds resolve properties, directional links and action parameters', () => {
   const model = new Ontology(document);
@@ -15,7 +16,7 @@ test('five schema kinds resolve properties, directional links and action paramet
   assert.equal(model.resolveTypeAction('RideRequest', 'RideInquiry', 'estimate', { city: '上海市', origin: 'a', destination: 'b' }).action, 'EstimateRide');
 });
 test('missing mappings and ambiguous link names fail at publication', () => {
-  const missing = structuredClone(document); delete missing.objectTypes[0]!.interfaces.Location!.properties.city;
+  const missing = structuredClone(document); delete missing.objectTypes[0]!.interfaces.Location!.properties.coordinates;
   assert.throws(() => new Ontology(missing), /mapping/);
   const duplicate = structuredClone(document); duplicate.linkTypes.push({ ...duplicate.linkTypes[0]!, apiName: 'Duplicate' });
   assert.throws(() => new Ontology(duplicate), /Ambiguous/);
@@ -24,8 +25,7 @@ test('missing mappings and ambiguous link names fail at publication', () => {
 test('multiple provider types share a business Interface while retaining distinct concrete link mappings',()=>{
   const definition=structuredClone(document),other=structuredClone(definition.objectTypes.find(type=>type.apiName==='RollingGoHotelOffer')!);
   other.apiName='SyntheticHotelOffer';other.displayName='Second synthetic provider';
-  other.interfaces.ServiceOffering!.links={source:'evidence',plans:'selectedPlans'};
-  other.interfaces.HotelOffer!.links={plans:'selectedPlans'};
+  other.interfaces.HotelOffer!.links={source:'evidence',plans:'selectedPlans'};
   other.properties.priceKind!.schema={type:'string',const:'room_rate'};
   definition.objectTypes.push(other);
   definition.linkTypes.push({apiName:'SyntheticHotelEvidence',description:'Fixture source mapping',from:{type:other.apiName,name:'evidence',cardinality:'one'},to:{type:'RollingGoHotelSearch',name:'syntheticCurrent',cardinality:'many'}},
@@ -137,4 +137,19 @@ test('publication rejects invalid derived paths, cardinalities, types and cycles
     const release = await f.metadata.publish(body, f.capabilities, f.publisher);
     assert.equal((await new Objects(f.db, release, f.access).read(ref)).properties.originLatitude, null);
   } finally { await f.close(); }
+});
+
+test('Eigos ontology passes Palantir governance checks and real Interface inheritance', () => {
+  const model = new Ontology(document);
+  assert.doesNotThrow(() => assertOntologyGovernance(document, model));
+  assert.equal(model.implements('DidiRideOrder', 'CancelableRideOrder'), true);
+  assert.equal(model.implements('DidiRideOrder', 'RideOrder'), true);
+  assert.equal(model.implements('TaobaoProductOffer', 'MarketplaceProductOffer'), true);
+  assert.equal(model.implements('TaobaoProductOffer', 'ProductOffer'), true);
+  assert.equal(model.implements('TaobaoProductOffer', 'ServiceOffering'), true);
+  assert.equal(model.implements('LumaEventSearch', 'EventSearch'), true);
+  assert.equal(model.implements('LumaEventSearch', 'ServiceSearchResult'), true);
+  assert.equal(model.implements('RideRequest', 'RideInquiryBase'), true);
+  assert.equal(model.implements('RideRequest', 'RideInquiry'), true);
+  assert.equal(model.implements('RideRequest', 'RideInquiryWithPlaceClues'), true);
 });

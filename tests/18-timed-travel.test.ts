@@ -485,16 +485,35 @@ test('the PA inbox exposes the correlated scheduled request only to its owner wi
 test('an ordinary scheduled trip authorized before hotel dependency publication keeps its contract', async () => {
   const previous = structuredClone(document);
   previous.version = '40';
-  const tripType = previous.objectTypes.find(type => type.apiName === 'EventTrip')!;
-  delete tripType.properties.hotelBooking;
-  delete tripType.properties.pendingHotelDependencyReview;
   const transition = previous.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery!;
   transition.transitions = transition.transitions.filter(item => item.action !== 'ReviewTripHotelDependency');
-  previous.objectTypes = previous.objectTypes.filter(type => !tripHotelDependencyDefinition.objectTypes.some(item => item.apiName === type.apiName));
-  previous.linkTypes = previous.linkTypes.filter(link => !tripHotelDependencyDefinition.linkTypes.some(item => item.apiName === link.apiName));
-  previous.functionTypes = previous.functionTypes.filter(fn => !tripHotelDependencyDefinition.functionTypes.some(item => item.apiName === fn.apiName));
-  previous.actionTypes = previous.actionTypes.filter(action =>
-    action.apiName !== executeHotelDependentTrip && !tripHotelDependencyDefinition.actionTypes.some(item => item.apiName === action.apiName));
+  const removedTypes = new Set(tripHotelDependencyDefinition.objectTypes.map(item => item.apiName));
+  const removedLinks = new Set(tripHotelDependencyDefinition.linkTypes.map(item => item.apiName));
+  previous.objectTypes = previous.objectTypes.filter(type => !removedTypes.has(type.apiName));
+  previous.linkTypes = previous.linkTypes.filter(link => !removedLinks.has(link.apiName));
+  for (const group of previous.typeGroups ?? []) group.objectTypes = group.objectTypes.filter(name => !removedTypes.has(name));
+  const removedFunctions = new Set([
+    ...tripHotelDependencyDefinition.functionTypes.map(item => item.apiName),
+    ...previous.functionTypes
+      .filter(fn => (fn.dependencies?.objectTypes ?? []).some(name => removedTypes.has(name))
+        || (fn.dependencies?.linkTypes ?? []).some(name => removedLinks.has(name)))
+      .map(fn => fn.apiName),
+  ]);
+  previous.functionTypes = previous.functionTypes.filter(fn => !removedFunctions.has(fn.apiName));
+  const removedActions = new Set([
+    executeHotelDependentTrip,
+    ...tripHotelDependencyDefinition.actionTypes.map(item => item.apiName),
+    ...previous.actionTypes.filter(action => Boolean(action.function && removedFunctions.has(action.function))).map(action => action.apiName),
+  ]);
+  previous.actionTypes = previous.actionTypes.filter(action => !removedActions.has(action.apiName));
+  for (const profile of previous.agentProfiles ?? []) {
+    if (profile.objects) profile.objects = profile.objects.filter(name => !removedTypes.has(name));
+    if (profile.links) profile.links = profile.links.filter(name => !removedLinks.has(name));
+    if (profile.functions) profile.functions = profile.functions.filter(name => !removedFunctions.has(name));
+    if (profile.actions) profile.actions = profile.actions.filter(name => !removedActions.has(name));
+    if (profile.instructions) profile.instructions = profile.instructions.filter(item =>
+      (!item.action || !removedActions.has(item.action)) && (!item.function || !removedFunctions.has(item.function)));
+  }
   previous.actionTypes.find(action => action.apiName === 'AuthorizeEventTrip')!.submissionCriteria = [];
   const p = await prepare(false, previous);
   try {
@@ -531,8 +550,7 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     const baseline = (await graph.read(trip)).properties;
     const addTrip = async (id: string, state: string, scheduleId: string | null, depends: boolean) => {
       const ref = { type: 'EventTrip', id };
-      const { hotelBooking: _binding, ...properties } = baseline;
-      await graph.create(ref, { ...properties, id, state: 'proposed', scheduleId: null, permit: null });
+      await graph.create(ref, { ...baseline, id, state: 'proposed', scheduleId: null, permit: null });
       await graph.link({ type: 'TripPlan', from: ref, to: p.p.plan });
       if (depends) await apply('BindTripHotelBooking',
         { plan: p.p.plan, trip: ref, booking, revision: (await graph.read(ref)).revision }, 'bind-' + id);
