@@ -18,7 +18,15 @@ type Endpoint = z.infer<typeof amapRouteInput>['origin'];
 type ConfirmedPoint = { point: Omit<Point, 'id'>; original?: ObjectData };
 const number = z.union([z.number(), z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number)]).pipe(z.number().nonnegative());
 const whole = number.transform(Math.round);
-const dereference = (row: ObjectData) => ({ ...amapPointRecord.parse(row.properties), ref: row.ref });
+const stripLocation = (properties: Record<string, unknown>) => {
+  const { location: _location, ...rest } = properties;
+  return rest;
+};
+const stripBounds = (properties: Record<string, unknown>) => {
+  const { bounds: _bounds, ...rest } = properties;
+  return rest;
+};
+const dereference = (row: ObjectData) => ({ ...amapPointRecord.parse(stripLocation(row.properties)), ref: row.ref });
 const id = (ref: ObjectRef, type: string, role: string | number) => ({ type, id: digest([ref.id, type, role]) });
 const relation = (type: string, from: ObjectRef, to: ObjectRef) => ({ type, from, to });
 
@@ -27,7 +35,7 @@ async function endpoint(graph: Graph, value: Endpoint): Promise<ConfirmedPoint> 
     name: value.name ?? pointText(value.point), cityCode: value.cityCode, adcode: value.adcode } };
   if (value.place.type !== amapPointType) throw new Conflict('Use a point returned by the original Amap observation');
   const original = await graph.read(value.place);
-  const { id: _id, ...point } = amapPointRecord.parse(original.properties);
+  const { id: _id, ...point } = amapPointRecord.parse(stripLocation(original.properties));
   return { original, point: { ...point, cityCode: value.cityCode ?? point.cityCode, adcode: value.adcode ?? point.adcode } };
 }
 async function savePoint(graph: Pick<Objects, 'read' | 'create'>, observation: ObjectRef, role: string | number, value: ConfirmedPoint) {
@@ -37,7 +45,8 @@ async function savePoint(graph: Pick<Objects, 'read' | 'create'>, observation: O
     return current.ref;
   }
   const ref = id(observation, amapPointType, role);
-  await graph.create(ref, { id: ref.id, ...value.point });
+  const location = { lat: value.point.point.latitude, lng: value.point.point.longitude, crs: 'GCJ-02' as const };
+  await graph.create(ref, { id: ref.id, ...value.point, location });
   return ref;
 }
 
@@ -132,7 +141,18 @@ export function amapObservationFunctions(source: AmapResolver): ReadonlyMap<stri
         const area = id(ref, amapAreaType, 'area');
         await graph.create(ref, amapTrafficRecord.parse({ ...receipt(ref, '高德区域路况', input, report),
           status, description: report.description ?? null, roadCount: report.roads?.length ?? 0 }));
-        await graph.create(area, { id: area.id, name: '路况查询矩形', southwest, northeast });
+        const bounds = {
+          type: 'Polygon' as const,
+          crs: 'GCJ-02' as const,
+          coordinates: [[
+            [southwest.longitude, southwest.latitude],
+            [northeast.longitude, southwest.latitude],
+            [northeast.longitude, northeast.latitude],
+            [southwest.longitude, northeast.latitude],
+            [southwest.longitude, southwest.latitude],
+          ]],
+        };
+        await graph.create(area, { id: area.id, name: '路况查询矩形', southwest, northeast, bounds });
         await graph.link(relation(links.trafficArea, ref, area));
       });
     }],
@@ -169,7 +189,7 @@ export function amapObservationFunctions(source: AmapResolver): ReadonlyMap<stri
           ...amapDistanceLegRecord.parse(row.properties), origin: dereference(await one(row.ref, 'origin')),
         })))).sort((a, b) => a.originIndex - b.originIndex) };
       if (observation.type === types.traffic.type) return { observation, kind: 'traffic', data: amapTrafficRecord.parse(data),
-        area: amapTrafficAreaRecord.parse((await one(observation, 'area')).properties) };
+        area: amapTrafficAreaRecord.parse(stripBounds((await one(observation, 'area')).properties)) };
       if (observation.type === types.geocode.type) return { observation, kind: 'geocode', data: amapGeocodeRecord.parse(data),
         candidates: (await graph.follow(observation, 'candidates')).map(dereference) };
       throw new Conflict('请引用原高德观察记录。');

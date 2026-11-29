@@ -11,6 +11,9 @@ import { calendarJourneyDefinition as journey, journeyType } from '../../ontolog
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
 import { decisionInterfaces } from '../../ontology/decision-definition.js';
 import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
+import { eventTripDecisionDefinition, eventTripDecisionType } from '../../ontology/event-trip-decisions.js';
+import { spatialSearchDefinition } from '../../ontology/spatial-search.js';
+import { listenerDefinition } from '../../ontology/listeners.js';
 import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
 import { flightDefinition as flight, flightWatchType } from '../../ontology/flight.js';
@@ -63,12 +66,37 @@ const diningActivityFunction: OntologyDocument['functionTypes'][number] = {
 };
 /** Domain packages compose into one published authority, never independent task stores. */
 export const businessDefinition: OntologyDocument = {
-  id: ride.id, version: '54',
+  id: ride.id, version: '55',
   agentProfiles: businessAgentProfiles,
-  decisionPolicies: [...(itineraryDecisionDefinition.decisionPolicies ?? [])],
-  objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...mcdonalds.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
-  linkTypes: [...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes, ...flight.linkTypes, ...payments.linkTypes,...luckin.linkTypes,...mcdonalds.linkTypes,...applications.linkTypes,...documents.linkTypes,...itineraryDecisionDefinition.linkTypes], functionTypes: [...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes, ...flight.functionTypes,flightPositionFunction, ...payments.functionTypes,...deliveryFunctions,...locationFunctions,...mapFunctions,...luckin.functionTypes,...mcdonalds.functionTypes,...applications.functionTypes,...documents.functionTypes,localEmbeddingDefinition,...itineraryDecisionDefinition.functionTypes],
-  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...mcdonalds.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions], dataSources: [...ride.dataSources, ...scheduling.dataSources, ...services.dataSources, ...itineraryDecisionDefinition.dataSources],
+  decisionPolicies: [
+    ...(itineraryDecisionDefinition.decisionPolicies ?? []),
+    ...(eventTripDecisionDefinition.decisionPolicies ?? []),
+  ],
+  objectTypes: [
+    ...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes,
+    ...flight.objectTypes, ...payments.objectTypes, ...luckin.objectTypes, ...mcdonalds.objectTypes, ...applications.objectTypes,
+    ...documents.objectTypes, scenarioObjectType,
+    ...itineraryDecisionDefinition.objectTypes, ...eventTripDecisionDefinition.objectTypes, ...listenerDefinition.objectTypes,
+  ],
+  interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
+  linkTypes: [
+    ...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes,
+    ...flight.linkTypes, ...payments.linkTypes, ...luckin.linkTypes, ...mcdonalds.linkTypes, ...applications.linkTypes,
+    ...documents.linkTypes, ...itineraryDecisionDefinition.linkTypes, ...eventTripDecisionDefinition.linkTypes,
+  ],
+  functionTypes: [
+    ...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes,
+    ...flight.functionTypes, flightPositionFunction, ...payments.functionTypes, ...deliveryFunctions, ...locationFunctions,
+    ...mapFunctions, ...luckin.functionTypes, ...mcdonalds.functionTypes, ...applications.functionTypes, ...documents.functionTypes,
+    localEmbeddingDefinition,
+    ...itineraryDecisionDefinition.functionTypes, ...eventTripDecisionDefinition.functionTypes,
+    ...spatialSearchDefinition.functionTypes, ...listenerDefinition.functionTypes,
+  ],
+  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...mcdonalds.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions],
+  dataSources: [
+    ...ride.dataSources, ...scheduling.dataSources, ...services.dataSources,
+    ...itineraryDecisionDefinition.dataSources, ...eventTripDecisionDefinition.dataSources, ...listenerDefinition.dataSources,
+  ],
 };
 businessDefinition.objectTypes.push(...amapObservationDefinition.objectTypes);
 businessDefinition.interfaceTypes.push(...amapObservationDefinition.interfaceTypes);
@@ -202,7 +230,9 @@ for(const group of businessDefinition.typeGroups)for(const name of group.objectT
 for(const fn of businessDefinition.functionTypes){
   if(fn.apiName==='embedTextLocal' || fn.apiName===geometryUploadCriterion){fn.dependencies={};continue;}
   if(travelHandoffDefinition.functionTypes.includes(fn) || restaurantServices.functionTypes.includes(fn) ||
-    tableCheckReservations.functionTypes.includes(fn) || merchantAgentDefinition.functionTypes.includes(fn))continue;
+    tableCheckReservations.functionTypes.includes(fn) || merchantAgentDefinition.functionTypes.includes(fn) ||
+    itineraryDecisionDefinition.functionTypes.includes(fn) || eventTripDecisionDefinition.functionTypes.includes(fn) ||
+    spatialSearchDefinition.functionTypes.includes(fn) || listenerDefinition.functionTypes.includes(fn))continue;
   if(personalPlaceDefinition.functionTypes.includes(fn)||documents.functionTypes.includes(fn)||fliggy.functionTypes.includes(fn)||marketplace.functionTypes.includes(fn)||localDeliveryDefinition.functionTypes.includes(fn)||localDeliveryTradeDefinition.functionTypes.includes(fn)||fliggyHotelDefinition.functionTypes.includes(fn)||fliggyFlightBookingDefinition.functionTypes.includes(fn)||diningResearchFunctions.includes(fn)||dianpingResearchFunctions.includes(fn)||diningReservations.functionTypes.includes(fn)||petRideDefinition.functionTypes.includes(fn)||fn===diningActivityFunction)continue;
   if(fn === flightPositionFunction || journey.functionTypes.includes(fn) || flight.functionTypes.includes(fn) || payments.functionTypes.includes(fn) || deliveryFunctions.includes(fn) || locationFunctions.includes(fn) || mapFunctions.includes(fn) || luckin.functionTypes.includes(fn) || mcdonalds.functionTypes.includes(fn))continue;
   if(ride.functionTypes.some(item=>item.apiName===fn.apiName)){
@@ -382,6 +412,7 @@ businessDefinition.actionTypes.push(...rideWatchDefinition.actionTypes);
 addProcessLogs(businessDefinition, [
   { type: itineraryType, property: 'state' },
   { type: itineraryDecisionType, property: 'state' },
+  { type: eventTripDecisionType, property: 'state' },
   { type: rideWatchType, property: 'state' },
   { type: immediateRideType, property: 'state' },
   { type: 'DidiRideOrder', property: 'state' },
@@ -512,6 +543,23 @@ for (const provider of localDeliveryProviders) {
 }
 
 businessDefinition.objectTypes.find(type => type.apiName === 'ItineraryContinuityDecisionStateLog')!.machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
+  ],
+};
+
+businessDefinition.objectTypes.find(type => type.apiName === 'EventTripDecisionStateLog')!.machinery = {
   states: [
     { name: 'pending_observation' },
     { name: 'ready_for_review' },

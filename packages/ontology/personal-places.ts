@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { type OntologyDocument } from './schema.js';
+import { geopointJsonSchema, geopointSchema } from './geospatial.js';
+import { objectRefSchema, type OntologyDocument } from './schema.js';
 import type { Classification } from './classification.js';
 import { json } from './service-contracts.js';
 
@@ -9,6 +10,13 @@ export const personalPlaceHistoryLink = 'PersonalPlaceVersions';
 export const currentPersonalPlaceVersionLink = 'PersonalPlaceCurrentVersion';
 export const savePersonalPlace = 'SavePersonalPlace';
 export const personalPlaceEdit = 'savePersonalPlace';
+export const attachPersonalPlaceLocationAction = 'AttachPersonalPlaceLocation';
+export const attachPersonalPlaceLocationFunction = 'attachPersonalPlaceLocation';
+export const attachPersonalPlaceLocationInput = z.strictObject({
+  version: objectRefSchema,
+  expectedRevision: z.number().int().positive(),
+  location: geopointSchema,
+});
 export const personalPlaceRole = z.enum(['home', 'work']);
 export const privateLocation: Classification = { sensitivity: 'CONFIDENTIAL', compartments: [] };
 export const placeAddress = z.string().trim().min(1).max(240);
@@ -42,7 +50,15 @@ export const personalPlaceDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
   }, {
     apiName: personalPlaceVersionType, displayName: '常用地点版本',
     description: 'An immutable, owner-confirmed version of a personal place address.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {}, properties: properties(personalPlaceVersionRecord.shape),
+    primaryKey: 'id', titleProperty: 'name', interfaces: {}, properties: {
+      ...properties(personalPlaceVersionRecord.shape),
+      location: {
+        description: 'Owner-confirmed explicit-CRS geopoint for private spatial queries.',
+        required: false,
+        schema: geopointJsonSchema,
+        classification: privateLocation,
+      },
+    },
   }],
   linkTypes: [{
     apiName: personalPlaceHistoryLink, description: 'All confirmed versions of this personal place.',
@@ -56,10 +72,26 @@ export const personalPlaceDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
   actionTypes: [{
     apiName: savePersonalPlace, description, parameters: json(personalPlaceInput),
     objectParameters: {}, submissionCriteria: [], function: personalPlaceEdit, classification: privateLocation,
+  }, {
+    apiName: attachPersonalPlaceLocationAction,
+    description: 'Attach a verified explicit-CRS geopoint to an existing owner-confirmed PersonalPlaceVersion.',
+    parameters: json(attachPersonalPlaceLocationInput),
+    objectParameters: { version: personalPlaceVersionType },
+    submissionCriteria: [],
+    function: attachPersonalPlaceLocationFunction,
+    classification: privateLocation,
   }],
   functionTypes: [{
     apiName: personalPlaceEdit, description, parameters: json(personalPlaceInput), returns: json(personalPlaceRef),
     dependencies: { objectTypes: [personalPlaceType, personalPlaceVersionType],
       linkTypes: [personalPlaceHistoryLink, currentPersonalPlaceVersionLink] }, edits: true, classification: privateLocation,
+  }, {
+    apiName: attachPersonalPlaceLocationFunction,
+    description: 'Attach a verified explicit-CRS geopoint to an existing owner-confirmed PersonalPlaceVersion.',
+    parameters: json(attachPersonalPlaceLocationInput),
+    returns: json(personalPlaceVersionRef),
+    dependencies: { objectTypes: [personalPlaceVersionType] },
+    edits: true,
+    classification: privateLocation,
   }],
 };

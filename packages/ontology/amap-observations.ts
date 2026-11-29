@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geopointJsonSchema, geoshapeJsonSchema } from './geospatial.js';
 import { adcode, gcjPoint, mapAddress } from './maps.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
@@ -99,11 +100,23 @@ const properties = (shape: z.ZodRawShape) => Object.fromEntries(Object.entries(s
 const object = (apiName: string, displayName: string, schema: z.ZodObject, description = displayName) => ({
   apiName, displayName, description, primaryKey: 'id', titleProperty: 'name', properties: properties(schema.shape), interfaces: {},
 });
+const pointObject = object(amapPointType, '高德地点坐标', amapPointRecord);
+pointObject.properties.location = {
+  description: 'Native explicit-CRS geopoint (GCJ-02) for Rust R-Tree spatial queries.',
+  required: false,
+  schema: geopointJsonSchema,
+};
+const areaObject = object(amapAreaType, '高德路况查询区域', amapTrafficAreaRecord);
+areaObject.properties.bounds = {
+  description: 'Native explicit-CRS geoshape polygon (GCJ-02) for Rust R-Tree spatial containment queries.',
+  required: false,
+  schema: geoshapeJsonSchema,
+};
 const objectTypes = [
-  object(amapPointType, '高德地点坐标', amapPointRecord),
+  pointObject,
   object(amapRouteOptionType, '高德路线方案', amapRouteOptionRecord),
   object(amapDistanceLegType, '高德距离测量结果', amapDistanceLegRecord),
-  object(amapAreaType, '高德路况查询区域', amapTrafficAreaRecord),
+  areaObject,
   ...families.map(item => ({
     ...object(item.type, item.action, item.record, item.description),
     interfaces: { [item.iface]: { properties: { name: 'name' },

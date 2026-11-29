@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
 import { json, time } from './service-contracts.js';
+import { timeSeriesRefJsonSchema, timeSeriesRefSchema } from './time-series.js';
 
 export const rideWatchType = 'DidiRideWatch';
 export const rideWatchState = z.enum([
@@ -56,6 +57,7 @@ export const rideWatchFields = observation.extend({
   scheduleId: z.string().min(1), sourceAuthority: z.string().min(1),
   notifyArrival: z.boolean(), failures: z.number().int().min(0).max(3),
   trackSeries: geotemporalSeriesRefSchema.optional(),
+  etaSeries: timeSeriesRefSchema.optional(),
 });
 export const rideWatchRead = observation.extend({
   watch: ref, order: ref, revision: z.number().int().positive(),
@@ -77,12 +79,17 @@ export const rideWatchDefinition: OntologyDocument = {
     primaryKey: 'id', titleProperty: 'name', interfaces: {},
     properties: {
       ...Object.fromEntries(Object.entries(rideWatchFields.shape)
-        .filter(([name]) => name !== 'trackSeries')
+        .filter(([name]) => name !== 'trackSeries' && name !== 'etaSeries')
         .map(([name, schema]) => [name, { description: name, required: true, schema: json(schema) }])),
       trackSeries: {
         description: 'Independent geotemporal trajectory series reference (explicit CRS) for driver telemetry.',
         required: false,
         schema: geotemporalSeriesRefJsonSchema,
+      },
+      etaSeries: {
+        description: 'Independent numeric time-series reference for observed driver ETA minutes.',
+        required: false,
+        schema: timeSeriesRefJsonSchema,
       },
     },
   }],

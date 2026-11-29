@@ -40,7 +40,7 @@ test('the function host keeps only components that import allowed interfaces and
   assert.deepEqual(await host.upload(echo), { sha256: uploaded.sha256, cached: true });
   const health = await host.health();
   assert.equal(health.world, 'eigos:function/handler@0.2.0');
-  assert.equal(health.protocol, 4);
+  assert.equal(health.protocol, 5);
   assert.equal(health.components, 1);
 }));
 

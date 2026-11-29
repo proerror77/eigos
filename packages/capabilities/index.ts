@@ -36,8 +36,8 @@ import { luckinFunctions } from './luckin/functions.js';
 import { mcdonaldsFunctions } from './mcdonalds/functions.js';
 import type { DeliveryConnectionPaths } from './local-delivery/mcp.js';
 import { deliveryAddressFunctions } from './local-delivery/addresses.js';
-import { savePersonalPlace } from './personal-places.js';
-import { personalPlaceEdit } from '../ontology/personal-places.js';
+import { attachPersonalPlaceLocation, savePersonalPlace } from './personal-places.js';
+import { attachPersonalPlaceLocationFunction, personalPlaceEdit } from '../ontology/personal-places.js';
 import { localDeliveryFunctions } from './local-delivery/functions.js';
 import { localDeliveryTradeFunctions } from './local-delivery/trade-functions.js';
 import { marketplaceFunctions } from './marketplace/functions.js';
@@ -61,6 +61,10 @@ import { transferDecisionFunctions, transferDecisionSupport, transferObservation
 import { transferObservationSource } from '../ontology/hotel-transfer-decisions.js';
 import { itineraryDecisionFunctions, itineraryDecisionObservationProjection } from './scheduling/itinerary-decisions.js';
 import { itineraryDecisionObservationSource } from '../ontology/itinerary-decisions.js';
+import { eventTripDecisionFunctions, eventTripDecisionObservationProjection } from './scheduling/event-trip-decisions.js';
+import { eventTripDecisionObservationSource } from '../ontology/event-trip-decisions.js';
+import { spatialSearchFunctions } from './spatial-search.js';
+import { listenerFunctions, listenerProjections } from './listeners/index.js';
 import { serviceFunctions, serviceProjections } from './services/functions.js';
 import { configuredServices, unavailableServices, type ServiceResolver } from './services/sources.js';
 import type { Sources } from '../runtime/sources.js';
@@ -142,6 +146,9 @@ export function createCapabilities(
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
     ...itineraryDecisionFunctions(db),
+    ...eventTripDecisionFunctions(db),
+    ...spatialSearchFunctions(),
+    ...listenerFunctions(),
     ...diningResearch(connections.xiaohongshu, connections.xiaohongshuFetch),
     ...dianpingFunctions(connections.dianping, connections.dianpingFetch),
     ...restaurantFunctions(getFunctions, {
@@ -157,6 +164,7 @@ export function createCapabilities(
     ...serviceFunctions(db, services, () => sources),
     ...marketplaceFunctions(services),
     [personalPlaceEdit, savePersonalPlace],
+    [attachPersonalPlaceLocationFunction, attachPersonalPlaceLocation],
     ...deliveryAddressFunctions(connections.localDelivery ?? {}, connections.localDeliveryFetch),
     ...localDeliveryFunctions(connections.localDelivery ?? {}, connections.localDeliveryFetch),
     ...localDeliveryTradeFunctions(db, connections.localDelivery ?? {}, connections.localDeliveryFetch),
@@ -190,6 +198,8 @@ export function createCapabilities(
       ...serviceProjections(services),
       [transferObservationSource, transferObservationProjection],
       [itineraryDecisionObservationSource, itineraryDecisionObservationProjection],
+      [eventTripDecisionObservationSource, eventTripDecisionObservationProjection],
+      ...listenerProjections,
     ]),
     { functions: [localEmbeddingVersion, ...diningReservationV2Versions(db, connections.diningWeb, connections.diningMiniProgram), ...(extensions.functions ?? [])],
       effects: new Map([...(extensions.effects ?? []), ...notifications.handlers]), sources: extensions.sources,
