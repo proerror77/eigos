@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { Conflict, digest } from '../../core/identity.js';
 import {
   bindDeliveryAddressInput, deliveryAddressChoice, deliveryAddressList, deliveryAddressNames, deliveryAddressRecord,
-  deliveryAddressType, type deliveryDestination,
+  deliveryAddressType, personalDeliveryAddressLink, personalDeliveryAddressesRole, type deliveryDestination,
 } from '../../ontology/delivery-addresses.js';
 import { localDeliveryProviders, localDeliveryServices, type LocalDeliveryProvider } from '../../ontology/local-delivery.js';
+import { sha256Digest } from '../../ontology/primitives.js';
 import { currentPersonalPlaceVersion } from '../personal-places.js';
 import type { ObjectRef } from '../../ontology/schema.js';
 import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
@@ -13,14 +14,13 @@ import { configuredDelivery, deliveryMcp, DeliveryReadFailure, type DeliveryCall
 
 type ProviderAccount = { platformId: 'taobao' | 'hema'; accountRef: string };
 type Destination = z.infer<typeof deliveryDestination>;
-const sourceRef = z.string().regex(/^[a-f0-9]{64}$/);
 const addressChoice = z.object({
   label: deliveryAddressChoice.shape.label,
   address: z.string().trim().max(1100),
-  ref: sourceRef, usable: z.boolean(),
+  ref: sha256Digest, usable: z.boolean(),
 });
 const sourceAddresses = z.object({
-  platformId: z.enum(['taobao', 'hema']), selectedRef: sourceRef.nullable(), addresses: z.array(addressChoice).max(100),
+  platformId: z.enum(['taobao', 'hema']), selectedRef: sha256Digest.nullable(), addresses: z.array(addressChoice).max(100),
 });
 
 async function addressChoices(call: DeliveryCall, account: ProviderAccount, owner: string, provider: LocalDeliveryProvider) {
@@ -44,8 +44,8 @@ export async function persistDeliveryAddress(graph: Objects, address: ObjectRef,
 
 async function assertPersonalLink(objects: Pick<Objects, 'follow'>, provider: LocalDeliveryProvider, place: ObjectRef, address: ObjectRef) {
   const version = await currentPersonalPlaceVersion(objects, place);
-  const links = await objects.follow(version.ref, deliveryAddressNames(provider).personalNavigation);
-  if (!links.some(row => row.ref.id === address.id))
+  const links = await objects.follow(version.ref, personalDeliveryAddressesRole);
+  if (!links.some(row => row.ref.id === address.id && row.properties.provider === provider))
     throw new Conflict('The supplier’s selected address is not linked to this personal place. Review the supplier address and select or link the confirmed address.');
   return version.ref;
 }
@@ -102,7 +102,7 @@ export function deliveryAddressFunctions(paths: DeliveryConnectionPaths, fetcher
           throw new Conflict('The saved personal place changed after review');
         const snapshot = await currentPersonalPlaceVersion(graph, place);
         await persistDeliveryAddress(graph, address, provider, selected.address);
-        await graph.link({ type: names.personalLink, from: snapshot.ref, to: address });
+        await graph.link({ type: personalDeliveryAddressLink, from: snapshot.ref, to: address });
       });
     });
   }

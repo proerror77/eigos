@@ -1012,6 +1012,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   addedFunctions.add('readInteractiveRideEstimate');
   addedFunctions.add('recommendSchedule');
   addedFunctions.add('stageScheduleRecommendation');
+  const v50LocalDelivery = /TaobaoInstantDelivery|Hema|InstantDelivery|GroceryDelivery|DeliveryAddress/;
   const v9Definition = readV50();
   v9Definition.version = '9';
   const legacyEvidence = ['live_readonly', 'provider_mock', 'fixture'];
@@ -1044,6 +1045,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !marketplaceDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryTradeDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName) &&
     ![...restaurantServices.interfaceTypes, ...tableCheckReservations.interfaceTypes].some(item => item.apiName === type.apiName) &&
     !petRideDefinition.interfaceTypes.some(item => item.apiName === type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'RideRequest')!.interfaces.RideInquiryWithPlaceClues;
@@ -1056,7 +1058,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   for (const type of didiOrderDefinitions.interfaceTypes) delete didiOrder.interfaces[type.apiName];
   v9Definition.interfaceTypes = v9Definition.interfaceTypes.filter(type =>
     !didiOrderDefinitions.interfaceTypes.some(item => item.apiName === type.apiName));
-  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName));
+  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName) && !v50LocalDelivery.test(type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'ScheduledActivity')!.properties.dining;
   delete v9Definition.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery;
   const tripProperties = v9Definition.objectTypes.find(type => type.apiName === 'EventTrip')!.properties;
@@ -1090,17 +1092,18 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     ![...restaurantServices.linkTypes, ...tableCheckReservations.linkTypes, ...luckinDefinition.linkTypes].some(item => item.apiName === type.apiName) &&
     !personalPlaceDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !localDeliveryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
-    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName));
+    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName));
   v9Definition.dataSources = v9Definition.dataSources.filter(source =>
     !fliggyServicesDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !hotelTransferDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !marketplaceDefinition.dataSources.some(item => item.apiName === source.apiName));
-  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName));
-  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName));
+  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName) && !v50LocalDelivery.test(action.apiName));
+  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName) && !v50LocalDelivery.test(fn.apiName));
   v9Definition.functionTypes.find(fn => fn.apiName === 'resolveRideLocations')!.description =
     'Resolve each venue by querying exact Location.name within its source receipt. One exact match resolves even when other entrances or nearby shops were returned. Multiple exact matches or no exact match require clarification. Explicit selections must belong to the corresponding source response.';
   v9Definition.valueTypes = v9Definition.valueTypes?.filter(type => type.apiName !== taskLocationValueType.apiName);
-  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && !localDeliveryProviders.some(provider => provider === group.apiName));
+  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && group.apiName !== 'LocalDelivery' && !localDeliveryProviders.some(provider => provider === group.apiName));
   for (const group of v9Definition.typeGroups ?? []) group.objectTypes = group.objectTypes.filter(type => !addedTypes.has(type));
   assert.equal(new Ontology(v9Definition).digest, 'ab7a4e8a4c6d6c0e56eaef294ae849911f78da535e9cef2fb213bdfaa39c4d8a');
 
