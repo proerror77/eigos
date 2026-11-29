@@ -6,11 +6,11 @@ import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
 import { itineraryDefinition, itineraryType } from '../../ontology/itinerary-continuity.js';
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
-import { calendarJourneyDefinition as journey, journeyType } from '../../ontology/calendar-journey.js';
+import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
 import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
-import { flightDefinition as flight, flightWatchType } from '../../ontology/flight.js';
+import { flightDefinition as flight, flightWatchState, flightWatchType } from '../../ontology/flight.js';
 import { mapFunctions } from '../../ontology/maps.js';
 import { locationFunctions, taskLocationValueType } from '../../ontology/location.js';
 import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusTransitions } from '../../ontology/luckin.js';
@@ -27,7 +27,8 @@ import { localEmbeddingDefinition } from '../../ontology/embedding-definition.js
 import { applicationDefinition as applications, geometryUploadCriterion } from '../../ontology/applications.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../../ontology/scenario-definition.js';
 import { rideWatchDefinition, rideWatchState, rideWatchClosed, rideWatchType } from '../../ontology/ride-watch.js';
-import { petRideDefinition, petRideType } from '../../ontology/pet-ride.js';
+import { petRideDefinition, petRideState, petRideType } from '../../ontology/pet-ride.js';
+import { continuousObservationInterface } from '../../ontology/watch-contract.js';
 import { addProcessLogs } from '../../ontology/process-definition.js';
 import {
   canonicalEvidenceValues,
@@ -145,6 +146,7 @@ const applicationsWithDeps: OntologySlice = {
 const didiInteractive = buildDidiInteractiveComposition(rideWithDeps);
 
 const standaloneFunctionsSlice: OntologySlice = {
+  interfaceTypes: [continuousObservationInterface],
   functionTypes: [
     flightPositionFunction,
     ...deliveryFunctions,
@@ -525,14 +527,10 @@ objectByName('SchedulePlanStateLog').machinery = {
 };
 
 objectByName('PetRideHandoffStateLog').machinery = {
-  states: [
-    { name: 'prepared' },
-    { name: 'unavailable', terminal: true },
-    { name: 'declined', terminal: true },
-    { name: 'expired', terminal: true },
-    { name: 'unknown' },
-    { name: 'recorded', terminal: true },
-  ],
+  states: petRideState.options.map(name => ({
+    name,
+    ...(name === 'unavailable' || name === 'declined' || name === 'expired' || name === 'recorded' ? { terminal: true } : {}),
+  })),
   transitions: [
     { from: null, to: 'prepared', action: 'PreparePetRideHandoff' },
     ...['unavailable', 'declined', 'expired', 'unknown', 'recorded'].map(to => ({
@@ -545,15 +543,15 @@ objectByName('PetRideHandoffStateLog').machinery = {
 const calendarJourneyActive = ['pending', 'scheduled', 'due', 'risk', 'unavailable'] as const;
 const calendarJourneyChecked = ['scheduled', 'due', 'risk', 'unavailable'] as const;
 objectByName('CalendarJourneyStateLog').machinery = {
-  states: [
-    ...calendarJourneyActive.map(name => ({ name })),
-    { name: 'canceled', terminal: true },
-    { name: 'ended', terminal: true },
-  ],
+  states: calendarJourneyState.options.map(name => ({
+    name,
+    ...(name === 'canceled' || name === 'ended' ? { terminal: true } : {}),
+  })),
   transitions: [
     { from: null, to: 'pending', action: 'StartCalendarJourney' },
-    { from: 'canceled', to: 'pending', action: 'StartCalendarJourney' },
-    { from: 'ended', to: 'pending', action: 'StartCalendarJourney' },
+    ...calendarJourneyState.options.filter(state => state !== 'pending').map(from => ({
+      from, to: 'pending', action: 'StartCalendarJourney',
+    })),
     ...calendarJourneyActive.flatMap(from => [
       ...calendarJourneyChecked.filter(to => to !== from).map(to => ({ from, to, action: 'CheckCalendarJourney' })),
       { from, to: 'ended', action: 'CheckCalendarJourney' },
@@ -565,22 +563,18 @@ objectByName('CalendarJourneyStateLog').machinery = {
 const flightWatchActive = ['pending', 'monitoring', 'unavailable'] as const;
 const flightWatchChecked = ['monitoring', 'unavailable', 'completed', 'ended'] as const;
 objectByName('FlightWatchStateLog').machinery = {
-  states: [
-    ...flightWatchActive.map(name => ({ name })),
-    { name: 'cancelled', terminal: true },
-    { name: 'completed', terminal: true },
-    { name: 'ended', terminal: true },
-  ],
+  states: flightWatchState.options.map(name => ({
+    name,
+    ...(name === 'canceled' || name === 'completed' || name === 'ended' ? { terminal: true } : {}),
+  })),
   transitions: [
     { from: null, to: 'pending' },
-    { from: 'completed', to: 'pending' },
-    { from: 'cancelled', to: 'pending' },
-    { from: 'ended', to: 'pending' },
+    ...flightWatchState.options.filter(state => state !== 'pending').map(from => ({ from, to: 'pending' })),
     ...flightWatchActive.flatMap(from =>
       flightWatchChecked.filter(to => to !== from).map(to => ({ from, to })),
     ),
-    ...['pending', 'monitoring', 'unavailable', 'completed', 'ended'].map(from => ({
-      from, to: 'cancelled', action: 'CancelFlightWatch',
+    ...flightWatchState.options.filter(state => state !== 'canceled').map(from => ({
+      from, to: 'canceled', action: 'CancelFlightWatch',
     })),
   ],
 };
@@ -591,7 +585,7 @@ objectByName('FliggyHotelBookingStateLog').machinery = {
   states: [
     { name: 'previewed' }, { name: 'awaiting_payment' }, { name: 'pending_confirmation' },
     { name: 'confirmed' }, { name: 'completed', terminal: true }, { name: 'refund_pending' },
-    { name: 'refund_rejected' }, { name: 'closed', terminal: true }, { name: 'cancelled', terminal: true },
+    { name: 'refund_rejected' }, { name: 'closed', terminal: true }, { name: 'canceled', terminal: true },
     { name: 'unknown' },
   ],
   transitions: [
@@ -600,8 +594,8 @@ objectByName('FliggyHotelBookingStateLog').machinery = {
     { from: 'awaiting_payment', to: 'pending_confirmation', action: 'ConfirmFliggyHotelPayment' },
     { from: 'pending_confirmation', to: 'confirmed' }, { from: 'confirmed', to: 'completed' },
     ...['awaiting_payment', 'pending_confirmation', 'confirmed'].flatMap(from =>
-      ['refund_pending', 'cancelled', 'closed'].map(to => ({ from, to, action: 'CancelFliggyHotelBooking' }))),
-    ...['cancelled', 'closed', 'refund_rejected'].map(to => ({ from: 'refund_pending', to })),
+      ['refund_pending', 'canceled', 'closed'].map(to => ({ from, to, action: 'CancelFliggyHotelBooking' }))),
+    ...['canceled', 'closed', 'refund_rejected'].map(to => ({ from: 'refund_pending', to })),
   ],
 };
 

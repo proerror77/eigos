@@ -26,21 +26,6 @@ const PROVIDER_BRAND_PREFIXES = [
   'Resy',
 ];
 
-// Temporary standalone-branch allowlists removed during final integration once domain branches merge.
-const PENDING_DOMAIN_MIGRATION_INTERFACES = new Set<string>([
-  'TaobaoInstantDeliveryCartEditing',
-  'TaobaoInstantDeliveryOrdering',
-  'HemaCartEditing',
-  'HemaOrdering',
-]);
-const PENDING_SPELLING_MIGRATION_TYPES = new Set<string>([
-  'FlightWatch',
-  'FlightWatchStateLog',
-  'ItineraryContinuity',
-  'FliggyHotelBooking',
-  'FliggyHotelBookingStateLog',
-]);
-
 const SINGULAR_S_SUFFIX = /(?:status|address|process|progress|series|access|class|business)$/i;
 const UNCOUNTABLE_MANY_SUFFIX = /(?:availability|continuity|history|data|coverage|feedback|media|staff|metadata|evidence|info)$/i;
 const BRITISH_CANCELLED = /(?:^|[_-])cancelled(?:$|[_-])/i;
@@ -107,7 +92,6 @@ export function checkOntologyGovernance(document: OntologyDocument, _model: Onto
 
   // 3. No provider-branded Interface names.
   for (const iface of document.interfaceTypes) {
-    if (PENDING_DOMAIN_MIGRATION_INTERFACES.has(iface.apiName)) continue;
     const brand = PROVIDER_BRAND_PREFIXES.find(prefix =>
       iface.apiName.startsWith(prefix) &&
       (iface.apiName.length === prefix.length || /^[A-Z]/.test(iface.apiName[prefix.length]!)),
@@ -150,7 +134,6 @@ export function checkOntologyGovernance(document: OntologyDocument, _model: Onto
 
   // 5. No British 'cancelled' spelling drift in ObjectType / Interface enums or Machinery states.
   for (const type of [...document.objectTypes, ...document.interfaceTypes]) {
-    if (PENDING_SPELLING_MIGRATION_TYPES.has(type.apiName)) continue;
     for (const [propName, property] of Object.entries(type.properties)) {
       const literals: Array<{ path: string; value: string }> = [];
       collectSchemaEnumValues(property.schema, `${type.apiName}.${propName}`, literals);
