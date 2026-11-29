@@ -56,6 +56,18 @@ export function fakeAmap(calls: Recorded[], state: {
           ],
         });
       }
+      if (query.address === '上海' || query.address === '上海市') {
+        return Response.json({
+          status: '1',
+          geocodes: [{ location: '121.473701,31.230416', level: '市', adcode: '310000', province: '上海市', city: '上海市', district: [] }],
+        });
+      }
+      if (query.address === '苏州' || query.address === '苏州市') {
+        return Response.json({
+          status: '1',
+          geocodes: [{ location: '120.585315,31.298886', level: '市', adcode: '320500', province: '江苏省', city: '苏州市', district: [] }],
+        });
+      }
       const matches = query.address === '未知地点' ? ['未知', '市'] : ['兴趣点'];
       return Response.json({
         status: '1',
@@ -108,6 +120,7 @@ export function fakeAmap(calls: Recorded[], state: {
       });
     }
     if (url.pathname === '/v3/weather/weatherInfo') {
+      assert.match(query.city ?? '', /^\d{6}$/, 'Amap Web REST /v3/weather/weatherInfo expects a 6-digit adcode');
       if (query.extensions === 'base') {
         return Response.json({
           status: '1',
@@ -123,7 +136,7 @@ export function fakeAmap(calls: Recorded[], state: {
         forecasts: [{
           province: state.forecastCity ? undefined : '上海',
           city: state.forecastCity ?? (query.city === '310115' ? '浦东新区' : '上海市'),
-          ...(query.city && /^\d{6}$/.test(query.city) ? { adcode: query.city } : {}),
+          adcode: query.city,
           ...(state.forecastReportTime ? { reporttime: state.forecastReportTime } : {}),
           casts: state.forecasts ?? forecasts,
         }],

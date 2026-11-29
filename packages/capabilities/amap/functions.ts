@@ -45,11 +45,13 @@ function parsePoint(value: unknown) {
 export const pointText = ({ longitude, latitude }: Pick<z.infer<typeof gcjPoint>, 'latitude' | 'longitude'>) =>
   `${Number(longitude.toFixed(6))},${Number(latitude.toFixed(6))}`;
 function reportTime(value: unknown) {
-  if (value === undefined) return;
+  if (value === undefined || value === null) return;
+  if (Array.isArray(value) && value.length === 0) return;
+  if (typeof value === 'string' && value.trim() === '') return;
   const result = z.iso.datetime({ offset: true }).safeParse(value);
   if (result.success) return result.data;
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value))
-    throw new Error('Invalid Amap weather publication time');
+    throw new SourceReadFailure('高德返回的数据格式不受支持。');
   return z.iso.datetime({ offset: true }).parse(value.replace(' ', 'T') + '+08:00');
 }
 
@@ -170,12 +172,17 @@ async function weather(client: AmapClient, input: z.infer<typeof weatherInput>, 
   const explicit = 'city' in input ? input.city : undefined;
   let district: string | undefined = 'adcode' in input ? input.adcode : undefined;
   let prechecked = true;
-  if (explicit && input.mode === 'current') {
-    prechecked = false;
-    district = (await uniquePlace(client, { address: explicit }, signal, false, true)).adcode;
-    if (!district) throw new Clarification('高德未确认该地区，请提供更完整的城市或区县名。');
+  if (explicit) {
+    const parsedCode = adcode.safeParse(explicit);
+    if (parsedCode.success) {
+      district = parsedCode.data;
+    } else {
+      prechecked = false;
+      district = (await uniquePlace(client, { address: explicit }, signal, false, true)).adcode;
+      if (!district) throw new Clarification('高德未确认该地区，请提供更完整的城市或区县名。');
+    }
   }
-  if (!explicit && !district) {
+  if (!district) {
     prechecked = false;
     if ('location' in input && input.location && input.location.source !== 'current') {
       const place = await uniquePlace(client, { address: input.location.place }, signal, false, true);
@@ -185,7 +192,7 @@ async function weather(client: AmapClient, input: z.infer<typeof weatherInput>, 
     }
   }
   if (input.mode === 'current') {
-    const payload = await client.web('/v3/weather/weatherInfo', { city: district!, extensions: 'base' },
+    const payload = await client.web('/v3/weather/weatherInfo', { city: district, extensions: 'base' },
       signal, prechecked ? { prechecked: true } : undefined);
     const [report] = z.array(z.record(z.string(), z.unknown())).length(1).parse(payload.lives);
     const area = administrativeArea(report!);
@@ -200,21 +207,19 @@ async function weather(client: AmapClient, input: z.infer<typeof weatherInput>, 
       humidityPct: asText(report!.humidity) || typeof report!.humidity === 'number' ? decimal.parse(report!.humidity) : undefined,
     });
   }
-  const payload = await client.web('/v3/weather/weatherInfo', { city: district ?? explicit!, extensions: 'all' },
+  const payload = await client.web('/v3/weather/weatherInfo', { city: district, extensions: 'all' },
     signal, prechecked ? { prechecked: true } : undefined);
   const forecastRows = z.array(z.record(z.string(), z.unknown())).max(1).parse(payload.forecasts);
-  if (forecastRows.length === 0) {
-    if (explicit && !district) throw new Clarification('高德预报未确认该城市，请提供完整城市名或区县编码。');
-    throw new SourceReadFailure('高德返回的数据格式不受支持。');
+  const location = forecastRows[0] ? source.parse(forecastRows[0]) : undefined;
+  const values = location ? z.array(z.record(z.string(), z.unknown())).max(4).parse(location.casts) : [];
+  if (!location || values.length === 0) {
+    if (explicit) throw new Clarification('高德预报未确认该城市，请提供完整城市名或区县编码。');
+    throw new Conflict('高德未返回该地区的天气预报。');
   }
-  const location = source.parse(forecastRows[0]);
-  const values = z.array(z.record(z.string(), z.unknown())).min(1).max(4).parse(location.casts);
   const area = administrativeArea(location);
-  if (district && area.adcode && area.adcode !== district)
+  if (area.adcode && area.adcode !== district)
     throw new Conflict('高德返回了其他地区的预报。');
-  if (district && !area.adcode && !area.city) throw new Conflict('高德预报缺少可识别地区。');
-  if (explicit && !district && (!area.city || areaName(explicit) !== areaName(area.city)))
-    throw new Clarification('高德预报未确认该城市，请提供完整城市名或区县编码。');
+  if (!area.adcode && !area.city) throw new Conflict('高德预报缺少可识别地区。');
   const days = values.map(day => ({
     date: day.date, daytime: day.dayweather, nighttime: day.nightweather,
     daytimeTemperatureC: decimal.parse(day.daytemp), nighttimeTemperatureC: decimal.parse(day.nighttemp),

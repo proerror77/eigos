@@ -194,7 +194,10 @@ test('Ontology exposes read-only Amap and weather together and enforces owner an
     assert.equal(forecast.kind, 'forecast');
     assert.deepEqual(forecast.days, [{ date: '2026-11-15', daytime: '晴', nighttime: '多云', daytimeTemperatureC: 17, nighttimeTemperatureC: 9 }]);
     assert.equal(forecast.reportedAt, undefined);
-    assert.deepEqual(calls[0], { name: '/v3/weather/weatherInfo', input: { city: '上海', extensions: 'all', output: 'JSON' } });
+    assert.deepEqual(calls.slice(0, 2), [
+      { name: '/v3/geocode/geo', input: { address: '上海', output: 'JSON' } },
+      { name: '/v3/weather/weatherInfo', input: { city: '310000', extensions: 'all', output: 'JSON' } },
+    ]);
     const region = await invoke('reverseGeocode', { latitude: 31.2, longitude: 121.5, coordinateSystem: 'gcj02' }) as { province: string; city?: string; district: string };
     assert.equal(region.province, '上海市');
     assert.equal(region.city, undefined);
@@ -474,6 +477,7 @@ test('estimateMapRoute parallelizes explicit address geocoding while preserving 
     let inFlightGeo = 0, maxConcurrentGeo = 0;
     let mutateDuringNextFetch = false;
     let mismatchDetail = false;
+    let weatherOverride: unknown;
     const base = fakeAmap(calls, { forecastReportTime: '2026-11-15 11:30:00' });
     const fetcher: typeof fetch = async (target, init) => {
       const url = new URL(String(target));
@@ -486,6 +490,12 @@ test('estimateMapRoute parallelizes explicit address geocoding while preserving 
       }
       if (mismatchDetail && url.pathname === '/v3/place/detail') {
         return Response.json({ status: '1', count: '1', pois: [{ id: 'B0WRONG', name: '其他地点', location: '121.5,31.2' }] });
+      }
+      if (weatherOverride !== undefined && url.pathname === '/v3/weather/weatherInfo') {
+        const body = weatherOverride;
+        weatherOverride = undefined;
+        calls.push({ name: url.pathname, input: Object.fromEntries(url.searchParams) });
+        return Response.json(body);
       }
       const response = await base(target, init);
       if (mutateDuringNextFetch) {
@@ -519,16 +529,49 @@ test('estimateMapRoute parallelizes explicit address geocoding while preserving 
     assert(paused && typeof paused === 'object' && 'choices' in paused);
     assert.equal(calls.length, callsBeforePa, 'Must not geocode destination before PA confirms missing origin');
 
-    // 3. Forecast parses Amap Web REST YYYY-MM-DD HH:mm:ss reporttime.
-    const forecast = await invoke('readWeather', { city: '上海', mode: 'forecast' }) as { reportedAt?: string };
+    // 3. Forecast resolves city name to adcode, parses YYYY-MM-DD HH:mm:ss reporttime, and calls directly when adcode is given.
+    const forecast = await invoke('readWeather', { city: '上海', mode: 'forecast' }) as { reportedAt?: string; adcode?: string };
     assert.equal(forecast.reportedAt, '2026-11-15T11:30:00+08:00');
+    assert.equal(forecast.adcode, '310000');
+    const beforeDirectAdcode = calls.length;
+    await invoke('readWeather', { adcode: '310115', mode: 'forecast' });
+    assert.deepEqual(calls.slice(beforeDirectAdcode).map(c => c.name), ['/v3/weather/weatherInfo']);
 
-    // 4. /v3/place/detail rejects mismatched POI ID.
+    // 4. Empty [] reporttime and empty placeholder casts: [] never throw unhandled 500s.
+    weatherOverride = {
+      status: '1',
+      forecasts: [{
+        province: '上海', city: '上海市', adcode: '310000', reporttime: [],
+        casts: [{ date: '2026-11-15', dayweather: '晴', nightweather: '多云', daytemp: '17', nighttemp: '9' }],
+      }],
+    };
+    const noReportTime = await invoke('readWeather', { adcode: '310000', mode: 'forecast' }) as { reportedAt?: string };
+    assert.equal(noReportTime.reportedAt, undefined);
+
+    weatherOverride = {
+      status: '1',
+      lives: [{ province: '上海市', city: '浦东新区', adcode: '310115', weather: '晴', temperature: '15', reporttime: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { adcode: '310115', mode: 'current' }), /未提供发布时间/);
+
+    weatherOverride = {
+      status: '1',
+      forecasts: [{ city: [], adcode: [], province: [], reporttime: [], casts: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { city: '上海', mode: 'forecast' }), /未确认该城市/);
+
+    weatherOverride = {
+      status: '1',
+      forecasts: [{ city: [], adcode: [], province: [], reporttime: [], casts: [] }],
+    };
+    await assert.rejects(invoke('readWeather', { adcode: '310115', mode: 'forecast' }), /未返回该地区的天气预报/);
+
+    // 5. /v3/place/detail rejects mismatched POI ID.
     mismatchDetail = true;
     await assert.rejects(invoke('readMapPlace', { id: 'B0EXAMPLE' }), /不同的地点/);
     mismatchDetail = false;
 
-    // 5. Mid-flight binding change is caught by post-fetch guard().
+    // 6. Mid-flight binding change is caught by post-fetch guard().
     mutateDuringNextFetch = true;
     await assert.rejects(invoke('searchMapPlaces', { query: '咖啡', city: '上海' }), /高德来源权限已变化/);
   } finally {
