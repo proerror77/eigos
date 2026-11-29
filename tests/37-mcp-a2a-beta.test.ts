@@ -187,7 +187,7 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     const mapData = parseToolJson(mapRead);
     assert.equal(mapData.provider, 'Amap');
     assert.equal(mapData.places[0].name, '咖啡店');
-    assert.deepEqual(amapCalls.map(c => c.name), ['maps_text_search']);
+    assert.deepEqual(amapCalls.map(c => c.name), ['/v3/place/text']);
 
     // 6. Invoke authorized action_<ApiName> via MCP -> governed task pipeline.
     const actionSubmit = await betaMcp.callTool({
