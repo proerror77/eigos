@@ -21,6 +21,8 @@
 
 `format.kind` 支持 `number`、`date`、`currency`、`percent` 和 `text`，可指定 locale、currency 和小数位。对象及相关定义支持 `typeClasses`、`renderHints` 和 `status`。状态为 `experimental`、`active` 或 `deprecated`。`typeGroups` 提供具名对象分组，对象可通过 `groups` 关联分组。所有分组引用都会校验。
 
+EIGOS v61 为全部语义原语与业务契约补齐了可治理的 `typeClasses` 类属性（对齐 [Palantir TypeClasses](https://www.palantir.com/docs/foundry/object-link-types/typeclasses-overview)）：`SharedProperty`、`ValueType`、`StructType` 声明语义与领域分类（如 `hubble:title`、`hubble:badge`、`temporal:*`、`geospatial:*`、`financial:*`、`provenance:*`）；所有业务与流程对象的 `primaryKey` / `titleProperty` / 状态字段 / 隐藏溯源字段继承并补齐 `identity:primary_key`、`hubble:title`、`lifecycle:state`、`provenance:technical`；`ObjectType`、`InterfaceType`、`FunctionType` 与 `ActionType` 同步携带领域、契约、计算形态与操作形态标签，并由 `scripts/ontology-governance.ts` 在发布前强制门禁校验。
+
 ## Interface 继承与 Action 契约
 
 Interface 使用 `extends` 指定父接口名称数组。多重继承支持共享祖先的菱形结构，循环、同名成员约束冲突和可选性冲突会被拒绝。对象实现子接口后，通过同一映射获得祖先接口的查询与操作能力。显式祖先映射必须与继承映射一致。

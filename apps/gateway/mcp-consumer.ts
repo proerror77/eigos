@@ -42,6 +42,7 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
   // Evaluation
   'trial_candidate_scenarios', 'evaluation_suites', 'evaluation_cases_from_set',
   'save_evaluation_suite', 'run_evaluation_suite', 'promote_evaluation_candidate',
+  'provision_scenario_evaluations', 'provision_eigos_automations',
   // Machinery modeling & reviews
   'machinery_processes', 'machinery_analysis', 'ingest_machinery_history',
   'save_machinery_cases', 'machinery_propose_model', 'save_machinery_review',

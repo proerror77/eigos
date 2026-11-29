@@ -63,6 +63,7 @@ import { diningEvidence, diningResearchFunctions } from '../../ontology/dining.j
 import { dianpingResearchFunctions } from '../../ontology/dianping.js';
 import { restaurantServices } from '../../ontology/restaurant-services.js';
 import { diningReservationMachinery, diningReservations, diningReservationType } from '../../ontology/dining-reservations.js';
+import { scenarioMetricsDefinition } from '../../ontology/scenario-metrics.js';
 import { diningActivityInputSchema, jsonSchema, recommendScheduleSchema, scheduleRecommendationSchema, stageScheduleSchema } from '../../capabilities/scheduling/contracts.js';
 import { businessAgentProfiles, sandboxAgentCapability } from '../../ontology/agent-profiles.js';
 
@@ -203,7 +204,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '60',
+    version: '61',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -232,6 +233,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     documents,
     scenarioSlice,
     standaloneFunctionsSlice,
+    scenarioMetricsDefinition,
     amapObservationDefinition,
     amapRideDefinition,
     scheduleJourneyDefinition,
@@ -364,7 +366,7 @@ for (const name of Object.values(syntheticPartnerRideProcesses)) {
   objectByName(name).typeClasses!.push(sandboxAgentCapability);
 }
 objectByName(syntheticPartnerRideProcesses.quote).machinery = {
-  states: [{ name: 'available' }, { name: 'expired', terminal: true }],
+  states: [{ name: 'available', dwellSeconds: 300 }, { name: 'expired', terminal: true }],
   transitions: [
     { from: null, to: 'available', action: 'CreateSyntheticPartnerRideQuote' },
     { from: 'available', to: 'expired', action: 'ExpireSyntheticPartnerRideQuote' },
@@ -372,10 +374,18 @@ objectByName(syntheticPartnerRideProcesses.quote).machinery = {
   subprocesses: [{ link: 'order', process: syntheticPartnerRideProcesses.order }],
 };
 objectByName(syntheticPartnerRideProcesses.order).machinery = {
-  states: [{ name: 'ordered' }, { name: 'canceled', terminal: true }],
+  states: [{ name: 'ordered', dwellSeconds: 1800 }, { name: 'canceled', terminal: true }],
   transitions: [
     { from: null, to: 'ordered', action: 'BookSyntheticPartnerRide' },
-    { from: 'ordered', to: 'canceled', action: 'CancelSyntheticPartnerRide' },
+    {
+      from: 'ordered',
+      to: 'canceled',
+      action: 'CancelSyntheticPartnerRide',
+      execution: {
+        subject: 'order',
+        requires: [{ process: syntheticPartnerRideProcesses.quote, link: 'quote', states: ['available', 'expired'], match: 'all' }],
+      },
+    },
   ],
   subprocesses: [{ link: 'payment', process: syntheticPartnerRideProcesses.payment }],
 };
@@ -470,7 +480,19 @@ objectByName('DidiRideWatchStateLog').machinery = {
   states: rideWatchState.options.map(name => ({ name, terminal: rideWatchClosed.has(name) })),
   transitions: [
     { from: null, to: 'watching', action: 'StartDidiRideWatch' },
-    ...watchPhases.flatMap((from, index) => [...watchPhases.slice(index + 1), ...rideWatchClosed].map(to => ({ from, to }))),
+    ...watchPhases.flatMap((from, index) => [...watchPhases.slice(index + 1), ...rideWatchClosed].map(to => (
+      to === 'stopped'
+        ? {
+            from,
+            to,
+            action: 'StopDidiRideWatch',
+            execution: {
+              subject: 'watch',
+              requires: [{ process: 'DidiRideOrderStateLog', link: 'order', states: ['created', 'reported', 'unknown'], match: 'all' as const }],
+            },
+          }
+        : { from, to }
+    ))),
   ],
 };
 
@@ -497,15 +519,27 @@ objectByName(localDeliveryCheckoutStateLogType).machinery = {
 
 objectByName(localDeliveryCheckoutObservationLogType).machinery = {
   states: [
-    { name: 'idle' },
-    { name: 'watching' },
+    { name: 'idle', dwellSeconds: 300 },
+    { name: 'watching', dwellSeconds: 1800 },
     ...['finished', 'timed_out', 'source_unavailable', 'stopped'].map(name => ({ name, terminal: true })),
   ],
   transitions: [
     { from: null, to: 'idle', action: localDeliveryTradeActions.preview },
     { from: 'idle', to: 'watching', action: localDeliveryTradeActions.submit },
     ...['finished', 'timed_out', 'source_unavailable'].map(to => ({ from: 'watching', to, action: localDeliveryTradeActions.refresh })),
-    { from: 'watching', to: 'stopped', action: localDeliveryTradeActions.stopObservation },
+    {
+      from: 'watching',
+      to: 'stopped',
+      action: localDeliveryTradeActions.stopObservation,
+      execution: {
+        subject: 'checkout',
+        requires: [{
+          process: localDeliveryCheckoutStateLogType,
+          states: ['quoted', 'awaiting_payment', 'payment_handoff', 'order_unknown', 'payment_unknown', 'payment_verification', 'payment_failed', 'paid'],
+          match: 'all',
+        }],
+      },
+    },
   ],
 };
 
@@ -565,13 +599,22 @@ objectByName('MerchantAgentStatusLog').machinery = {
     { from: 'verified', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
     { from: 'verified', to: 'suspended' },
   ],
+  subprocesses: [{ link: 'bookings', process: 'MerchantAgentBookingStateLog' }],
 };
 
 objectByName('MerchantAgentBookingStateLog').machinery = {
   states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
   transitions: [
     { from: null, to: 'offered', action: 'PrepareMerchantAgentBooking' },
-    { from: 'offered', to: 'held', action: 'HoldMerchantAgentBooking' },
+    {
+      from: 'offered',
+      to: 'held',
+      action: 'HoldMerchantAgentBooking',
+      execution: {
+        subject: 'booking',
+        requires: [{ process: 'MerchantAgentStatusLog', link: 'agent', states: ['verified'], match: 'all' }],
+      },
+    },
     { from: 'held', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
     { from: 'offered', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
     { from: 'held', to: 'canceled', action: 'CancelMerchantAgentBooking' },
@@ -583,7 +626,7 @@ objectByName('MerchantAgentBookingStateLog').machinery = {
 };
 
 objectByName('ItineraryContinuityStateLog').machinery = {
-  states: [{ name: 'watching' }, { name: 'attention' }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],
+  states: [{ name: 'watching', dwellSeconds: 3600 }, { name: 'attention', dwellSeconds: 900 }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],
   transitions: [
     { from: null, to: 'watching', action: 'StartItineraryContinuity' },
     { from: 'watching', to: 'attention', action: 'CheckItineraryContinuity' },
@@ -601,15 +644,31 @@ objectByName('ItineraryContinuityStateLog').machinery = {
 
 objectByName('EventTripStateLog').machinery = {
   states: [
-    { name: 'proposed' },
-    { name: 'authorized' },
+    { name: 'proposed', dwellSeconds: 1800 },
+    { name: 'authorized', dwellSeconds: 7200 },
     { name: 'dispatched', terminal: true },
     { name: 'canceled', terminal: true },
   ],
   transitions: [
     { from: null, to: 'proposed', action: 'CommitSchedulePlan' },
-    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventTrip', execution: { subject: 'trip' } },
-    { from: 'authorized', to: 'dispatched', action: 'ExecuteEventTrip', execution: { subject: 'trip' } },
+    {
+      from: 'proposed',
+      to: 'authorized',
+      action: 'AuthorizeEventTrip',
+      execution: {
+        subject: 'trip',
+        requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
+      },
+    },
+    {
+      from: 'authorized',
+      to: 'dispatched',
+      action: 'ExecuteEventTrip',
+      execution: {
+        subject: 'trip',
+        requires: [{ process: 'SchedulePlanStateLog', link: 'plan', states: ['confirmed'], match: 'all' }],
+      },
+    },
     { from: 'authorized', to: 'canceled', action: 'CancelEventTrip' },
     { from: 'authorized', to: 'proposed', action: 'ReviewTripHotelDependency' },
   ],
@@ -745,9 +804,9 @@ objectByName('FliggyHotelBookingStateLog').machinery = {
 
 objectByName('FliggyFlightBookingIssuanceStateLog').machinery = {
   states: [
-    { name: 'unpaid' },
-    { name: 'payment_unverified' },
-    { name: 'awaiting_issuance' },
+    { name: 'unpaid', dwellSeconds: 900 },
+    { name: 'payment_unverified', dwellSeconds: 300 },
+    { name: 'awaiting_issuance', dwellSeconds: 1800 },
     { name: 'issued', terminal: true },
     { name: 'closed', terminal: true },
   ],
@@ -762,26 +821,375 @@ objectByName('FliggyFlightBookingIssuanceStateLog').machinery = {
     { from: 'payment_unverified', to: 'closed' },
     { from: 'awaiting_issuance', to: 'issued' },
   ],
+  subprocesses: [{ link: 'itineraryWatches', process: 'FlightWatchStateLog' }],
 };
 
-// Palantir semantic primitives: SharedProperties, ValueTypes, StructTypes — applied AFTER ALL domains & ProcessLogs are composed.
+// Palantir Machinery SLA dwell targets & conditional color metrics across all ProcessLogs.
+type MachineryModel = NonNullable<OntologyDocument['objectTypes'][number]['machinery']>;
+type MachineryMetrics = NonNullable<MachineryModel['metrics']>;
+
+const defaultCountMetrics = (
+  nodeLabel = 'In-state cases',
+  edgeLabel = 'Transition volume',
+  amberAt = 3,
+  redAt = 10,
+): MachineryMetrics => ({
+  node: {
+    label: nodeLabel,
+    aggregation: { op: 'count' },
+    colors: [
+      { min: 0, color: 'green' },
+      { min: amberAt, color: 'amber' },
+      { min: redAt, color: 'red' },
+    ],
+  },
+  edge: {
+    label: edgeLabel,
+    aggregation: { op: 'count' },
+    colors: [
+      { min: 0, color: 'green' },
+      { min: amberAt, color: 'amber' },
+      { min: redAt, color: 'red' },
+    ],
+  },
+});
+
+const domainMachineryMetrics: Record<string, MachineryMetrics> = {
+  [syntheticPartnerRideProcesses.quote]: {
+    node: {
+      label: 'Quoted fare exposure',
+      aggregation: { op: 'sum', property: 'amountMinor' },
+      unit: 'minor',
+      colors: [{ min: 0, color: 'green' }, { min: 10_000, color: 'amber' }, { min: 50_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Average quoted fare',
+      aggregation: { op: 'avg', property: 'amountMinor' },
+      decimals: 0,
+      unit: 'minor',
+      colors: [{ min: 0, color: 'green' }, { min: 5_000, color: 'amber' }, { min: 20_000, color: 'red' }],
+    },
+  },
+  [syntheticPartnerRideProcesses.order]: {
+    node: {
+      label: 'Active order amount',
+      aggregation: { op: 'sum', property: 'amountMinor' },
+      unit: 'minor',
+      colors: [{ min: 0, color: 'green' }, { min: 10_000, color: 'amber' }, { min: 50_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Order transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  [syntheticPartnerRideProcesses.payment]: {
+    node: {
+      label: 'Settled payment amount',
+      aggregation: { op: 'sum', property: 'amountMinor' },
+      unit: 'minor',
+      colors: [{ min: 0, color: 'green' }, { min: 20_000, color: 'amber' }, { min: 100_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Payment settlements',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 5, color: 'amber' }, { min: 20, color: 'red' }],
+    },
+  },
+  FliggyHotelBookingStateLog: {
+    node: {
+      label: 'Booking value at stage',
+      aggregation: { op: 'sum', property: 'amountMinor' },
+      unit: 'CNY_fen',
+      colors: [{ min: 0, color: 'green' }, { min: 100_000, color: 'amber' }, { min: 300_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Average booking amount',
+      aggregation: { op: 'avg', property: 'amountMinor' },
+      decimals: 0,
+      unit: 'CNY_fen',
+      colors: [{ min: 0, color: 'green' }, { min: 80_000, color: 'amber' }, { min: 200_000, color: 'red' }],
+    },
+  },
+  StripeLinkPaymentRequestStatusLog: {
+    node: {
+      label: 'Pending payment volume',
+      aggregation: { op: 'sum', property: 'amountMinor' },
+      unit: 'minor',
+      colors: [{ min: 0, color: 'green' }, { min: 20_000, color: 'amber' }, { min: 100_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Payment state transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  [localDeliveryCheckoutStateLogType]: {
+    node: {
+      label: 'Checkout basket total',
+      aggregation: { op: 'sum', property: 'totalMinor' },
+      unit: 'CNY_fen',
+      colors: [{ min: 0, color: 'green' }, { min: 10_000, color: 'amber' }, { min: 30_000, color: 'red' }],
+    },
+    edge: {
+      label: 'Checkout transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 8, color: 'red' }],
+    },
+  },
+  EventTripStateLog: {
+    node: {
+      label: 'Average pickup buffer',
+      aggregation: { op: 'avg', property: 'waitMinutes' },
+      decimals: 1,
+      unit: 'min',
+      colors: [{ min: 0, color: 'green' }, { min: 15, color: 'amber' }, { min: 30, color: 'red' }],
+    },
+    edge: {
+      label: 'Trip lifecycle transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  SchedulePlanStateLog: {
+    node: {
+      label: 'Average planned duration',
+      aggregation: { op: 'avg', property: 'durationMinutes' },
+      decimals: 0,
+      unit: 'min',
+      colors: [{ min: 0, color: 'green' }, { min: 180, color: 'amber' }, { min: 360, color: 'red' }],
+    },
+    edge: {
+      label: 'Plan commitments',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  TableCheckReservationStateLog: {
+    node: {
+      label: 'Covers in reservation stage',
+      aggregation: { op: 'sum', property: 'partySize' },
+      unit: 'guests',
+      colors: [{ min: 0, color: 'green' }, { min: 8, color: 'amber' }, { min: 20, color: 'red' }],
+    },
+    edge: {
+      label: 'Reservation transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  DiningReservationStateLog: {
+    node: {
+      label: 'Covers in dining stage',
+      aggregation: { op: 'sum', property: 'partySize' },
+      unit: 'guests',
+      colors: [{ min: 0, color: 'green' }, { min: 8, color: 'amber' }, { min: 20, color: 'red' }],
+    },
+    edge: {
+      label: 'Dining reservation transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  MerchantAgentBookingStateLog: {
+    node: {
+      label: 'Booked covers via MerchantAgent',
+      aggregation: { op: 'sum', property: 'partySize' },
+      unit: 'guests',
+      colors: [{ min: 0, color: 'green' }, { min: 8, color: 'amber' }, { min: 20, color: 'red' }],
+    },
+    edge: {
+      label: 'MerchantAgent step transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 2, color: 'amber' }, { min: 6, color: 'red' }],
+    },
+  },
+  DidiRideWatchStateLog: {
+    node: {
+      label: 'Max poll failures in phase',
+      aggregation: { op: 'max', property: 'failures' },
+      colors: [{ min: 0, color: 'green' }, { min: 1, color: 'amber' }, { min: 3, color: 'red' }],
+    },
+    edge: {
+      label: 'Phase transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+  FlightWatchStateLog: {
+    node: {
+      label: 'Average flight checks',
+      aggregation: { op: 'avg', property: 'checks' },
+      decimals: 1,
+      colors: [{ min: 0, color: 'green' }, { min: 6, color: 'amber' }, { min: 16, color: 'red' }],
+    },
+    edge: {
+      label: 'Flight watch transitions',
+      aggregation: { op: 'count' },
+      colors: [{ min: 0, color: 'green' }, { min: 3, color: 'amber' }, { min: 10, color: 'red' }],
+    },
+  },
+};
+
+const stateDwellTargets: Record<string, number> = {
+  unknown: 180,
+  order_unknown: 300,
+  payment_unknown: 300,
+  payment_unverified: 300,
+  payment_verification: 300,
+  'awaiting-input': 300,
+  previewed: 600,
+  quoted: 600,
+  offered: 900,
+  held: 600,
+  awaiting_payment: 900,
+  payment_handoff: 600,
+  pending_verification: 900,
+  pending_confirmation: 1800,
+  awaiting_issuance: 1800,
+  pending_approval: 3600,
+  pending_observation: 1800,
+  ready_for_review: 900,
+  submitted: 180,
+  processing: 300,
+  watching: 1800,
+  monitoring: 3600,
+  matching: 300,
+  driver_assigned: 900,
+  driver_arrived: 300,
+  in_trip: 3600,
+  in_progress: 1800,
+  prepared: 1800,
+  proposed: 1800,
+  authorized: 7200,
+  attention: 900,
+  risk: 600,
+  due: 600,
+  pending: 900,
+};
+
+for (const obj of businessDefinition.objectTypes) {
+  if (!obj.machinery) continue;
+  obj.machinery = {
+    ...structuredClone(obj.machinery),
+    states: obj.machinery.states.map(state => {
+      if (state.terminal || state.dwellSeconds !== undefined) return { ...state };
+      const target = stateDwellTargets[state.name] ?? 1800;
+      return { ...state, dwellSeconds: target };
+    }),
+    metrics: obj.machinery.metrics ?? domainMachineryMetrics[obj.apiName] ?? defaultCountMetrics(),
+  };
+}
+
+// Palantir semantic primitives & TypeClasses: SharedProperties, ValueTypes, StructTypes — applied AFTER ALL domains & ProcessLogs are composed.
+type TypeClassTag = { kind: string; name: string };
+const mergeTypeClasses = (
+  existing: readonly TypeClassTag[] | undefined,
+  additions: readonly TypeClassTag[],
+): TypeClassTag[] => {
+  const seen = new Set<string>();
+  const out: TypeClassTag[] = [];
+  for (const tag of [...(existing ?? []), ...additions]) {
+    const key = `${tag.kind}:${tag.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ kind: tag.kind, name: tag.name });
+  }
+  return out;
+};
+
 businessDefinition.sharedProperties = [
-  { apiName: 'BusinessName', description: 'Human-readable business name', schema: { type: 'string' }, required: false },
-  { apiName: 'ObservedAt', description: 'ISO-8601 instant when the source or PA observed this fact', schema: { type: 'string', format: 'date-time' }, required: false },
-  { apiName: 'ExpiresAt', description: 'ISO-8601 instant after which this observation or offer requires refresh', schema: { type: 'string', format: 'date-time' }, required: false },
-  { apiName: 'SourceProvider', description: 'Upstream supplier or provider name', schema: { type: 'string' }, required: false },
-  { apiName: 'SourceEvidence', description: 'Provenance classification of the recorded fact or receipt', schema: { type: 'string' }, required: false },
-  { apiName: 'LifecycleState', description: 'Current business lifecycle state governed by Actions and Machinery', schema: { type: 'string' }, required: false },
+  {
+    apiName: 'BusinessName',
+    description: 'Human-readable business name',
+    schema: { type: 'string' },
+    required: false,
+    typeClasses: [{ kind: 'hubble', name: 'title' }, { kind: 'semantic', name: 'display_name' }],
+  },
+  {
+    apiName: 'ObservedAt',
+    description: 'ISO-8601 instant when the source or PA observed this fact',
+    schema: { type: 'string', format: 'date-time' },
+    required: false,
+    typeClasses: [{ kind: 'temporal', name: 'observed_at' }],
+  },
+  {
+    apiName: 'ExpiresAt',
+    description: 'ISO-8601 instant after which this observation or offer requires refresh',
+    schema: { type: 'string', format: 'date-time' },
+    required: false,
+    typeClasses: [{ kind: 'temporal', name: 'expires_at' }],
+  },
+  {
+    apiName: 'SourceProvider',
+    description: 'Upstream supplier or provider name',
+    schema: { type: 'string' },
+    required: false,
+    typeClasses: [{ kind: 'provenance', name: 'provider' }],
+  },
+  {
+    apiName: 'SourceEvidence',
+    description: 'Provenance classification of the recorded fact or receipt',
+    schema: { type: 'string' },
+    required: false,
+    typeClasses: [{ kind: 'provenance', name: 'evidence' }],
+  },
+  {
+    apiName: 'LifecycleState',
+    description: 'Current business lifecycle state governed by Actions and Machinery',
+    schema: { type: 'string' },
+    required: false,
+    typeClasses: [{ kind: 'hubble', name: 'badge' }, { kind: 'lifecycle', name: 'state' }],
+  },
 ];
 
 businessDefinition.valueTypes = [
-  { apiName: 'Timestamp', version: '1', description: 'An ISO-8601 date-time instant', schema: { type: 'string', format: 'date-time' } },
-  taskLocationValueType,
-  { apiName: 'Sha256Digest', version: '1', description: 'Lowercase hexadecimal SHA-256 content or identity digest', schema: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
-  { apiName: 'CurrencyCode', version: '1', description: 'ISO-4217 uppercase 3-letter currency code', schema: { type: 'string', pattern: '^[A-Z]{3}$' } },
-  { apiName: 'IsoDate', version: '1', description: 'ISO-8601 calendar date (YYYY-MM-DD)', schema: { type: 'string', format: 'date' } },
-  { apiName: 'LocalTime', version: '1', description: '24-hour wall-clock local time (HH:MM)', schema: { type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' } },
-  { apiName: 'EvidenceKind', version: '1', description: 'Canonical provenance/evidence kind across EIGOS observations', schema: { type: 'string', enum: [...canonicalEvidenceValues] } },
+  {
+    apiName: 'Timestamp',
+    version: '1',
+    description: 'An ISO-8601 date-time instant',
+    schema: { type: 'string', format: 'date-time' },
+    typeClasses: [{ kind: 'temporal', name: 'instant' }],
+  },
+  {
+    ...structuredClone(taskLocationValueType),
+    typeClasses: [{ kind: 'geospatial', name: 'task_location' }],
+  },
+  {
+    apiName: 'Sha256Digest',
+    version: '1',
+    description: 'Lowercase hexadecimal SHA-256 content or identity digest',
+    schema: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    typeClasses: [{ kind: 'provenance', name: 'digest' }],
+  },
+  {
+    apiName: 'CurrencyCode',
+    version: '1',
+    description: 'ISO-4217 uppercase 3-letter currency code',
+    schema: { type: 'string', pattern: '^[A-Z]{3}$' },
+    typeClasses: [{ kind: 'financial', name: 'currency_code' }],
+  },
+  {
+    apiName: 'IsoDate',
+    version: '1',
+    description: 'ISO-8601 calendar date (YYYY-MM-DD)',
+    schema: { type: 'string', format: 'date' },
+    typeClasses: [{ kind: 'temporal', name: 'calendar_date' }],
+  },
+  {
+    apiName: 'LocalTime',
+    version: '1',
+    description: '24-hour wall-clock local time (HH:MM)',
+    schema: { type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' },
+    typeClasses: [{ kind: 'temporal', name: 'wall_clock_time' }],
+  },
+  {
+    apiName: 'EvidenceKind',
+    version: '1',
+    description: 'Canonical provenance/evidence kind across EIGOS observations',
+    schema: { type: 'string', enum: [...canonicalEvidenceValues] },
+    typeClasses: [{ kind: 'provenance', name: 'evidence_kind' }],
+  },
 ];
 
 const coordinatesFields = placeType.properties.coordinates!.schema.properties as Record<string, Record<string, unknown>>;
@@ -791,6 +1199,7 @@ businessDefinition.structTypes = [
     description: 'Geographic coordinates (`lat`, `lng`) paired with an explicit coordinate-system declaration on the object',
     fields: coordinatesFields,
     required: ['lat', 'lng'],
+    typeClasses: [{ kind: 'geospatial', name: 'coordinates' }],
   },
   {
     apiName: 'GeoPoint',
@@ -800,6 +1209,7 @@ businessDefinition.structTypes = [
       coordinateSystem: { type: 'string', enum: ['wgs84', 'gcj02'] },
     },
     required: ['lat', 'lng', 'coordinateSystem'],
+    typeClasses: [{ kind: 'geospatial', name: 'geopoint' }],
   },
   {
     apiName: 'Money',
@@ -809,6 +1219,7 @@ businessDefinition.structTypes = [
       currency: { type: 'string', pattern: '^[A-Z]{3}$' },
     },
     required: ['amountMinor', 'currency'],
+    typeClasses: [{ kind: 'financial', name: 'monetary_amount' }],
   },
 ];
 
@@ -846,7 +1257,62 @@ const hiddenProvenanceProperties = new Set<string>([
   'authority',
 ]);
 
+const sharedPropertyTypeClasses = new Map<string, readonly TypeClassTag[]>(
+  businessDefinition.sharedProperties.map(sp => [sp.apiName, sp.typeClasses ?? []]),
+);
+
+const inferSemanticPropertyTypeClasses = (
+  propName: string,
+  property: OntologyDocument['objectTypes'][number]['properties'][string],
+): TypeClassTag[] => {
+  const tags: TypeClassTag[] = [];
+  if (property.sharedProperty) {
+    tags.push(...(sharedPropertyTypeClasses.get(property.sharedProperty) ?? []));
+  }
+  if (hiddenProvenanceProperties.has(propName) || property.valueType?.name === 'Sha256Digest') {
+    tags.push({ kind: 'provenance', name: 'technical' });
+  }
+  if (
+    propName === 'state' ||
+    propName === 'status' ||
+    propName === 'issuanceState' ||
+    propName === 'observation' ||
+    propName === 'fulfillment'
+  ) {
+    tags.push({ kind: 'hubble', name: 'badge' }, { kind: 'lifecycle', name: 'state' });
+  }
+  if (property.struct?.type === 'Money' || propName.endsWith('Minor') || propName === 'totalRoomPrice') {
+    tags.push({ kind: 'financial', name: 'amount' });
+  }
+  if (property.valueType?.name === 'CurrencyCode' || propName === 'currency') {
+    tags.push({ kind: 'financial', name: 'currency' });
+  }
+  if (property.struct?.type === 'Coordinates' || property.struct?.type === 'GeoPoint' || propName === 'location') {
+    tags.push({ kind: 'geospatial', name: 'point' });
+  }
+  if (propName === 'bounds' || propName === 'serviceArea') {
+    tags.push({ kind: 'geospatial', name: 'shape' });
+  }
+  if (property.valueType?.name === 'Timestamp') {
+    tags.push({ kind: 'temporal', name: 'timestamp' });
+  }
+  if (property.valueType?.name === 'IsoDate') {
+    tags.push({ kind: 'temporal', name: 'date' });
+  }
+  if (property.valueType?.name === 'LocalTime') {
+    tags.push({ kind: 'temporal', name: 'local_time' });
+  }
+  if (propName === 'nativeId' || propName === 'bookingId' || propName === 'orderId' || propName === 'outOrderId') {
+    tags.push({ kind: 'identity', name: 'external_id' });
+  }
+  if (property.derived) {
+    tags.push({ kind: 'computation', name: 'derived_property' });
+  }
+  return tags;
+};
+
 for (const type of [...businessDefinition.objectTypes, ...businessDefinition.interfaceTypes]) {
+  const isObjectType = 'primaryKey' in type;
   type.properties = Object.fromEntries(Object.entries(type.properties).map(([propName, rawProperty]) => {
     const property = structuredClone(rawProperty);
     const schema = property.schema;
@@ -888,6 +1354,13 @@ for (const type of [...businessDefinition.objectTypes, ...businessDefinition.int
         property.struct = { type: 'Money' };
       }
     }
+    const inferredTags = inferSemanticPropertyTypeClasses(propName, property);
+    if (isObjectType) {
+      if (propName === type.primaryKey) inferredTags.unshift({ kind: 'identity', name: 'primary_key' });
+      if (propName === type.titleProperty) inferredTags.push({ kind: 'hubble', name: 'title' });
+    }
+    const mergedTags = mergeTypeClasses(property.typeClasses, inferredTags);
+    if (mergedTags.length) property.typeClasses = mergedTags;
     return [propName, property];
   }));
 }
@@ -1008,10 +1481,53 @@ for (const group of businessDefinition.typeGroups) {
   }
 }
 for (const type of businessDefinition.objectTypes) {
-  if (!type.status && type.typeClasses?.some(tag => tag.kind === 'machinery-log')) {
+  const isProcessLog = Boolean(type.typeClasses?.some(tag => tag.kind === 'machinery-log'));
+  if (!type.status && isProcessLog) {
     type.status = 'active';
   }
+  const objectTags: TypeClassTag[] = isProcessLog
+    ? [{ kind: 'lifecycle', name: 'process_log' }]
+    : [
+        ...(type.groups ?? []).map(group => ({ kind: 'domain', name: group })),
+        ...(type.bitemporal ? [{ kind: 'temporal', name: 'bitemporal' }] : []),
+      ];
+  type.typeClasses = mergeTypeClasses(type.typeClasses, objectTags);
 }
+for (const iface of businessDefinition.interfaceTypes) {
+  const contractName = iface.apiName === 'ProcessLog'
+    ? 'machinery'
+    : iface.apiName === 'Scenario'
+      ? 'scenario'
+      : iface.apiName.includes('Decision')
+        ? 'decision'
+        : 'provider_neutral';
+  iface.typeClasses = mergeTypeClasses(iface.typeClasses, [{ kind: 'contract', name: contractName }]);
+}
+for (const fn of businessDefinition.functionTypes) {
+  const computationKind = fn.edits
+    ? 'graph_edit'
+    : fn.source
+      ? 'source_backed'
+      : fn.implementation?.kind === 'component'
+        ? 'wasm_component'
+        : 'read_only';
+  fn.typeClasses = mergeTypeClasses(fn.typeClasses, [{ kind: 'computation', name: computationKind }]);
+}
+for (const action of businessDefinition.actionTypes) {
+  const operationKind = action.effects?.length
+    ? 'external_effect'
+    : action.rules?.some(rule => rule.op === 'reviewScenario' || rule.op === 'applyScenario')
+      ? 'scenario_governance'
+      : 'ontology_edit';
+  action.typeClasses = mergeTypeClasses(action.typeClasses, [{ kind: 'operation', name: operationKind }]);
+}
+
+const schedulePlanningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'SchedulePlanning')!;
+schedulePlanningProfile.functions = [
+  ...(schedulePlanningProfile.functions ?? []),
+  'evaluateSchedulePlanMetrics',
+  'evaluateTripBufferMetrics',
+];
 
 const diningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'Dining')!;
 diningProfile.actions = [

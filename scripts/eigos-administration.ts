@@ -14,6 +14,7 @@ import { modelClearanceSchema, setModelClearance } from '../packages/runtime/mod
 import { enablePgvector } from '../packages/runtime/semantic-pgvector.js';
 import { Accounts, accountActionsGroup } from '../packages/runtime/accounts.js';
 import { provisionPublicPlaceCatalogue } from '../packages/capabilities/public-places/catalogue.js';
+import { provisionEigosAutomations, provisionScenarioEvaluations } from '../packages/capabilities/palantir-presets.js';
 import { publicPlacesOntology } from '../packages/ontology/public-places.js';
 import { ontologyName } from '../packages/ontology/schema.js';
 import { accountCommand } from './account-command.js';
@@ -85,6 +86,28 @@ const signupMode = () => z.enum(['open', 'invite', 'closed']).default('invite').
       const bindings = createCapabilities(db, configuredSource(process.env.EIGOS_DIDI_CONNECTION_FILE),
         await loadExtensions(process.env.EIGOS_EXTENSION_MODULE));
       console.log(JSON.stringify(await provisionPublicPlaceCatalogue(db, metadata, bindings, access, project)));
+    } else if (command === 'provision-scenario-evaluations') {
+      const namespace = process.argv[3] ?? 'eigos-default';
+      const runNow = process.argv.includes('--run-now');
+      const operator = { owner: publisher.owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
+      const access = await Access.load(db, operator);
+      const bindings = createCapabilities(db, configuredSource(process.env.EIGOS_DIDI_CONNECTION_FILE),
+        await loadExtensions(process.env.EIGOS_EXTENSION_MODULE));
+      console.log(JSON.stringify(await provisionScenarioEvaluations(db, metadata, bindings.actions, bindings.functions, access, {
+        requestId: `admin-provision-eval:${namespace}`,
+        namespace,
+        runNow,
+      })));
+    } else if (command === 'provision-automations') {
+      const includeSandbox = process.argv.includes('--include-sandbox');
+      const operator = { owner: publisher.owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
+      const access = await Access.load(db, operator);
+      const bindings = createCapabilities(db, configuredSource(process.env.EIGOS_DIDI_CONNECTION_FILE),
+        await loadExtensions(process.env.EIGOS_EXTENSION_MODULE));
+      console.log(JSON.stringify(await provisionEigosAutomations(db, metadata, bindings.actions, access, {
+        includeSandbox,
+        publishWorkflows: true,
+      })));
     } else if (command === 'replay-check') {
       // Read-only: whether the commit log explains the active projection's rows. Owners and ids are hashed unless
       // --show-identifiers is given; --owner checks one owner in its context, which owner isolation requires.
