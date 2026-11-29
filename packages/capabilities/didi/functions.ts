@@ -1,19 +1,18 @@
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import type { OntologyDocument } from '../../ontology/schema.js';
 import { Conflict, digest } from '../../core/identity.js';
+import { timeOperation } from '../../core/operation-timing.js';
 import { objectRefSchema, type ObjectData } from '../../ontology/schema.js';
-import { Functions, type FunctionContext, type FunctionHandler, type VersionedFunction } from '../../runtime/functions.js';
+import type { FunctionContext, FunctionHandler } from '../../runtime/functions.js';
 import type { DidiConnector, DidiCallContext, DidiReadResult } from './connector.js';
-import { didiDataSchema, didiReceiptSchema } from './contracts.js';
+import { didiDataSchema, didiEvidence, didiReceiptSchema } from './contracts.js';
 import type { RideOrders } from './operations.js';
 import type { DidiTool } from './contracts.js';
 import { didiAppLinkInput, didiMapRouteInput, didiNearbyInput, didiReverseInput } from '../../ontology/didi-reads.js';
 
-export interface DidiSource { bindingId: string; authorityId?:string; connector: DidiConnector; orders?:RideOrders; assertCurrent(): Promise<void> }
-export type SourceResolver = (owner: string, order?: { bindingId: string; orderId: string }) => Promise<DidiSource>;
-export const sourceResultSchema = z.strictObject({ data: didiDataSchema, receipt: didiReceiptSchema, evidence: z.enum(['live_readonly', 'provider_mock', 'fixture']) });
+export interface DidiSource { bindingId: string; authorityId?:string; connector: DidiConnector; orders?:RideOrders; paOrdersEnabled?: true; assertCurrent(): Promise<void> }
+export type SourceResolver = (owner: string, order?: { bindingId: string; orderId: string; readOnly?: true }) => Promise<DidiSource>;
+export const sourceResultSchema = z.strictObject({ data: didiDataSchema, receipt: didiReceiptSchema, evidence: didiEvidence });
 export type SourceResult = z.infer<typeof sourceResultSchema>;
 export const isCurrentDidiObservation = (time: unknown) => typeof time === 'string' && Number.isFinite(Date.parse(time)) && Date.now() - Date.parse(time) < 300000 && Date.parse(time) <= Date.now() + 5000;
 
@@ -43,11 +42,11 @@ export async function verifiedDidiRead(source: DidiSource, context: FunctionCont
   input: Record<string, unknown>, guard?: () => Promise<void>): Promise<SourceResult> {
   await source.assertCurrent();
   const call: DidiCallContext = { requestId: context.taskId ?? randomUUID(), requestRevision: 1 };
-  const result: DidiReadResult = await source.connector.invoke(call, tool, input, context.signal, async () => {
+  const result: DidiReadResult = await timeOperation('didi_read', () => source.connector.invoke(call, tool, input, context.signal, async () => {
     await context.objects.access.refresh();
     await guard?.();
     await source.assertCurrent();
-  });
+  }), tool);
   await source.assertCurrent();
   if (result.receipt.bindingId !== source.bindingId || result.receipt.inputDigest !== digest(input) ||
       result.receipt.resultDigest !== digest(result.data) || result.receipt.tool !== tool)
@@ -55,7 +54,7 @@ export async function verifiedDidiRead(source: DidiSource, context: FunctionCont
   return sourceResultSchema.parse({ ...result, evidence: source.connector.evidenceKind });
 }
 
-export function rideFunctions(resolveSource: SourceResolver, additional: ReadonlyMap<string, FunctionHandler> = new Map(), definitions?: OntologyDocument['functionTypes'], versions: readonly VersionedFunction[] = []) {
+export function rideFunctions(resolveSource: SourceResolver) {
   const read = async (context: FunctionContext, tool: 'maps_textsearch' | 'taxi_estimate', input: Record<string, string>) => {
     const source = await resolveSource(context.principal.owner);
     return verifiedDidiRead(source, context, tool, input);
@@ -81,9 +80,11 @@ export function rideFunctions(resolveSource: SourceResolver, additional: Readonl
     if (!estimates.length) throw new Error('No estimate for the selected service class');
     await binding.assertCurrent();
     const { pickup, drivingEstimate } = includeRouteEvidence ? routes[0]!.properties : {};
+    const { locationClassification: _originClassification, ...originView } = origin.properties;
+    const { locationClassification: _destinationClassification, ...destinationView } = destination.properties;
     const currentDrive = drivingEstimate && Date.parse(String((drivingEstimate as Record<string, unknown>).expiresAt)) > Date.now();
     return { request, estimates, evidence: [...evidence], accepted: evidence.size === 1 && evidence.has('live_readonly'),
-      route: { origin: origin.properties, destination: destination.properties, ...(pickup ? { pickup } : {}),
+      route: { origin: originView, destination: destinationView, ...(pickup ? { pickup } : {}),
         ...(drivingEstimate !== undefined ? { drivingEstimate: currentDrive ? drivingEstimate : null } : {}) } };
   };
   const stamp = (result: SourceResult) => ({
@@ -93,7 +94,7 @@ export function rideFunctions(resolveSource: SourceResolver, additional: Readonl
   const providerMaps = {
     walking: 'maps_direction_walking', bicycling: 'maps_direction_bicycling', transit: 'maps_direction_transit',
   } as const;
-  return new Functions(new Map<string, FunctionHandler>([
+  return new Map<string, FunctionHandler>([
     ['generateDidiRideAppLink', async (input, context) => {
       const { request, estimate } = didiAppLinkInput.parse(input);
       if (request.type !== 'RideRequest') throw new Conflict('Use the resolved ride inquiry');
@@ -183,6 +184,5 @@ export function rideFunctions(resolveSource: SourceResolver, additional: Readonl
     ['locationsReady', async (input, context) => locationsReady(context, await Promise.all([input.origin, input.destination].map(ref => context.objects.read(objectRefSchema.parse(ref)))))],
     ['readRideEstimates', readEstimates(false)],
     ['readInteractiveRideEstimate', readEstimates(true)],
-    ...additional,
-  ]), definitions ?? (JSON.parse(readFileSync(new URL('../../ontology/definitions/ride.json', import.meta.url), 'utf8')) as OntologyDocument).functionTypes, versions);
+  ]);
 }

@@ -1,6 +1,14 @@
 import { z } from 'zod';
+import {
+  defineLink,
+  defineObject,
+  isoTimestamp,
+  jsonSchema,
+  positiveInt,
+  serviceEvidence,
+} from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
-import { evidence, flightFacts, fliggyAccessMode, fliggyHotelFacts, json, time } from './service-contracts.js';
+import { flightFacts, fliggyAccessMode, fliggyHotelFacts } from './service-contracts.js';
 
 export const travelHandoffType = 'FliggyTravelOfferHandoff';
 export const fliggyHandoffKinds = {
@@ -13,9 +21,9 @@ export const travelHandoffResult = selectTravelOffer.extend({
   handoff: objectRefSchema,
   provider: z.literal('Fliggy'),
   accessMode: fliggyAccessMode,
-  observedAt: time,
-  expiresAt: time,
-  evidence,
+  observedAt: isoTimestamp,
+  expiresAt: isoTimestamp,
+  evidence: serviceEvidence,
   status: z.literal('ready_for_review'),
   url: z.url().max(2000),
   selection: z.discriminatedUnion('kind', [
@@ -27,19 +35,19 @@ const fields = {
   id: z.string(),
   name: z.string(),
   kind: z.enum(['hotel', 'flight']),
-  offerRevision: z.number().int().positive(),
-  searchRevision: z.number().int().positive(),
+  offerRevision: positiveInt,
+  searchRevision: positiveInt,
 };
 const links = Object.entries(fliggyHandoffKinds).flatMap(([kind, types]) =>
-  (['offer', 'search'] as const).map((role) => ({
+  (['offer', 'search'] as const).map((role) => defineLink({
     apiName: types[role] + 'TravelHandoff',
     description: 'Selected FlyAI ' + kind + ' ' + role + ' for this handoff.',
     from: {
       type: travelHandoffType,
       name: kind + (role === 'offer' ? 'Offer' : 'Search'),
-      cardinality: 'one' as const,
+      cardinality: 'one',
     },
-    to: { type: types[role], name: 'travelHandoffs', cardinality: 'many' as const },
+    to: { type: types[role], name: 'travelHandoffs', cardinality: 'many' },
   })),
 );
 const dependencies = {
@@ -60,23 +68,16 @@ export const travelHandoffDefinition: Pick<
       optionalProperties: [],
       links: {},
       actions: {
-        prepare: { parameters: json(selectTravelOffer), objectParameters: sourceParameters, required: true },
+        prepare: { parameters: jsonSchema(selectTravelOffer), objectParameters: sourceParameters, required: true },
       },
     },
   ],
   objectTypes: [
-    {
+    defineObject({
       apiName: travelHandoffType,
       displayName: 'Selected FlyAI travel offer',
-      primaryKey: 'id',
-      titleProperty: 'name',
       description: 'A selection of one dated offer and its original source page for customer review in Fliggy.',
-      properties: Object.fromEntries(
-        Object.entries(fields).map(([name, field]) => [
-          name,
-          { description: name, required: true, schema: json(field) },
-        ]),
-      ),
+      shape: fields,
       interfaces: {
         TravelOfferSelection: {
           properties: { name: 'name' },
@@ -86,15 +87,15 @@ export const travelHandoffDefinition: Pick<
           },
         },
       },
-    },
+    }),
   ],
   linkTypes: links,
   functionTypes: [
     {
       apiName: 'prepareFliggyTravelHandoff',
       description: 'Pin a selected FlyAI offer and its source receipt for a customer handoff.',
-      parameters: json(selectTravelOffer),
-      returns: json(objectRefSchema),
+      parameters: jsonSchema(selectTravelOffer),
+      returns: jsonSchema(objectRefSchema),
       edits: true,
       source: 'Fliggy',
       dependencies,
@@ -102,8 +103,8 @@ export const travelHandoffDefinition: Pick<
     {
       apiName: 'readFliggyTravelHandoff',
       description: 'Recheck a dated FlyAI selection and return its supplier detail link and displayed price.',
-      parameters: json(readTravelHandoff),
-      returns: json(travelHandoffResult),
+      parameters: jsonSchema(readTravelHandoff),
+      returns: jsonSchema(travelHandoffResult),
       source: 'Fliggy',
       dependencies,
     },
@@ -113,7 +114,7 @@ export const travelHandoffDefinition: Pick<
       apiName: 'PrepareFliggyTravelHandoff',
       description:
         'Prepare the supplier-provided hotel or flight detail link for buyer review. Supports FlyAI trial search without a supplier login.',
-      parameters: json(selectTravelOffer),
+      parameters: jsonSchema(selectTravelOffer),
       objectParameters: sourceParameters,
       submissionCriteria: [],
       function: 'prepareFliggyTravelHandoff',

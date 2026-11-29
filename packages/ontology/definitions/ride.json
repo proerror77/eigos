@@ -371,7 +371,8 @@
             "enum": [
               "live_readonly",
               "provider_mock",
-              "fixture"
+              "fixture",
+              "pa_reported"
             ]
           },
           "description": "Origin of the observation",
@@ -408,14 +409,14 @@
             "minLength": 1
           },
           "description": "Provider city",
-          "required": true
+          "required": false
         },
         "address": {
           "schema": {
             "type": "string"
           },
           "description": "Full source address",
-          "required": true
+          "required": false
         },
         "coordinates": {
           "schema": {
@@ -450,7 +451,10 @@
           "required": true
         }
       },
-      "optionalProperties": [],
+      "optionalProperties": [
+        "city",
+        "address"
+      ],
       "links": {},
       "actions": {}
     },
@@ -549,8 +553,8 @@
       "actions": {}
     },
     {
-      "apiName": "RideInquiry",
-      "description": "Obtain current ride prices between two named venues in a city. The estimate Action resolves Location objects, gets real provider prices and records the inquiry. It returns a RideRequest; readRideEstimates returns its verified quote. Venue coordinates suffice for an estimate; a pickup entrance is not required. Genuine unresolved venue identity returns source choices. No order or payment.",
+      "apiName": "RideInquiryBase",
+      "description": "Shared ride inquiry state and links to its resolved route and current price estimates.",
       "properties": {
         "name": {
           "schema": {
@@ -585,6 +589,17 @@
           "required": true
         }
       },
+      "actions": {}
+    },
+    {
+      "apiName": "RideInquiry",
+      "extends": [
+        "RideInquiryBase"
+      ],
+      "description": "Obtain current ride prices between two named venues in a city. The estimate Action resolves Location objects, gets real provider prices and records the inquiry. It returns a RideRequest; readRideEstimates returns its verified quote. Venue coordinates suffice for an estimate; a pickup entrance is not required. Genuine unresolved venue identity returns source choices. No order or payment.",
+      "properties": {},
+      "optionalProperties": [],
+      "links": {},
       "actions": {
         "estimate": {
           "parameters": {
@@ -962,7 +977,8 @@
             "enum": [
               "live_readonly",
               "provider_mock",
-              "fixture"
+              "fixture",
+              "pa_reported"
             ]
           }
         },
@@ -1239,7 +1255,8 @@
             "enum": [
               "live_readonly",
               "provider_mock",
-              "fixture"
+              "fixture",
+              "pa_reported"
             ]
           }
         },
@@ -1386,7 +1403,8 @@
               "enum": [
                 "live_readonly",
                 "provider_mock",
-                "fixture"
+                "fixture",
+                "pa_reported"
               ]
             },
             "minItems": 1
@@ -1883,7 +1901,8 @@
             "enum": [
               "live_readonly",
               "provider_mock",
-              "fixture"
+              "fixture",
+              "pa_reported"
             ]
           }
         },

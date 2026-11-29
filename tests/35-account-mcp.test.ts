@@ -7,23 +7,41 @@ import { fakeAmap, testConnection, type Recorded } from './amap-fixture.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { digest } from '../packages/core/identity.js';
-import { setGrants, syncAccountGrants } from '../packages/runtime/access.js';
-import { Accounts } from '../packages/runtime/accounts.js';
+import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
+import { accountGroup, Accounts } from '../packages/runtime/accounts.js';
 import { accountGateway, type AccountGateway } from './account-harness.js';
-import { fixture } from './fixture.js';
+import { fixture, route } from './fixture.js';
+
+const accountMcpTools = [
+  'action_FindRestaurants', 'action_SearchFliggyFlights', 'action_SearchFliggyHotels',
+  'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
+  'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
+  'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
+  'get_task', 'query_ontology', 'respond_to_task', 'search_restaurants', 'select_task_places', 'submit_task', 'supply_task_input',
+];
 
 test('invited accounts use OAuth and portable MCP/A2A access with shared Beta capabilities and owner isolation', async () => {
   const departureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   const flight = { origin: 'SHA', destination: 'PEK', departureDate, limit: 1 };
+  const secondFlight = { ...flight, origin: 'PVG' };
   const sourceReaders: string[] = [];
+  const compositionPrompts: string[] = [];
   let g: AccountGateway;
-  const f = await fixture({ model: 'synthetic-flight-agent', async run(_prompt, tools) {
-    await tools.get('complete_with_function')!.invoke({ function: 'readFliggyFlights', input: flight });
+  const f = await fixture({ model: 'synthetic-flight-agent', async run(prompt, tools) {
+    assert.deepEqual([...tools.keys()].sort(), ['apply_action', 'complete_with_action', 'complete_with_function', 'complete_with_functions', 'describe_ontology', 'evaluate_function']);
+    await assert.rejects(tools.get('evaluate_function')!.invoke({ function: 'readDidiRideWatch', input: {} }), /Permission required: execute_function/);
+    await assert.rejects(tools.get('apply_action')!.invoke({ action: 'EstimateRide', input: route }), /Permission required: apply_action/);
+    if (prompt.includes('组合查航班')) {
+      compositionPrompts.push(prompt);
+      await tools.get('complete_with_functions')!.invoke({
+        reads: [flight, secondFlight].map(input => ({ function: 'readFliggyFlights', input })),
+      });
+    } else await tools.get('complete_with_function')!.invoke({ function: 'readFliggyFlights', input: flight });
   } }, async (actor, provider) => {
     assert([g.owner('alice'), g.owner('bob')].includes(actor));
     assert.equal(provider, 'Fliggy');
     return { provider, bindingId: 'synthetic-fliggy', async assertCurrent() {}, async read(input) {
-      assert.deepEqual(input, flight);
+      assert.deepEqual(input, input.origin === secondFlight.origin ? secondFlight : flight);
       sourceReaders.push(actor);
       const items = [{
         nativeId: 'synthetic-flight', name: 'MU5101', url: 'https://example.test/synthetic-flight', priceDisplay: '500 CNY', adultFareDisplay: null,
@@ -84,15 +102,21 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await g.form('agent-token', bob.cookie)).status, 403);
     assert.equal((await g.form('activate', bob.cookie, new URLSearchParams({ code: bobCode }))).headers.get('location'), '/account');
     assert.equal((await g.form('agent-token', bob.cookie, new URLSearchParams(), 'https://other.example')).status, 403);
-    const issue = async () => {
-      const response = await g.form('agent-token', bob.cookie);
-      assert.equal(response.status, 200);
+    const issue = async (cookie = bob.cookie) => {
+      const response = await g.form('agent-token', cookie);
+      assert.equal(response.status, 303);
+      assert.equal(response.headers.get('location'), '/account');
       assert.equal(response.headers.get('cache-control'), 'no-store');
-      const html = await response.text();
-      assert.match(html, /<code>https:\/\/127\.0\.0\.1\/a2a<\/code>/);
-      const match = html.match(/Bearer (eigos_agent_[A-Za-z0-9_-]{43})/);
+      const flash = response.headers.getSetCookie().find(value => value.startsWith('__Host-eigos-account-token='))?.split(';')[0];
+      assert(flash, 'PRG token issuance sets the flash cookie');
+      const pageRes = await fetch(g.url + '/account', { headers: { Cookie: `${cookie}; ${flash}` } });
+      assert.equal(pageRes.status, 200);
+      assert.equal(pageRes.headers.get('cache-control'), 'no-store');
+      const html = await pageRes.text();
+      assert.match(html, /id="token-a2a-url" readonly value="https:\/\/127\.0\.0\.1\/a2a"/);
+      const match = html.match(/id="agent-token" readonly value="(eigos_agent_[A-Za-z0-9_-]{43})"/);
       assert(match?.[1], 'a Beta account receives its credential once');
-      assert(!(await g.page(bob.cookie)).includes(match[1]));
+      assert(!(await g.page(cookie)).includes(match[1]));
       return match[1];
     };
     const bobToken = await issue();
@@ -105,10 +129,12 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     const issuedAt = Math.ceil(Date.now() / 1000), aliceToken = await g.token('alice', { issuedAt });
     const aliceMcp = await makeClient(aliceToken);
     const bobMcp = await makeClient(bobToken);
+    // The rollout must also work against the broad grants left behind by an older release.
+    await setGrants(f.db, 'group:' + accountGroup, businessGrants(f.model));
     assert.equal((await g.call('/ontology', bobToken)).status, 403);
     assert.equal((await g.call('/tasks', bobToken)).status, 403);
     assert.equal((await a2a('GetTask', { id: 'unused' }, 'eigos_agent_' + 'x'.repeat(43))).status, 401);
-    assert.deepEqual((await aliceMcp.listTools()).tools.map(tool => tool.name).sort(), ['get_task', 'search_restaurants', 'submit_task']);
+    assert.deepEqual((await aliceMcp.listTools()).tools.map(tool => tool.name).sort(), accountMcpTools);
     assert.deepEqual((await (await g.call('/identity', aliceToken)).json()).scopes, ['tasks:read', 'tasks:write']);
     assert.equal((await g.call('/ontology', aliceToken)).status, 403);
     assert.equal((await g.call('/a2a', aliceToken)).status, 403);
@@ -156,6 +182,33 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal(a2aResult.state, 'completed');
     assert.equal(a2aResult.result.items[0].name, 'MU5101');
     assert.deepEqual(sourceReaders, [g.owner('alice'), g.owner('bob'), g.owner('bob')]);
+    const alicePortable = await issue(alice.cookie);
+    const markers = ['fixture-alpha', 'fixture-bravo'] as const;
+    const ids = await Promise.all(markers.map(async (marker, index) => {
+      const response = await a2a('SendMessage', { message: {
+        contextId: 'same-context-on-two-agents', messageId: 'same-delivery-id', role: 'ROLE_USER',
+        parts: [{ text: '组合查航班 ' + marker }],
+      } }, index === 0 ? alicePortable : bobToken);
+      assert.equal(response.status, 200);
+      return response.body.result.task.id;
+    }));
+    assert.notEqual(ids[0], ids[1]);
+    const compositionDeadline = Date.now() + 5000;
+    for (const _ of ids) {
+      while (!await f.worker.runOne()) {
+        assert(Date.now() < compositionDeadline, 'The A2A composition did not reach the worker');
+        await delay(25);
+      }
+    }
+    const composites = await Promise.all(ids.map((taskId, index) =>
+      a2a('GetTask', { id: taskId }, index === 0 ? alicePortable : bobToken)));
+    for (const { body } of composites) {
+      assert.equal(body.result.status.state, 'TASK_STATE_COMPLETED');
+      assert.equal(body.result.artifacts[0].parts[0].data.results.length, 2);
+    }
+    assert.equal(compositionPrompts.length, 2);
+    assert(compositionPrompts.every(prompt => markers.filter(marker => prompt.includes(marker)).length === 1));
+    assert((await a2a('GetTask', { id: ids[0] })).body.error);
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal((await g.form('revoke', alice.cookie)).status, 303);
     for (const [name, args] of [['get_task', { taskId: id }], ['submit_task', { requestId: 'after-revoke', message: '只查航班' }]] as const) {
@@ -178,7 +231,7 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await g.call('/identity', renewedToken)).status, 200);
     const renewed = await makeClient(renewedToken);
     for (const client of [renewed, bobMcp])
-      assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), ['get_task', 'search_restaurants', 'submit_task']);
+      assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), accountMcpTools);
     const replacement = await issue();
     assert.equal((await a2a('GetTask', { id: a2aId })).status, 401);
     assert.equal((await a2a('GetTask', { id: a2aId }, replacement)).body.result.id, a2aId);
@@ -191,6 +244,66 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await a2a('GetTask', { id: a2aId }, replacement)).status, 401);
   } finally {
     for (const client of clients) await client.close();
+    await g.close();
+    await f.close();
+  }
+});
+
+test('an authorized task-scoped operator can complete a ride quote without submitting a task', async () => {
+  const f = await fixture();
+  let g: AccountGateway;
+  g = await accountGateway({ ...f, source: async owner => {
+    assert.equal(owner, g.owner('rider'));
+    return f.provider.source;
+  } }, { signup: 'invite' });
+  const mcp = new Client({ name: 'test-grok-quote', version: '1' });
+  try {
+    const owner = g.owner('rider'), grants = businessGrants(f.model);
+    await setGrants(f.db, owner, grants);
+    const token = await g.token('rider', { azp: 'existing-client', aud: g.config.PUBLIC_URL, scope: 'tasks:read tasks:write' });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(g.url + '/mcp'), {
+      requestInit: { headers: { Authorization: 'Bearer ' + token } },
+    }));
+    const args = {
+      requestId: 'grok-ride-quote',
+      action: { interface: { type: 'RideInquiry', action: 'estimate', implementation: 'RideRequest' }, input: route },
+      read: { function: 'readRideEstimates', resultParameter: 'request' },
+    };
+    const quote = (input: Record<string, unknown> = args) => mcp.callTool({ name: 'complete_with_action', arguments: input });
+    for (const changed of [
+      { ...args, action: { ...args.action, interface: { ...args.action.interface, action: 'book' } } },
+      { ...args, read: { ...args.read, function: 'readInteractiveRideEstimate' } },
+      { ...args, ontology: 'Other' },
+      { ...args, action: { ...args.action, scenarioId: '00000000-0000-4000-8000-000000000000' } },
+    ]) assert.equal((await quote(changed)).isError, true);
+    assert.deepEqual(f.provider.calls, []);
+
+    const readQuote = async () => {
+      const result = await quote();
+      assert(!result.isError, JSON.stringify(result));
+      return JSON.parse((result.content as { text: string }[])[0]!.text);
+    };
+    const first = await readQuote();
+    assert.equal(first.request.type, 'RideRequest');
+    assert.equal(first.estimates.length, 2);
+    assert.deepEqual(first.evidence, ['fixture']);
+    assert.deepEqual((await readQuote()).request, first.request);
+    assert.deepEqual(f.provider.calls, ['maps_textsearch', 'maps_textsearch', 'taxi_estimate']);
+    assert.equal(f.provider.flags.orderCreates, 0);
+    assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.tasks WHERE owner=$1`, [g.owner('rider')])).rowCount, 0);
+
+    f.provider.flags.ambiguous = true;
+    const ambiguous = await quote({ ...args, requestId: 'grok-ambiguous-ride' });
+    assert.partialDeepStrictEqual(ambiguous.structuredContent, { status: 409 });
+    assert.equal(f.provider.calls.filter(name => name === 'taxi_estimate').length, 1);
+
+    await setGrants(f.db, owner, grants.filter(grant => grant.resource !== 'Eigos/action/EstimateRide'));
+    const denied = await quote({ ...args, requestId: 'grok-quote-without-grant' });
+    assert.partialDeepStrictEqual(denied.structuredContent, { status: 403 });
+
+    assert.equal(f.provider.flags.orderCreates, 0);
+  } finally {
+    await mcp.close();
     await g.close();
     await f.close();
   }
@@ -228,17 +341,20 @@ test('member restaurant search uses the original account source and exposes no g
   let gateway: AccountGateway | undefined;
   try {
     const connection = await testConnection(folder);
+    const betaConnection = join(folder, 'beta.json');
+    const { owner: _owner, ...shared } = JSON.parse(await readFile(connection, 'utf8'));
+    await writeFile(betaConnection, JSON.stringify({ ...shared, active: false }), { mode: 0o600 });
     const providerCalls: Recorded[] = [];
     const supply = fakeAmap(providerCalls);
     let revokeDuringSearch = false;
     const amapFetch: typeof fetch = async (target, init) => {
       const result = await supply(target, init);
-      if (revokeDuringSearch && init?.body && JSON.parse(String(init.body)).method === 'tools/call')
+      if (revokeDuringSearch && new URL(String(target)).pathname === '/v3/place/text')
         await g.accounts.revoke(g.owner('alice'));
       return result;
     };
     const g = gateway = await accountGateway(f, {
-      signup: 'invite', env: { EIGOS_AMAP_CONNECTION_FILE: connection }, amapFetch,
+      signup: 'invite', env: { EIGOS_AMAP_CONNECTION_FILE: connection, EIGOS_BETA_AMAP_CONNECTION_FILE: betaConnection }, amapFetch,
     });
     const binding = JSON.parse(await readFile(connection, 'utf8'));
     await writeFile(connection, JSON.stringify({ ...binding, owner: g.owner('alice') }), { mode: 0o600 });
@@ -268,21 +384,37 @@ test('member restaurant search uses the original account source and exposes no g
     assert.deepEqual(result.outcomes, [{ provider: 'Amap', status: 'observed', count: 1 }]);
     assert.equal(result.venues[0].name, '咖啡店');
     assert.equal(result.venues[0].evidence, 'provider_mock');
+    const code = `async ({ query }) => {
+      const [searches, venues] = await Promise.all([query({ type: "RestaurantSearchResult" }), query({ type: "RestaurantSourceVenue" })]);
+      return { searches: searches.items.length, venues: venues.items.length };
+    }`;
+    assert.deepEqual(body(await alice.client.callTool({ name: 'execute_ontology', arguments: { code } })), { searches: 1, venues: 1 });
+    assert.deepEqual(body(await bob.client.callTool({ name: 'execute_ontology', arguments: { code } })), { searches: 0, venues: 0 });
+    assert.deepEqual(body(await alice.client.callTool({ name: 'query_ontology', arguments: { query: { type: 'DidiRideOrder' } } })).items, []);
     assert.deepEqual(body(await search(alice.client)), result);
     assert.equal((await search(alice.client, { ...input, query: '烧烤' })).isError, true);
     assert.equal((await search(alice.client, { ...input, providers: ['TableCheck'] })).isError, true);
+    assert.equal((await search(alice.client, { ...input, provider: 'TableCheck' })).isError, true);
     assert.equal((await search(alice.client, { ...input, action: 'ConfirmTableCheckReservation' })).isError, true);
     const otherOwner = await search(bob.client);
     assert(!otherOwner.isError, JSON.stringify(otherOwner));
     assert.deepEqual(body(otherOwner).outcomes, [{ provider: 'Amap', status: 'authorization_required', count: 0 }]);
     assert.deepEqual(body(otherOwner).venues, []);
-    assert.deepEqual(providerCalls.map(entry => entry.name), ['maps_text_search']);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text']);
     assert.deepEqual((await (await g.call('/identity', alice.token)).json()).scopes, ['tasks:read', 'tasks:write']);
     assert.equal((await g.call('/ontology', alice.token)).status, 403);
-    await assert.rejects(alice.client.callTool({ name: 'describe_ontology', arguments: {} }), /Tool .* not found/);
-    await assert.rejects(alice.client.callTool({ name: 'apply_ontology_action', arguments: {} }), /Tool .* not found/);
+    const catalogue = body(await alice.client.callTool({ name: 'describe_ontology', arguments: {} }));
+    assert(!(catalogue.catalogue.action ?? []).includes('EstimateRide'));
+    assert(!('actionTypes' in catalogue));
+    await assert.rejects(alice.client.callTool({ name: 'check_restaurant_availability', arguments: {} }), /Tool .* not found/);
     const rows = await f.db.query(`SELECT action FROM ${f.schema}.action_changes WHERE request_id=$1`, [input.requestId]);
     assert.deepEqual(rows.rows.map(row => row.action), ['FindRestaurants', 'FindRestaurants']);
+    assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.external_operations`)).rowCount, 0);
+    await writeFile(betaConnection, JSON.stringify(shared), { mode: 0o600 });
+    const beta = await search(bob.client, { ...input, requestId: 'beta-amap-default-search' });
+    assert(!beta.isError, JSON.stringify(beta));
+    assert.deepEqual(body(beta).outcomes, [{ provider: 'Amap', status: 'observed', count: 1 }]);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text', '/v3/place/text']);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.external_operations`)).rowCount, 0);
     revokeDuringSearch = true;
     const revokedRequest = 'amap-revoked-during-search';

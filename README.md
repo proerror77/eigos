@@ -6,6 +6,10 @@ EIGOS 通过共享 PostgreSQL 本体提供对象集查询、Function 和 Action�
 
 本体模型的定义、查询、Action、Scenario 和持久化验收见 [Ontology 模型验证](docs/guides/ontology-model-validation.md)。这些能力可直接通过 MCP、HTTP 和 TypeScript 客户端使用。
 
+客户独立环境的制品、数据库角色、安装回执及双环境验收见 [EIGOS VM 安装指南](docs/guides/installed-engine.md#linux-vm-发行与隔离验收)。
+
+引擎和通用 SDK 由 [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry) 独立交付。EIGOS 的依赖锁和仓库外 PA 接入见 [Foundry SDK](docs/guides/foundry-sdk.md)。
+
 ## 启动
 
 使用 Node.js 22.22.3、PostgreSQL 17 和 npm。
@@ -28,6 +32,16 @@ npm run dev:worker
 初始化、升级、授权配置及发布使用现有数据库的管理凭据；常驻 Gateway/Worker 账号只读取授权记录，不能自行授权或发布。生产账号用其已验证的 owner 标识代替 `local-developer`。
 
 Gateway 和 Worker 使用相同的 `DATABASE_URL`、`EIGOS_PG_SCHEMA`。构建后的入口为 `npm run start:gateway` 和 `npm run start:worker`。Docker 的 `runtime` 与 `worker` target 使用相同代码。
+
+Worker 的并发和公平（运行时预算 06.1、06.2）：
+- 每个 Worker 进程同时执行 `EIGOS_WORKER_SLOTS` 个任务，默认 4；有排程时另有一个排程槽。
+- 每个 owner 在所有 Worker 上同时最多占 `EIGOS_TASK_OWNER_SLOTS` 个交互槽，默认 2。领取交互任务时以 owner 为单位加锁并复查。排程槽独立运行。
+- 同一通道里，owner 轮流领取：最久没有被服务的 owner 先领（`task_turns` 记录每个 owner 上次被服务的时间）。所以一个 owner 的大批任务不会挡住其他 owner。
+- 生产的 Worker 数据库角色需要 `task_turns` 的 SELECT、INSERT、UPDATE。
+
+供应商速率（06.3）用 `EIGOS_PROVIDER_RATES` 配置，例如 `{"Didi":{"perMinute":60,"burst":2}}`。键是已发布 Function 的 `source` 名称，区分大小写。Gateway 和 Worker 应读相同的配置。每个 owner 和 source 共享一个 PostgreSQL 令牌桶，合法调用消耗一个令牌，未列出的 source 不限速。预算耗尽时，Worker 延后任务到可重试时刻，直接 HTTP 调用返回 429，MCP 工具错误的结构化状态为 429。
+
+升级时建好 `provider_budgets`，给配置了速率且调用 source Function 的 Gateway、Worker 和 Indexer 数据库角色授予 SELECT、INSERT、UPDATE。`EIGOS_DB_POOL_MAX` 按进程配置主 PostgreSQL 连接池，默认 8。若增加 Worker 槽数，也要核对连接池容量。当前速率预算覆盖声明 `source` 的 Function 调用，直接由 Action 发起的供应商写入仍有各自的执行约束。
 
 每次 CI 都会构建这两个镜像，但不发布。`scripts/container-smoke.sh` 以非 root 用户、在没有任何配置的情况下运行 Gateway、Worker 和 Indexer 的入口。每个入口都必须先加载完全部依赖，并停在配置检查上，才算通过。镜像只能手动发布：在 Actions 中运行 Release images，并填写 main 上 CI 已通过的完整提交号。镜像推送到 `ghcr.io/<仓库>/gateway` 和 `ghcr.io/<仓库>/worker`，标签为 `sha-<提交号>`。同一标签不会被覆盖，部署仍须单独授权。
 
@@ -65,6 +79,35 @@ Key 文件由运行用户拥有，权限为 `0600`。查询连接器调用滴滴
 账号注册（Google 或邮箱密码）、开户模式、Auth0 Action、Grok OAuth 配置和运营者命令见 [账号注册与 Grok MCP](docs/guides/accounts.md)。
 
 MCP 位于 `/mcp`，提供 `describe_ontology`、`query_ontology`、`evaluate_ontology`、`apply_ontology_action`、`submit_task`、`get_task`、`select_task_places`，以及 PA 的 `list_pa_requests`、`respond_to_task` 和 Scenario 生命周期工具。
+
+外部 Agent 可用 `describe_ontology({ query: "TableCheck" })` 查找当前身份可见的资源摘要，再用 `describe_ontology({ names: ["TableCheckReservation"] })` 只读取指定契约。两种查询返回发布版本和定义摘要，均沿用现有目录权限。不传 `query` 或 `names` 时返回按资源类型分组的 API 名称精简目录，完整定义可通过 HTTP `GET /ontology` 读取。
+
+具有 `ontology:read` 的外部 Agent 可用 `execute_ontology` 组合多次只读查询。传入一个函数表达式 `async ({ query }) => { ... }`，其中 `query` 接收 `query_ontology` 的内部查询对象。一次调用固定在当前 Eigos 发布版本，最多执行 12 次查询。脚本在 WebAssembly 沙箱内处理分页、关联和筛选，只返回最终 JSON。单项查询和失败回退可调用 `query_ontology`，需要业务变更时走已发布的 Action 和原有确认流程。
+
+例如，在同一次调用中读取订座对象和它的状态日志：
+
+```js
+async ({ query }) => {
+  const page = await query({
+    type: "TableCheckReservation",
+    where: { state: "unknown" },
+    select: ["state"],
+    limit: 1,
+  });
+  const reservation = page.items[0];
+  if (!reservation) return null;
+  const history = await query({
+    type: "TableCheckReservationStateLog",
+    from: { object: reservation.ref, link: "stateLogs" },
+    orderBy: [{ property: "recordedAt", direction: "desc" }],
+    select: ["newState", "recordedAt", "action"],
+    limit: 1,
+  });
+  return { reservation: reservation.ref, lastTransition: history.items[0]?.properties ?? null };
+}
+```
+
+具有 `ontology:read`、`ontology:write`、`tasks:read` 和 `tasks:write` 的调用者还可用 `execute_ontology_action({ requestId, code })`。脚本通过 `async ({ query, applyAction }) => { … }` 在读取后暂存一项已发布的 Action。调用 `await applyAction({ action, input })` 时也可用原 MCP 的 `interface` 对象来选 Action。脚本成功返回 JSON 后，Gateway 校验提交条件并返回 `{ value, task }`。重试沿用同一个 `requestId` 和 Action 参数。后续用 `get_task` 读取这个 `task.id`，需要 PA 响应或确认时，在沙箱外处理原任务。
 
 对于无需补充信息的请求，外部 Agent 可用 `complete_with_action` 在一次 MCP 工具调用中运行 Interface Action 并通过发布的 Function 返回结果。滴滴实时询价的本机入口为 `node scripts/ontology-agent.mjs 示例城市 '示例起点' '示例目的地'`。入口复用已授权的本机 Ontology 操作员 OAuth 配置，按需续期，并只调用询价组合。
 
@@ -152,7 +195,7 @@ Luma 活动、RollingGo 酒店和 Shopify 商品实现各自的 Interface，并�
 
 Luma 默认沿用原 PA 已连接的 MCP。未来执行需要 PA 持续处理 `list_pa_requests`；只有一个已登录但离线的聊天会话不足以保证无人值守。连接配置、调用契约、价格边界和当前验收范围见 [服务接口与定时出行](docs/guides/service-planning.md)。
 
-淘宝闪购与盒马支持按已选配送地址查询外卖和商超商品。接入、权限与库存证据见 [淘宝闪购与盒马](docs/guides/local-delivery.md)。
+淘宝闪购与盒马支持按已选配送地址查询外卖和商超商品。接入、权限与库存证据见 [淘宝闪购与盒马](docs/guides/local-delivery.md)。麦当劳中国官方 MCP 通过 PA 本机模式接入活动、优惠券、营养成分与麦乐送点餐及回查，见 [麦当劳中国 MCP](docs/guides/mcdonalds.md)。
 
 ## Ontology 运行服务
 
@@ -161,6 +204,8 @@ Luma 默认沿用原 PA 已连接的 MCP。未来执行需要 PA 持续处理 `l
 [类型系统与资源包](docs/guides/type-system.md) 支持共享属性、版本化值类型、Struct、Interface 继承及可审阅的共享定义导入。[查询与语义检索](docs/guides/search.md) 支持嵌套字段、组合筛选、派生属性和本地多语言向量；`npm run embeddings:warm` 可提前下载固定版本模型。[实体归一](docs/guides/entity-resolution.md)、[跨本体对象复制](docs/guides/ontology-data-migration.md) 和 [Workflow 与规则](docs/guides/automation.md) 保留独立授权与审计。
 
 `/workbench/` 提供同一套服务的浏览器入口，包括建模提案、对象及关系探索、查询、Scenario、排程和规则。三维文件与标注是独立的可选应用领域。
+
+通用建模、审阅、发布和对象探索界面来自锁定的 Foundry Engine。EIGOS 业务包在同一工作台注册排程、地图、三维对象、酒店行程与出行授权页面。独立客户通过 Foundry Gateway 的 `/workbench/` 使用自己的业务定义。
 
 ### 工作台账户登录
 
