@@ -17,7 +17,7 @@ const accountMcpTools = [
   'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
   'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
   'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
-  'get_task', 'query_ontology', 'respond_to_task', 'search_restaurants', 'select_task_places', 'submit_task', 'supply_task_input',
+  'get_task', 'query_ontology', 'respond_to_task', 'search_restaurants', 'select_task_places', 'show_didi_ride', 'submit_task', 'supply_task_input',
 ];
 
 test('invited accounts use OAuth and portable MCP/A2A access with shared Beta capabilities and owner isolation', async () => {
@@ -148,11 +148,17 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     const id = readResult(submission).id;
     assert.equal(readResult(await aliceMcp.callTool({ name: 'submit_task', arguments: args })).id, id);
     assert.equal((await bobMcp.callTool({ name: 'get_task', arguments: { taskId: id } })).isError, true);
+    const deniedCard = await bobMcp.callTool({ name: 'show_didi_ride', arguments: { taskId: id } });
+    assert.equal(deniedCard.isError, true);
+    assert.deepEqual(deniedCard.structuredContent, { status: 404, error: 'Task is unavailable' });
     await f.worker.runOne();
     const result = readResult(await aliceMcp.callTool({ name: 'get_task', arguments: { taskId: id } }));
     assert.equal(result.id, id);
     assert.equal(result.state, 'completed', JSON.stringify(result));
     assert.equal(result.result.evidence, 'synthetic');
+    const unrelatedCard = await aliceMcp.callTool({ name: 'show_didi_ride', arguments: { taskId: id } });
+    assert.equal(unrelatedCard.isError, true);
+    assert.deepEqual(unrelatedCard.structuredContent, { status: 409, error: 'The original ride quote is unavailable' });
     assert.equal(result.result.items[0].name, 'MU5101');
     assert.deepEqual(sourceReaders, [g.owner('alice')]);
     const bobSubmission = await bobMcp.callTool({ name: 'submit_task', arguments: args });
