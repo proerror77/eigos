@@ -1,18 +1,20 @@
 # 网络契约草案
 
-二期让用户的 PA、EIGOS 和商户 agent 用同一套 Ontology 契约协作。对话可以用自然语言，承诺必须是 Interface Action，带类型化参数并返回回执。第一版草案定义在 `packages/ontology/network-contract.ts`，作为独立的 `EigosNetwork` v1 文档发布。业务定义尚未导入它，当前发布的定义和运行行为不变。
+二期让用户的 PA、EIGOS 和商户 agent 用同一套 Ontology 契约协作。对话可以用自然语言，承诺必须是 Interface Action，带类型化参数并返回回执。第一版草案定义在 `packages/ontology/network-contract.ts`，作为独立的 `EigosNetwork` v1 文档发布。业务定义从 v46 起固定导入 v1 为 `Net`，由 `TableCheckReservation` 实现 `NetTableReservation`。
 
 ## 依据
 
 - Interface 描述对象类型的形状和能力。工作流面向 Interface 编写，不依赖具体实现。[Interface 概览](https://www.palantir.com/docs/foundry/interfaces/interface-overview)
 - Interface 声明 Action 约束，每个实现类型把约束映射到自己类型上的具体 Action。例如 Ticket 的“创建工单”约束由 Bug 类型的“创建 Bug”满足。必需约束每个实现都要映射，可选约束可以跳过，约束沿 Interface 继承传递。约束本身不能直接调用，要先按实现映射解析，再执行具体 Action。[Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)
 
-## 契约内容
+## 契约内容（`EigosNetwork` v2）
 
 | Interface | 属性 | Action |
 | --- | --- | --- |
 | `Commitment` | `state`、`termsDigest`、`expiresAt`（可选）、`receipts` | `hold`（可选）、`confirm`、`cancel`、`reconcile` |
 | `TableReservation`，继承 `Commitment` | `restaurant`、`city`、`branch`（可选）、`date`、`time`、`partySize`（1–20）、`seating`（可选） | 全部继承 |
+| `HotelStay`，继承 `Commitment` | `hotelName`、`city`、`checkIn`、`checkOut`、`rooms`、`guests`、`roomType`（可选）、`amountMinor`（可选）、`currency`（可选） | 全部继承 |
+| `RideCommitment`，继承 `Commitment` | `originName`、`destinationName`、`city`、`pickupAt`（可选）、`vehicleClass`（可选）、`estimatedAmountMinor`（可选）、`currency`（可选） | 全部继承 |
 
 - `state` 的取值为 `offered`、`held`、`confirmed`、`fulfilled`、`canceled`、`expired`、`unknown`。报价、保留和确认是同一对象的不同状态，不是三种对象。
 - `termsDigest` 是确切条款的摘要，用户批准（`approval.termsDigest`）和每张回执都绑定它。商户要改条款，只能给出新的 `offered` 对象。
@@ -42,7 +44,7 @@ imports: [{ ontology: 'EigosNetwork', version: '1', digest, namespace: 'Net', do
 | 供给方 | 实现类型 | `confirm` 执行什么 | 回执 |
 | --- | --- | --- | --- |
 | 商户有自己的 agent | 新增类型，例如 `MerchantAgentBooking` | 经 A2A 发给商户 agent | `merchant_signed` |
-| 只有官网订位页或小程序 | 现有的 `DiningReservation` | `SubmitDiningTestReservation` | 试点为 `synthetic`；上线后为 `connector_receipt` 或 `pa_reported` |
+| TableCheck Distribution | `TableCheckReservation` | `ConfirmTableCheckReservation` | `connector_receipt`，测试为 `synthetic` |
 | 都没有 | 指向 EIGOS 托管 agent 的预订类型 | 店员在托管后台确认 | `merchant_confirmed` |
 
 为此，发布校验调整了一条规则。
@@ -52,29 +54,23 @@ imports: [{ ontology: 'EigosNetwork', version: '1', digest, namespace: 'Net', do
 
 执行时，`Actions.checkInput` 仍会核对每个对象引用的类型。通过实现类型调用时，如果传入其他类型的对象，调用会被拒绝。
 
-## 订位试点的差距
+## TableCheck 实现
 
-`tests/36-network-contract.test.ts` 逐项验证。现有 `DiningReservation` 补齐以下四处后能通过发布校验，缺任何一处都会失败：
+`TableCheckReservation` 关联原 `RestaurantVisitOption` 和 `RestaurantSourceVenue`。准备操作记录确切供应商门店、当地日期、时间、人数和时段对应的绝对时间。确认 Action 用原条款摘要校验授权，使用 Distribution 在已批准门店锁位并提交。确认和取消分别记录外部操作，独立回查同一供应商预订。回执不完整时保留 `unknown`，用 `reconcile` 查原单。见[餐厅服务](../guides/restaurant-services.md)。
 
-1. 条款字段（餐厅、城市、门店、日期、时间、人数）和 `termsDigest`、`receipts` 成为可映射的顶层属性。现在条款放在一个 `terms` 结构里。
-2. `state` 对齐契约的枚举：`prepared` 改为 `offered`，并增加 `canceled`。
-3. 增加取消 Action，映射到 `cancel`。
-4. `SubmitDiningTestReservation` 接收 `approval` 和 `contact`。
+## 订位试点已对齐契约（EIGOS v54）
 
-试点现有的字段约束（名称长度、`HH:MM` 时间格式、最多 8 人）已经在契约范围内，不需要改。`hold` 是可选约束，试点不实现。
+`tests/36-network-contract.test.ts` 与 `tests/58-dynamic-perception-wave4.test.ts` 逐项验证。`DiningReservation` 已补齐全部四处并正式实现 `NetTableReservation`：
 
-## 边界与后续
+1. 条款字段（`restaurant`、`city`、`branch`、`date`、`time`、`partySize`）与 `termsDigest`（`canonicalTermsDigest` 规范化 SHA-256）、`receipts` 已成为顶层映射属性。
+2. `state` 对齐契约枚举：`offered`、`unknown`、`confirmed`、`canceled`。
+3. 新增 `CancelDiningTestReservation` 映射到 `NetTableReservation.cancel`。
+4. `SubmitDiningTestReservation` 接收 `approval` 与 `contact` 并校验 `approval.termsDigest`。
 
-这一版只包括契约和发布校验，以下内容都没有做：
+## A2A 扩展、JWS/Ed25519 回执验签与商户注册准入门禁
 
-- A2A 客户端和 Ontology 契约扩展；
-- 消息格式和回执验签；
-- 条款摘要的规范化方式；
-- 商户注册表；
-- 授权凭证。
-
-后续顺序：
-
-1. 订位试点补齐上述四处，定义升版，迁移 synthetic 数据。
-2. 做 A2A 扩展：Agent Card 声明契约摘要和实现的 Interface，消息的数据部件携带 Interface Action 调用，EIGOS 校验签名和条款摘要。
-3. 商户注册时，用 synthetic 数据把 `hold`、`confirm`、`cancel`、`reconcile` 跑一遍。回包通过契约校验、回执能验签，才能上架。
+- **Agent Card 扩展**：Gateway `GET /.well-known/agent-card.json` 按 A2A v1.0 `capabilities.extensions`（`https://eigos.ai/extensions/ontology-contract/v1`）声明活跃本体固定导入的 `EigosNetwork` v2 摘要与 Interface 列表。
+- **结构化 Interface Action 调用**：A2A `SendMessage` 识别 `kind: 'ontology.interface_action_call'` 数据部件，核对 `contractDigest` 与 `approval.termsDigest` 后通过既有 `Tasks` / `Actions` 治理链路解析并执行。
+- **JWS/Ed25519 回执验签与审计**：`verifyCommitmentReceipt` 基于 `jose` 校验商户 JWKS 公钥源、算法白名单（`EdDSA`/`ES256`）、`exp`、`termsDigest` 与 `contractDigest`，并通过 `recordReceiptVerificationTrace` 写入只追加 `execution_trace`（`kind: 'commitment-receipt'`）。
+- **商户注册准入门禁**：`RegisterMerchantAgent` 将外部商户初始标记为 `pending_verification`（`routable: false`）；`VerifyMerchantAgentAdmission` 拉取商户 Agent Card 核对 `EigosNetwork` v2 摘要，并用 synthetic 数据依次跑通 `hold` → `confirm` → `cancel` → `reconcile` 并逐张验签回执，全部通过才转为 `verified`（`routable: true`），否则标记 `rejected` 并拒绝路由 `MerchantAgentBooking`。
+- **仍留待三期**：AP2 封闭式 Checkout Mandate 授权凭证替换现行 `approval` 结构。

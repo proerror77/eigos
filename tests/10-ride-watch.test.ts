@@ -9,7 +9,8 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { createApp } from '../apps/gateway/app.js';
 import { DidiOperations } from '../packages/capabilities/didi/operations.js';
 import { digest } from '../packages/core/identity.js';
-import { configuredSource, readConfig } from '../packages/core/config.js';
+import { readConfig } from '../packages/core/config.js';
+import { configuredSource } from '../packages/capabilities/didi/config.js';
 import type { ObjectRef } from '../packages/ontology/schema.js';
 import { rideWatchRead, rideWatchType } from '../packages/ontology/ride-watch.js';
 import { Objects } from '../packages/runtime/objects.js';

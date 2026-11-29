@@ -73,10 +73,11 @@ function watchCard(raw: unknown) {
 export const rideCardInstructions = 'For a DiDi fare result, call show_didi_ride with its original taskId or returned RideRequest reference to display the card in this conversation. For an existing ride with a DidiRideWatch reference, use the same tool to show progress. Deliver the returned facts in chat when the host cannot render the card.';
 
 export function registerRideCard(server: McpServer, readers: {
-  task: (id: string) => Promise<{ state: string; result: unknown }>;
+  task: (id: string) => Promise<unknown>;
   quote: (quote: z.infer<typeof quoteRef>) => Promise<unknown>;
   watch: (watch: z.infer<typeof watchRef>) => Promise<unknown>;
 }) {
+  const taskCardShape = z.object({ state: z.string(), result: z.unknown() });
   server.registerResource('didi_ride_card', resourceUri, { mimeType, title: '滴滴行程' }, async () => ({
     contents: [{ uri: resourceUri, mimeType, text: html }],
   }));
@@ -93,7 +94,7 @@ export function registerRideCard(server: McpServer, readers: {
       if (watch) card = watchCard(await readers.watch(watch));
       else if (quote) card = quoteCard(await readers.quote(quote));
       else {
-        const task = await readers.task(taskId!);
+        const task = taskCardShape.parse(await readers.task(taskId!));
         if (task.state !== 'completed') throw new Conflict('Wait for the original ride quote to complete');
         card = quoteCard(task.result);
       }

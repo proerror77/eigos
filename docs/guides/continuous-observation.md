@@ -4,7 +4,7 @@
 
 ## 阶段与依据
 
-- **等待事件**适合已有来源生产者的过程。设置目标状态和允许无新证据的最长时间。Indexer 从已提交的业务变化检查条件。来源接入仍由对应连接器负责。等待阶段本身不会注册供应商 webhook。
+- **等待事件**适合已有来源生产者的过程。设置目标状态和允许无新证据的最长时间。Indexer 通过 Funnel 05.4 提交日志消费者（`scanCommittedChanges`，由 `pg_notify('eigos_changes')` 即时唤醒）跟踪每个活跃关注的 `watch_commit`，当且仅当被关注对象、交接目标对象或交接 Link 发生已提交变更时立即将 `next_scan` 提前到当前时间，无关提交只推进 `watch_commit` 而不触发空扫；同时保留定时复核作为保底。来源接入仍由对应连接器负责。等待阶段本身不会注册供应商 webhook。
 - **主动回查**需要选择发布定义标记为 `observation/readback` 且绑定原对象的 Action。登记时明确检查间隔或参数。已有相容的原单回查可被观察使用；后续检查继续进入现有 ScheduledActions。审核此标签时应核实执行只读取供应商或管理本地观察，不能用于下单、支付或退改签。
 - **关联对象交接**由已批准的 Action 建立实际业务 Link，并在同一事务登记关联对象和负责观察它的排程。发布变更需要保持原契约与当前权限。完成由目标对象的状态与证据决定。
 
@@ -31,4 +31,4 @@
 
 ## 部署
 
-先使用管理角色运行 `npm run db:upgrade` 创建 `observation_interests` 与待处理索引。Gateway 登记、列出和撤销自有关注，Indexer 领取并推进阶段，Worker 验证授权、关联排程及目标。按这些职责授予所需 SELECT/INSERT/UPDATE 权限，并复核 `scheduled_actions`、`tasks` 和日志读取权限。发布需要使用包含相应对象、ProcessLog、Action 标签和 Link 的定义；授权主体还需要该业务对象及其来源的读取权限。
+先使用管理角色运行 `npm run db:upgrade` 创建 `observation_interests`（含 `watch_commit` 与 `watch_scan` 字段）与待处理索引。Gateway 登记、列出和撤销自有关注，Indexer 领取、消费提交日志并推进阶段，Worker 验证授权、关联排程及目标。按这些职责授予所需 SELECT/INSERT/UPDATE 权限，并复核 `scheduled_actions`、`tasks` 和日志读取权限。处于 `watching` 状态的 `watch_commit` 纳入 `LogRetention.boundary()`，避免未消费提交被归档。发布需要使用包含相应对象、ProcessLog、Action 标签和 Link 的定义；授权主体还需要该业务对象及其来源的读取权限。

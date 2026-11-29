@@ -209,7 +209,7 @@ test('Ontology MCP queries FR24 and schedules flight watches with either or both
     assert.equal(await fr24Calls(), 8);
     assert(airOnly.nextCheckAt);
     await apply('CancelFlightWatch', 'cancel-both', { watch: both });
-    assert.equal((await sample(both)).state, 'cancelled');
+    assert.equal((await sample(both)).state, 'canceled');
     assert.equal(await worker.runOne(), false);
 
     await rm(connection);
