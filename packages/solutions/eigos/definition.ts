@@ -18,6 +18,9 @@ import { z } from 'zod';
 import { mapFunctions, pickupCoordinateEvidence } from '../../ontology/maps.js';
 import { locationFunctions, taskLocationValueType } from '../../ontology/location.js';
 import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusTransitions } from '../../ontology/luckin.js';
+import {
+  mcdonaldsDefinition as mcdonalds, mcdonaldsDeliveryState, mcdonaldsOrderType, mcdonaldsStatusTransitions,
+} from '../../ontology/mcdonalds.js';
 import { deliveryFunctions } from '../../ontology/delivery.js';
 import { currentPersonalPlaceVersionLink, personalPlaceDefinition, personalPlaceType, personalPlaceVersionType } from '../../ontology/personal-places.js';
 import { bookWithEndpoints, bookWithEndpointsFunction, estimateWithEndpoints, immediateRideRouteLink, prepareWithEndpoints,
@@ -63,9 +66,9 @@ export const businessDefinition: OntologyDocument = {
   id: ride.id, version: '54',
   agentProfiles: businessAgentProfiles,
   decisionPolicies: [...(itineraryDecisionDefinition.decisionPolicies ?? [])],
-  objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
-  linkTypes: [...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes, ...flight.linkTypes, ...payments.linkTypes,...luckin.linkTypes,...applications.linkTypes,...documents.linkTypes,...itineraryDecisionDefinition.linkTypes], functionTypes: [...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes, ...flight.functionTypes,flightPositionFunction, ...payments.functionTypes,...deliveryFunctions,...locationFunctions,...mapFunctions,...luckin.functionTypes,...applications.functionTypes,...documents.functionTypes,localEmbeddingDefinition,...itineraryDecisionDefinition.functionTypes],
-  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions], dataSources: [...ride.dataSources, ...scheduling.dataSources, ...services.dataSources, ...itineraryDecisionDefinition.dataSources],
+  objectTypes: [...ride.objectTypes, ...scheduling.objectTypes, ...services.objectTypes, ...travel.objectTypes, ...journey.objectTypes, ...flight.objectTypes, ...payments.objectTypes,...luckin.objectTypes,...mcdonalds.objectTypes,...applications.objectTypes,...documents.objectTypes,scenarioObjectType,...itineraryDecisionDefinition.objectTypes], interfaceTypes: [...ride.interfaceTypes, ...scheduling.interfaceTypes, ...services.interfaceTypes, ...travel.interfaceTypes, ...payments.interfaceTypes, scenarioInterface, ...decisionInterfaces],
+  linkTypes: [...ride.linkTypes, ...scheduling.linkTypes, ...services.linkTypes, ...travel.linkTypes, ...journey.linkTypes, ...flight.linkTypes, ...payments.linkTypes,...luckin.linkTypes,...mcdonalds.linkTypes,...applications.linkTypes,...documents.linkTypes,...itineraryDecisionDefinition.linkTypes], functionTypes: [...ride.functionTypes, ...scheduling.functionTypes, ...services.functionTypes, ...travel.functionTypes, ...journey.functionTypes, ...flight.functionTypes,flightPositionFunction, ...payments.functionTypes,...deliveryFunctions,...locationFunctions,...mapFunctions,...luckin.functionTypes,...mcdonalds.functionTypes,...applications.functionTypes,...documents.functionTypes,localEmbeddingDefinition,...itineraryDecisionDefinition.functionTypes],
+  actionTypes: [...ride.actionTypes, ...scheduling.actionTypes, ...services.actionTypes, ...travel.actionTypes, ...journey.actionTypes, ...flight.actionTypes, ...payments.actionTypes,...luckin.actionTypes,...mcdonalds.actionTypes,...applications.actionTypes,...documents.actionTypes,...scenarioReviewDefinitions], dataSources: [...ride.dataSources, ...scheduling.dataSources, ...services.dataSources, ...itineraryDecisionDefinition.dataSources],
 };
 businessDefinition.objectTypes.push(...amapObservationDefinition.objectTypes);
 businessDefinition.interfaceTypes.push(...amapObservationDefinition.interfaceTypes);
@@ -181,7 +184,7 @@ businessDefinition.objectTypes.find(type=>type.apiName==='RideRequest')!.propert
 businessDefinition.typeGroups=[
   {apiName:'Travel',displayName:'出行',description:'Places, routes and source-backed price estimates',objectTypes:[...ride.objectTypes.map(type=>type.apiName),petRideType]},
   {apiName:'Scheduling',displayName:'排程',description:'Resources, calendar availability and schedule plans',objectTypes:scheduling.objectTypes.map(type=>type.apiName)},
-  {apiName:'Services',displayName:'服务',description:'Provider-neutral service offerings',objectTypes:[...services.objectTypes,...luckin.objectTypes,...fliggy.objectTypes,...marketplace.objectTypes,...travelHandoffDefinition.objectTypes,...fliggyHotelDefinition.objectTypes,...fliggyFlightBookingDefinition.objectTypes,...diningReservations.objectTypes,...restaurantServices.objectTypes,...tableCheckReservations.objectTypes,...merchantAgentDefinition.objectTypes].map(type=>type.apiName)},
+  {apiName:'Services',displayName:'服务',description:'Provider-neutral service offerings',objectTypes:[...services.objectTypes,...luckin.objectTypes,...mcdonalds.objectTypes,...fliggy.objectTypes,...marketplace.objectTypes,...travelHandoffDefinition.objectTypes,...fliggyHotelDefinition.objectTypes,...fliggyFlightBookingDefinition.objectTypes,...diningReservations.objectTypes,...restaurantServices.objectTypes,...tableCheckReservations.objectTypes,...merchantAgentDefinition.objectTypes].map(type=>type.apiName)},
   { apiName: 'PersonalPlaces', displayName: '个人地点', description: 'Owner-confirmed locations', objectTypes: [personalPlaceType, personalPlaceVersionType, 'ProviderDeliveryAddress'] },
   ...localDeliveryProviders.map(provider => {
     const service = deliveryTradeServices[provider];
@@ -201,7 +204,7 @@ for(const fn of businessDefinition.functionTypes){
   if(travelHandoffDefinition.functionTypes.includes(fn) || restaurantServices.functionTypes.includes(fn) ||
     tableCheckReservations.functionTypes.includes(fn) || merchantAgentDefinition.functionTypes.includes(fn))continue;
   if(personalPlaceDefinition.functionTypes.includes(fn)||documents.functionTypes.includes(fn)||fliggy.functionTypes.includes(fn)||marketplace.functionTypes.includes(fn)||localDeliveryDefinition.functionTypes.includes(fn)||localDeliveryTradeDefinition.functionTypes.includes(fn)||fliggyHotelDefinition.functionTypes.includes(fn)||fliggyFlightBookingDefinition.functionTypes.includes(fn)||diningResearchFunctions.includes(fn)||dianpingResearchFunctions.includes(fn)||diningReservations.functionTypes.includes(fn)||petRideDefinition.functionTypes.includes(fn)||fn===diningActivityFunction)continue;
-  if(fn === flightPositionFunction || journey.functionTypes.includes(fn) || flight.functionTypes.includes(fn) || payments.functionTypes.includes(fn) || deliveryFunctions.includes(fn) || locationFunctions.includes(fn) || mapFunctions.includes(fn) || luckin.functionTypes.includes(fn))continue;
+  if(fn === flightPositionFunction || journey.functionTypes.includes(fn) || flight.functionTypes.includes(fn) || payments.functionTypes.includes(fn) || deliveryFunctions.includes(fn) || locationFunctions.includes(fn) || mapFunctions.includes(fn) || luckin.functionTypes.includes(fn) || mcdonalds.functionTypes.includes(fn))continue;
   if(ride.functionTypes.some(item=>item.apiName===fn.apiName)){
     fn.dependencies={objectTypes:ride.objectTypes.map(type=>type.apiName),interfaceTypes:ride.interfaceTypes.map(type=>type.apiName),linkTypes:ride.linkTypes.map(link=>link.apiName),dataSources:ride.dataSources.map(source=>source.apiName),functions:ride.functionTypes.filter(item=>item.apiName!==fn.apiName).map(item=>item.apiName)};
   }else if([scheduling,services,travel].some(domain=>domain.functionTypes.some(item=>item.apiName===fn.apiName))){
@@ -393,6 +396,7 @@ addProcessLogs(businessDefinition, [
   { type: merchantAgentType, property: 'status' },
   { type: merchantAgentBookingType, property: 'state' },
   { type: pickupOrderType, property: 'state' },
+  { type: mcdonaldsOrderType, property: 'state' },
   ...localDeliveryProviders.flatMap(provider => {
     const service = deliveryTradeServices[provider];
     return [{ type: service.checkoutType, property: 'state' }, { type: service.checkoutType, property: 'observation' },
@@ -406,6 +410,14 @@ businessDefinition.objectTypes.find(type => type.apiName === 'LuckinPickupOrderS
     { from: null, to: 'previewed', action: 'PreviewLuckinPickup' },
     ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitLuckinPickup' })),
     ...pickupStatusTransitions.map(edge => ({ ...edge, action: 'RefreshLuckinPickupStatus' })),
+  ],
+};
+businessDefinition.objectTypes.find(type => type.apiName === 'McDonaldsDeliveryOrderStateLog')!.machinery = {
+  states: mcdonaldsDeliveryState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
+  transitions: [
+    { from: null, to: 'previewed', action: 'PreviewMcDonaldsDelivery' },
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitMcDonaldsDelivery' })),
+    ...mcdonaldsStatusTransitions.map(edge => ({ ...edge, action: 'RefreshMcDonaldsDeliveryStatus' })),
   ],
 };
 businessDefinition.objectTypes.find(type => type.apiName === 'TableCheckReservationStateLog')!.machinery = {
