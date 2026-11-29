@@ -49,19 +49,30 @@ test('v51 -> v55 projection transform is pure, idempotent, and handles all refac
     state: 'cancelled',
     reason: 'user_cancelled',
     status: { status: 'cancelled' },
-    alert: { kind: 'cancelled', summary: 'Flight cancelled' },
+    alert: {
+      version: 1,
+      createdAt: '2026-11-28T10:00:00.000Z',
+      changes: ['status'],
+      flight: { flightNumber: 'MU5101', status: 'cancelled' },
+    },
   };
   const migratedWatch = project({ type: 'FlightWatch', id: flightWatchV51.id }, flightWatchV51);
   assert.equal(migratedWatch.state, 'canceled');
   assert.equal(migratedWatch.reason, 'user_canceled');
   assert.deepEqual(migratedWatch.status, { status: 'canceled' });
-  assert.deepEqual(migratedWatch.alert, { kind: 'canceled', summary: 'Flight cancelled' });
+  assert.deepEqual(migratedWatch.alert, {
+    version: 1,
+    createdAt: '2026-11-28T10:00:00.000Z',
+    changes: ['status'],
+    flight: { flightNumber: 'MU5101', status: 'canceled' },
+  });
   assert.deepEqual(project({ type: 'FlightWatch', id: flightWatchV51.id }, migratedWatch), migratedWatch);
 
   const areaV51 = {
     id: digest('area-1'),
     name: '陆家嘴',
-    rectangle: '121.49,31.22;121.52,31.25',
+    southwest: { latitude: 31.22, longitude: 121.49, coordinateSystem: 'gcj02' },
+    northeast: { latitude: 31.25, longitude: 121.52, coordinateSystem: 'gcj02' },
   };
   const migratedArea = project({ type: 'AmapTrafficArea', id: areaV51.id }, areaV51);
   assert.deepEqual(migratedArea, {
@@ -160,6 +171,15 @@ test('metadata.prepare and activate rehearse live v51 -> v55 projection migratio
       evidence: 'caller_provided',
     });
 
+    // Seed v51 AmapTrafficArea (southwest/northeast as GeoPoints without top-level coordinateSystem)
+    const areaRef = { type: 'AmapTrafficArea', id: digest('prod-amap-area-1') };
+    await v51Objects.create(areaRef, {
+      id: areaRef.id,
+      name: '陆家嘴',
+      southwest: { latitude: 31.22, longitude: 121.49, coordinateSystem: 'gcj02' },
+      northeast: { latitude: 31.25, longitude: 121.52, coordinateSystem: 'gcj02' },
+    });
+
     // Seed exact production-shaped FlightWatch (BOTH source_values AND object_edits, state='cancelled', reason='user_cancelled')
     const nowIso = '2026-11-28T10:00:00.000Z';
     const watchRef = { type: 'FlightWatch', id: digest('prod-flight-watch-1') };
@@ -238,6 +258,11 @@ test('metadata.prepare and activate rehearse live v51 -> v55 projection migratio
     assert.deepEqual(p2.properties.coordinates, { lat: 31.2397, lng: 121.4908 });
     assert.equal(p2.properties.pointOrigin, 'caller_provided');
     assert.equal(p2.properties.evidence, 'pa_reported');
+
+    const area = await v55Objects.read(areaRef);
+    assert.deepEqual(area.properties.southwest, { lat: 31.22, lng: 121.49 });
+    assert.deepEqual(area.properties.northeast, { lat: 31.25, lng: 121.52 });
+    assert.equal(area.properties.coordinateSystem, 'gcj02');
 
     const w = await v55Objects.read(watchRef);
     assert.equal(w.properties.state, 'canceled');

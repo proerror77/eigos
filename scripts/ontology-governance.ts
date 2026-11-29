@@ -18,6 +18,7 @@ const PROVIDER_BRAND_PREFIXES = [
   'Shopify',
   'TableCheck',
   'Luckin',
+  'McDonalds',
   'Stripe',
   'Alipay',
   'Jd',

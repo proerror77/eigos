@@ -32,20 +32,6 @@ function parseAmapPoint(raw: unknown): { lat: number; lng: number; coordinateSys
   return { lat, lng, coordinateSystem };
 }
 
-function parseRectangle(raw: string): { southwest: { lat: number; lng: number }; northeast: { lat: number; lng: number } } | undefined {
-  const parts = raw.split(';');
-  if (parts.length !== 2) return undefined;
-  const parsePair = (pair: string) => {
-    const [lngStr, latStr] = pair.split(',');
-    const lng = Number(lngStr), lat = Number(latStr);
-    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return undefined;
-    return { lat, lng };
-  };
-  const southwest = parsePair(parts[0]!);
-  const northeast = parsePair(parts[1]!);
-  return southwest && northeast ? { southwest, northeast } : undefined;
-}
-
 /**
  * Idempotent EIGOS v51 -> v55 projection transformation module for `ontology:prepare` / `ontology:publish`.
  *
@@ -74,16 +60,23 @@ export function project(ref: ObjectRef, properties: Properties): Properties {
   }
 
   if (ref.type === 'AmapTrafficArea') {
-    if ('rectangle' in next) {
-      if (typeof next.rectangle === 'string') {
-        const parsed = parseRectangle(next.rectangle);
-        if (parsed) {
-          next.southwest = parsed.southwest;
-          next.northeast = parsed.northeast;
-          if (next.coordinateSystem === undefined) next.coordinateSystem = 'gcj02';
-        }
+    let crs: string | undefined;
+    if (isRecord(next.southwest) && 'latitude' in next.southwest && 'longitude' in next.southwest) {
+      const parsed = parseAmapPoint(next.southwest);
+      if (parsed) {
+        next.southwest = { lat: parsed.lat, lng: parsed.lng };
+        crs = parsed.coordinateSystem;
       }
-      delete next.rectangle;
+    }
+    if (isRecord(next.northeast) && 'latitude' in next.northeast && 'longitude' in next.northeast) {
+      const parsed = parseAmapPoint(next.northeast);
+      if (parsed) {
+        next.northeast = { lat: parsed.lat, lng: parsed.lng };
+        crs ??= parsed.coordinateSystem;
+      }
+    }
+    if (crs !== undefined && next.coordinateSystem === undefined) {
+      next.coordinateSystem = crs;
     }
     return next;
   }
@@ -94,8 +87,8 @@ export function project(ref: ObjectRef, properties: Properties): Properties {
     if (isRecord(next.status) && next.status.status === 'cancelled') {
       next.status = { ...next.status, status: 'canceled' };
     }
-    if (isRecord(next.alert) && next.alert.kind === 'cancelled') {
-      next.alert = { ...next.alert, kind: 'canceled' };
+    if (isRecord(next.alert) && isRecord(next.alert.flight) && next.alert.flight.status === 'cancelled') {
+      next.alert = { ...next.alert, flight: { ...next.alert.flight, status: 'canceled' } };
     }
     return next;
   }
