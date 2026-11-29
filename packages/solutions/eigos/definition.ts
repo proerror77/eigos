@@ -14,6 +14,9 @@ import { flightDefinition as flight, flightWatchState, flightWatchType } from '.
 import { mapFunctions } from '../../ontology/maps.js';
 import { locationFunctions, taskLocationValueType } from '../../ontology/location.js';
 import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusTransitions } from '../../ontology/luckin.js';
+import {
+  mcdonaldsDefinition as mcdonalds, mcdonaldsDeliveryState, mcdonaldsOrderType, mcdonaldsStatusTransitions,
+} from '../../ontology/mcdonalds.js';
 import { deliveryFunctions } from '../../ontology/delivery.js';
 import { personalPlaceDefinition, personalPlaceType, personalPlaceVersionType } from '../../ontology/personal-places.js';
 import { buildDidiInteractiveComposition } from '../../ontology/didi-ride-endpoints.js';
@@ -205,6 +208,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     flight,
     payments,
     luckin,
+    mcdonalds,
     applicationsWithDeps,
     documents,
     scenarioSlice,
@@ -309,6 +313,7 @@ addProcessLogs(businessDefinition, [
   { type: diningReservationType, property: 'state' },
   { type: tableCheckReservationType, property: 'state' },
   { type: pickupOrderType, property: 'state' },
+  { type: mcdonaldsOrderType, property: 'state' },
   { type: localDeliveryCheckoutType, property: 'state' },
   { type: localDeliveryCheckoutType, property: 'observation' },
   { type: localDeliveryOrderType, property: 'fulfillment' },
@@ -320,6 +325,15 @@ objectByName('LuckinPickupOrderStateLog').machinery = {
     { from: null, to: 'previewed', action: 'PreviewLuckinPickup' },
     ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitLuckinPickup' })),
     ...pickupStatusTransitions.map(edge => ({ ...edge, action: 'RefreshLuckinPickupStatus' })),
+  ],
+};
+
+objectByName('McDonaldsDeliveryOrderStateLog').machinery = {
+  states: mcdonaldsDeliveryState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
+  transitions: [
+    { from: null, to: 'previewed', action: 'PreviewMcDonaldsDelivery' },
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitMcDonaldsDelivery' })),
+    ...mcdonaldsStatusTransitions.map(edge => ({ ...edge, action: 'RefreshMcDonaldsDeliveryStatus' })),
   ],
 };
 
@@ -752,6 +766,7 @@ businessDefinition.typeGroups = [
     objectTypes: [
       ...services.objectTypes,
       ...luckin.objectTypes,
+      ...mcdonalds.objectTypes,
       ...fliggy.objectTypes,
       ...marketplace.objectTypes,
       ...travelHandoffDefinition.objectTypes,

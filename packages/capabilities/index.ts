@@ -31,6 +31,7 @@ import { prepareMapCorrectionPrompt } from './amap/task-correction.js';
 import { hotelTaskWorkflow, publicHotelTaskResult } from './services/hotel-workflows.js';
 import { resolveTaskLocation } from './location.js';
 import { luckinFunctions } from './luckin/functions.js';
+import { mcdonaldsFunctions } from './mcdonalds/functions.js';
 import type { DeliveryConnectionPaths } from './local-delivery/mcp.js';
 import { deliveryAddressFunctions } from './local-delivery/addresses.js';
 import { savePersonalPlace } from './personal-places.js';
@@ -168,6 +169,7 @@ export function createCapabilities(
     ...amapFunctions(amap, sharedAmap),
     ...amapObservationFunctions(sharedAmap),
     ...luckinFunctions(),
+    ...mcdonaldsFunctions(),
     ['resolveTaskLocation', resolveTaskLocation],
   ]);
   const didi = didiCapabilities(db, source, () => sources, getFunctions);
