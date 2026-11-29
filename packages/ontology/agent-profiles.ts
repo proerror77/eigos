@@ -18,6 +18,7 @@ import { amapRide } from './amap-ride.js';
 import {
   amapDrivingEstimateType, amapObservations, amapPointType, observeAmapDrivingAction,
 } from './amap-observations.js';
+import { partnerRideServices } from './partner-rides.js';
 import type { OntologyDocument } from './schema.js';
 
 export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
@@ -63,10 +64,24 @@ export const businessAgentProfiles: AgentProfile[] = [
     functions: ['readRideEstimates', 'readInteractiveRideEstimate', 'generateDidiRideAppLink'],
     instructions: [
       { function: 'generateDidiRideAppLink', text: 'When asked for an App or mini-program link, use complete_with_action with the ride estimate Interface Action and generateDidiRideAppLink as the result Function (resultParameter: request). Pass serviceClass only for a vehicle the user selected. For an existing quote, pass its RideRequest reference and, when applicable, the selected RideEstimate. The user completes the booking on DiDi.' },
-      { action: 'EstimateRide', function: 'readRideEstimates', text: 'For a DiDi or unspecified-provider fare inquiry with known city, pickup and destination, use complete_with_action with RideInquiry.estimate on RideRequest and readRideEstimates (resultParameter: request). Include serviceClass only for a specified vehicle class.' },
+      { action: 'EstimateRide', function: 'readRideEstimates', text: 'When the user provides the city, pickup and destination for a DiDi or provider-unspecified fare inquiry, use complete_with_action with RideInquiry.estimate on RideRequest and readRideEstimates (resultParameter: request). Include serviceClass only for a specified vehicle class.' },
       { action: estimateWithEndpoints, function: 'readInteractiveRideEstimate',
         text: 'For a saved endpoint such as home or work, query PersonalPlace by role with select [id, name, role]. Use RideInquiryWithPlaceClues.estimateWithEndpoints and pass originPersonalPlace or destinationPersonalPlace as {place: reference, revision}. Omit origin for the original PA’s current device pickup when that is the requested origin. Keep the exact confirmed endpoint and use readInteractiveRideEstimate (resultParameter: request). Ask for an exact endpoint if the personal place is unavailable or permission is missing.' },
-      { action: 'EstimateRideWithPlaceClues', function: 'readInteractiveRideEstimate', text: 'For read-only inquiries, use RideInquiryWithPlaceClues.estimate on RideRequest with readInteractiveRideEstimate when the user also requests driving time, provides landmark clues, or the named ride inquiry cannot be used. Pass a given pickup or itinerary point as origin. With authorized device location, omit origin to ask the original PA for fresh phone location and verify its coordinate system. Omit a missing destination so the Action asks for it. Pass only a city established by the user. Keep nearby landmarks separate and preserve ambiguous names for the Action to resolve.' },
+      { action: 'EstimateRideWithPlaceClues', function: 'readInteractiveRideEstimate', text: 'For DiDi or provider-unspecified read-only inquiries, use RideInquiryWithPlaceClues.estimate on RideRequest with readInteractiveRideEstimate when the user also requests driving time, provides landmark clues, or the named ride inquiry cannot be used. Pass a given pickup or itinerary point as origin. With authorized device location, omit origin to ask the original PA for fresh phone location and verify its coordinate system. Omit a missing destination so the Action asks for it. Pass only a city established by the user. Keep nearby landmarks separate and preserve ambiguous names for the Action to resolve.' },
+    ],
+  },
+  {
+    apiName: 'PartnerRideQuote',
+    terms: ['Uber', '优步', 'Grab'],
+    objects: ['PartnerRideQuote', 'PartnerRideHandoff'],
+    interfaces: ['PartnerRideQuoting'],
+    actions: ['PreparePartnerRideQuote', 'PreparePartnerRideHandoff'],
+    functions: [...Object.values(partnerRideServices).map(service => service.function), 'readPartnerRideQuote', 'readPartnerRideHandoff'],
+    instructions: [
+      { function: partnerRideServices.Uber.function, text: 'For an explicit Uber request use estimateUberRide. Use only confirmed WGS84 endpoints and addresses. Ask for missing or ambiguous locations. Return the Uber handoff for the user to confirm in the App.' },
+      { function: partnerRideServices.Grab.function, text: 'For an explicit Grab request use estimateGrabRide. Use only confirmed WGS84 endpoints and addresses. Ask for missing or ambiguous locations. Return the Grab handoff for the user to confirm in the App.' },
+      { action: 'PreparePartnerRideQuote', function: 'readPartnerRideQuote', text: 'When a user requests a recorded partner ride quote, call complete_with_action with PartnerRideQuoting.estimate using implementation PartnerRideQuote and bind its returned quote to readPartnerRideQuote. Confirm WGS84 endpoints first.' },
+      { action: 'PreparePartnerRideHandoff', function: 'readPartnerRideHandoff', text: 'For a user-selected vehicle from a recorded partner quote, call PartnerRideQuoting.handoff with the original quote reference as both the target and quote input, plus the exact vehicle id. The user confirms the order in the App.' },
     ],
   },
   {
@@ -79,10 +94,10 @@ export const businessAgentProfiles: AgentProfile[] = [
     functions: ['readDidiImmediateRide'],
     instructions: [{
       action: bookImmediateRideAction, function: 'readDidiImmediateRide',
-      text: 'For clients using the legacy booking contract, use complete_with_action with ImmediateRideBooking.book on DidiImmediateRide and readDidiImmediateRide (resultParameter: ride). Pass only known endpoints and an explicitly requested vehicle and let the Action ask for missing inputs and obtain authenticated PA approval. If the request is only a quote, an App link or a future ride, use the corresponding inquiry or planning capability.',
+      text: 'For clients using the legacy booking contract on DiDi or with no named provider, use complete_with_action with ImmediateRideBooking.book on DidiImmediateRide and readDidiImmediateRide (resultParameter: ride). Pass only known endpoints and an explicitly requested vehicle and let the Action ask for missing inputs and obtain authenticated PA approval. If the request is only a quote, an App link or a future ride, use the corresponding inquiry or planning capability.',
     }, {
       action: bookWithEndpoints, function: 'readDidiImmediateRide',
-      text: 'For an explicit order now, prefer ImmediateRideBooking.bookWithEndpoints on DidiImmediateRide. For home or work, query PersonalPlace by role and send the reference and revision on the correct side. Omit origin only for current pickup from the original PA. The Action asks for missing information and requires exact fare approval. The result is linked to its confirmed route and original order. For a quote only, use the ride inquiry capability.',
+      text: 'For an explicit order now on DiDi or with no named provider, prefer ImmediateRideBooking.bookWithEndpoints on DidiImmediateRide. For home or work, query PersonalPlace by role and send the reference and revision on the correct side. Omit origin only for current pickup from the original PA. The Action asks for missing information and requires exact fare approval. The result is linked to its confirmed route and original order. For a quote only, use the ride inquiry capability.',
     }],
   },
   {
@@ -164,10 +179,22 @@ export const businessAgentProfiles: AgentProfile[] = [
     functions: ['readFliggyTravelHandoff','readTravelOfferSearch', 'readServiceSearchPages', 'readServiceSearch', 'readServiceOffering'],
     instructions: [
       { action: 'PrepareFliggyTravelHandoff', function:'readFliggyTravelHandoff', text:'When the user selects a FlyAI trial or keyed hotel or flight offer, call TravelOfferSelection.prepare on FliggyTravelOfferHandoff with the selected offer and its search page references. Return the verified supplier review link using readFliggyTravelHandoff bound to handoff. Keep the displayed fare and access mode. A handoff creates no supplier order.' },
-      { action: 'SearchTravelOffers', function: 'readTravelOfferSearch', text: 'Use the TravelOfferInquiry.search Interface Action on TravelOfferSearch so the supplier reads run concurrently. Use the same user criteria for participating suppliers. For direct results use complete_with_action and bind readTravelOfferSearch to search. For a coordinated itinerary search before opening a Scenario. Preserve supplier outcomes, access mode and display prices.' },
+      { action: 'SearchTravelOffers', function: 'readTravelOfferSearch', text: 'For a multi-supplier query, use the TravelOfferInquiry.search Interface Action on TravelOfferSearch so the supplier reads run concurrently. Default to it for hotel searches unless the user explicitly chooses one provider. Apply it once for RollingGo and Fliggy. Use the same user criteria for participating suppliers. For direct results use complete_with_action and bind readTravelOfferSearch to search. For a coordinated itinerary search before opening a Scenario. Preserve supplier outcomes, access mode and display prices.' },
       { action: 'PrepareFliggyHotelBooking', text: 'For a booking proposal use the installed partner hotel rate and a private profile reference supplied by the owner. Present the preview terms and digest. Report payment and hotel confirmation only with independent evidence.' },
       { action: 'PrepareFliggyFlightBooking', text: 'For a booking proposal use the installed partner fare and a private profile reference supplied by the owner. Present the preview terms and digest. Report payment and ticket issuance only with independent evidence.' },
     ],
+  },
+  {
+    apiName: 'MarketplaceSearch',
+    terms: ['淘宝', '京东', '比价', '商品价格', '网购', '哪里买', '哪里便宜', '搜商品', 'taobao', 'jd.com', 'product search', 'price comparison'],
+    objects: ['MarketplaceProductComparison'],
+    interfaces: ['MarketplaceComparisonInquiry'],
+    actions: ['CompareMarketplaceProducts'],
+    functions: ['readMarketplaceProductComparison'],
+    instructions: [{
+      action: 'CompareMarketplaceProducts', function: 'readMarketplaceProductComparison',
+      text: 'For marketplace catalogue searches across stores, use complete_with_action with MarketplaceComparisonInquiry.search on MarketplaceProductComparison, binding the result to search. The Action queries Taobao and JD concurrently with the same criteria. Preserve each source outcome and unmatched offers. If the user explicitly requests only one platform, use its dedicated search.',
+    }],
   },
   {
     apiName: 'PersonalPlaces',
@@ -238,9 +265,10 @@ export const businessAgentProfiles: AgentProfile[] = [
     apiName: 'MapsAndWeather',
     terms: ['高德', '地图', '天气', '驾车', '导航', '路线', 'weather', 'forecast', 'map', 'driving',
       '下雨', '下雪', '气温', '温度', '刮风', '怎么走', '多远', '堵车'],
-    functions: ['readMapPlace', 'geocodeAddress', 'reverseGeocode', 'searchMapPlaces', 'searchNearbyPlaces', 'estimateMapRoute', 'readWeather'],
+    functions: ['readMapPlace', 'geocodeAddress', 'reverseGeocode', 'searchMapPlaces', 'searchNearbyPlaces', 'estimateMapRoute', 'readComparedWeather', 'readWeather'],
     instructions: [
-      { function: 'readWeather', text: 'Use the requested city or place first. Select current for measured conditions and forecast for a future date. Preserve whether the supplier reported current conditions or a daily forecast.' },
+      { function: 'readComparedWeather', text: 'For weather in a named city or district in China, make one readComparedWeather call. For an answer consisting only of the weather, use complete_with_function. Select current for conditions now and forecast for a future date. Report both sources and their available dates, preserve disagreements and source failures, and retain QWeather attribution. Compare comparable fields when locationAgreement is same. If it is different or unconfirmed, report the locations separately. Do not average conditions or temperatures.' },
+      { function: 'readWeather', text: 'Use the single Amap source when specifically requested, or for exact coordinates, a planned place or the original PA location when a named city is unavailable. Do not use it to silently replace a multi-source result.' },
     ],
   },
   {
