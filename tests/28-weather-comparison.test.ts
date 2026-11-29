@@ -35,20 +35,24 @@ test('published weather MCP starts both suppliers concurrently and retains verif
   const fake = fakeAmap(amapCalls, { forecasts: [{ date: currentDate, dayweather: '晴', nightweather: '多云', daytemp: '17', nighttemp: '9' }] });
   let status = 200, blockForPeer = true;
   let city = '上海市';
-  const config = readConfig({
-    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token,
-    EIGOS_AMAP_CONNECTION_FILE: amap, EIGOS_QWEATHER_CONNECTION_FILE: qweather,
-  });
+  const config = {
+    ...readConfig({
+      DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token,
+      EIGOS_AMAP_CONNECTION_FILE: amap,
+    }),
+    EIGOS_QWEATHER_CONNECTION_FILE: qweather,
+  };
   const server = createApp(config, f.db, f.source, undefined, {}, {
     amapFetch: async (target, options) => {
-      if (String(options?.body).includes('maps_weather')) {
+      const pathname = new URL(String(target)).pathname;
+      if (pathname === '/v3/weather/weatherInfo') {
         startAmap();
         if (blockForPeer) await qweatherStarted;
       }
       const response = await fake(target, options);
-      if (new URL(String(target)).pathname !== '/v3/weather/weatherInfo') return response;
-      const data = await response.json() as { lives: { city: string }[] };
-      data.lives[0]!.city = '上海市';
+      if (pathname !== '/v3/weather/weatherInfo') return response;
+      const data = await response.json() as { lives?: { city: string }[]; forecasts?: { city: string }[] };
+      if (data.lives?.[0]) data.lives[0].city = '上海市';
       return Response.json(data);
     },
     qweatherFetch: async (target, options) => {

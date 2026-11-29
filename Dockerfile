@@ -1,6 +1,8 @@
 FROM node:22.22.3-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json .npmrc ./
+COPY vendor/mdn-foundry ./vendor/mdn-foundry
+COPY scripts/materialize-foundry.mjs ./scripts/
 RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY apps ./apps
@@ -19,3 +21,6 @@ CMD ["node", "dist/apps/gateway/main.js"]
 
 FROM runtime AS worker
 CMD ["node", "dist/apps/worker/main.js"]
+
+FROM runtime AS indexer
+CMD ["node", "dist/apps/indexer/main.js"]

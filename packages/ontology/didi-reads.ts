@@ -1,6 +1,6 @@
 import { z } from 'zod';
+import { isoTimestamp as time, jsonSchema as json } from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
 import { coordinates } from './location.js';
 
 export const didiAppLinkInput = z.strictObject({ request: ref, estimate: ref.optional() });
@@ -70,7 +70,7 @@ export const didiMapRoutes = z.array(didiMapRoute).min(1).max(5);
 const receipt = {
   provider: z.literal('Didi'),
   observedAt: time,
-  evidence: z.enum(['live_readonly', 'provider_mock', 'fixture']),
+  evidence: z.enum(['live_readonly', 'provider_mock', 'fixture', 'pa_reported']),
   receiptDigest: z.string().length(64),
 };
 const place = z.strictObject({

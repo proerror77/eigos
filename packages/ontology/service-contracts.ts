@@ -1,11 +1,21 @@
 import { z } from 'zod';
+import {
+  cents,
+  currencyCode,
+  isoDate,
+  isoTimestamp,
+  jsonSchema,
+  serviceEvidence,
+  sha256Digest,
+  shortText,
+} from './primitives.js';
 import { objectRefSchema } from './schema.js';
 
 export const serviceName = z.enum(['Luma', 'RollingGo', 'Shopify', 'Fliggy', 'Taobao', 'JD']);
 export type ServiceName = z.infer<typeof serviceName>;
-export const time = z.iso.datetime({ offset: true });
-export const shortText = z.string().min(1).max(500);
-export const evidence = z.enum(['live_readonly', 'pa_reported', 'provider_mock', 'synthetic']);
+export const time = isoTimestamp;
+export { shortText };
+export const evidence = serviceEvidence;
 export const commonOffer = z.object({
   nativeId: shortText,
   name: shortText,
@@ -21,19 +31,16 @@ export const eventFacts = commonOffer.extend({
   registrationOpen: z.boolean(),
   approvalRequired: z.boolean(),
   // A card price is not a ticket offer or authority to register.
-  startingPrice: z.number().int().nonnegative().safe().nullable(),
-  currency: z
-    .string()
-    .regex(/^[A-Z]{3}$/)
-    .nullable(),
+  startingPrice: cents.nullable(),
+  currency: currencyCode.nullable(),
 });
 export const hotelFacts = commonOffer.extend({
   address: z.string().max(1500),
-  checkIn: z.iso.date(),
+  checkIn: isoDate,
   nights: z.number().int().min(1).max(28),
   adults: z.number().int().min(1).max(20),
   amount: z.number().finite().nonnegative().nullable(),
-  currency: z.string().regex(/^[A-Z]{3}$/),
+  currency: currencyCode,
   priceKind: z.literal('reference'),
 });
 export const fliggyHotelFacts = hotelFacts.extend({
@@ -67,11 +74,8 @@ export const productFacts = commonOffer.extend({
   variantId: shortText,
   sellerId: shortText,
   merchantDomain: shortText,
-  amountMinor: z.number().int().nonnegative().safe().nullable(),
-  currency: z
-    .string()
-    .regex(/^[A-Z]{3}$/)
-    .nullable(),
+  amountMinor: cents.nullable(),
+  currency: currencyCode.nullable(),
   available: z.boolean().nullable(),
   deliveryTime: z.literal('unknown'),
 });
@@ -118,7 +122,7 @@ export const lumaPAResponse = z.discriminatedUnion('status', [
     cursor: z.string().max(2000).nullable(),
     items: z.array(eventFacts).max(50),
     source: z.literal('https://mcp.luma.com'),
-    proofDigest: z.string().regex(/^[a-f0-9]{64}$/),
+    proofDigest: sha256Digest,
   }),
   z.strictObject({ status: z.enum(['denied', 'unavailable', 'unsupported']), reason: shortText }),
 ]);
@@ -142,25 +146,22 @@ export const marketplacePriceGroup = z.strictObject({
   priceKind: z.literal('reference'),
   offers: z.array(z.strictObject({
     provider: marketplaceProvider, offer: objectRefSchema,
-    amountMinor: z.number().int().nonnegative().safe(),
+    amountMinor: cents,
   })).min(2).max(20),
 });
 export const hotelSearchInput = z.strictObject({
   place: shortText,
-  checkIn: z.iso.date(),
+  checkIn: isoDate,
   nights: z.number().int().min(1).max(28),
   adults: z.number().int().min(1).max(20),
-  currency: z
-    .string()
-    .regex(/^[A-Z]{3}$/)
-    .default('CNY'),
+  currency: currencyCode.default('CNY'),
   limit: z.number().int().min(1).max(10).default(5),
 });
 export const flightSearchInput = z.strictObject({
   origin: shortText,
   destination: shortText,
-  departureDate: z.iso.date(),
-  returnDate: z.iso.date().optional(),
+  departureDate: isoDate,
+  returnDate: isoDate.optional(),
   directOnly: z.boolean().optional(),
   limit: z.number().int().min(1).max(10).default(5),
 });
@@ -203,4 +204,4 @@ export const travelOfferSearchOutcome = z.strictObject({
 });
 export const travelOfferSearchOutcomes = z.array(travelOfferSearchOutcome).min(1).max(3);
 export const readTravelOfferSearchInput = z.strictObject({ search: objectRefSchema });
-export const json = (schema: z.ZodType) => z.toJSONSchema(schema) as Record<string, unknown>;
+export const json = jsonSchema;

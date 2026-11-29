@@ -1,31 +1,28 @@
+import type { FunctionHandler, Functions } from '../../runtime/functions.js';
 import {EntityResolution} from '../../runtime/entity-resolution.js';
-import type { RuntimeExtensions } from '../../runtime/extensions.js';
-import { Effects } from '../../runtime/effects.js';
+import { privateLocation } from '../../ontology/personal-places.js';
 import { digest } from '../../core/identity.js';
 import { objectRefSchema, type ObjectRef } from '../../ontology/schema.js';
-import { Database } from '../../runtime/database.js';
-import { Actions, type CommittedEffects } from '../../runtime/actions.js';
+import type { Database } from '../../runtime/database.js';
 import { ingest } from '../../runtime/ingestion.js';
-import { Sources, type SourceProjection } from '../../runtime/sources.js';
+import type { Sources, SourceProjection } from '../../runtime/sources.js';
 import { rideFunctions, sourceResultSchema, type SourceResolver } from './functions.js';
 import { immediateDidiRideFunctions } from './immediate-ride.js';
+import { prepareWithEndpoints } from '../../ontology/didi-ride-endpoints.js';
 import { prepareRideInquiry, resolveRideLocations } from './inquiry.js';
-import type { Ontology } from '../../ontology/model.js';
-import type { OntologyDocument } from '../../ontology/schema.js';
-import type { FunctionHandler } from '../../runtime/functions.js';
 
 /** DiDi's source normalization and Object Data Funnel. It does not choose an operation. */
-export function rideCapabilities(db: Database, resolve: SourceResolver, additional: ReadonlyMap<string, FunctionHandler> = new Map(), definitions?: OntologyDocument['functionTypes'], extensions: RuntimeExtensions = {}, additionalSources: ReadonlyMap<string, SourceProjection> = new Map(), committedEffects?: CommittedEffects) {
-  let sources: Sources;
-  const effects=new Effects(db,extensions.effects??new Map());
-  const prepare = prepareRideInquiry(() => sources, () => functions, resolve);
-  const functions = rideFunctions(resolve, new Map([
-    ...additional,
-    ...immediateDidiRideFunctions(db, resolve, () => sources, () => functions),
+export function didiCapabilities(db: Database, resolve: SourceResolver, sources: () => Sources, functions: () => Functions) {
+  const prepare = prepareRideInquiry(sources, functions, resolve);
+  const prepareInteractive = prepareRideInquiry(sources, functions, resolve, true);
+  const handlers = new Map<string, FunctionHandler>([
+    ...rideFunctions(resolve),
+    ...immediateDidiRideFunctions(db, resolve, sources, functions),
     ['resolveRideLocations', resolveRideLocations],
     ['prepareRideInquiry', prepare],
-    ['prepareRideInquiryWithPlaceClues', prepareRideInquiry(() => sources, () => functions, resolve, true)],
-  ]), definitions, extensions.functions);
+    ['prepareRideInquiryWithPlaceClues', prepareInteractive],
+    [prepareWithEndpoints, prepareInteractive],
+  ]);
   const projection: SourceProjection = {
     async assertCurrent(owner) { await (await resolve(owner)).assertCurrent(); },
     async apply(graph, source, input, raw) {
@@ -38,7 +35,8 @@ export function rideCapabilities(db: Database, resolve: SourceResolver, addition
           const saved = await graph.read(objectRefSchema.parse(input.savedPlace));
           const { id, name, city, address, coordinates, coordinateSystem, sourceBinding } = saved.properties;
           const point = coordinates as { lat: number; lng: number } | undefined;
-          if (matches.length !== 1 || saved.ref.type !== 'Place' || name !== input.keywords ||
+          if (matches.length !== 1 || saved.ref.type !== 'Place' || saved.properties.locationClassification ||
+              name !== input.keywords ||
               sourceBinding !== result.receipt.bindingId || !point || point.lat !== matches[0]!.lat ||
               point.lng !== matches[0]!.lng)
             throw new Error('The saved quote endpoint changed during the source lookup');
@@ -48,10 +46,21 @@ export function rideCapabilities(db: Database, resolve: SourceResolver, addition
           await graph.link({ type: 'PlaceSource', from: saved.ref, to: receipt });
           return { receipt, objects };
         }
-        const rows = await Promise.all(result.data.places.map(async place => ({ id: (await new EntityResolution(db).resolve(graph,source,String(place.id),digest([result.receipt.bindingId,place.id]))).id, name: place.name, city: place.city,
-          address: place.addressAll || place.address || place.name, coordinates: { lat: place.lat, lng: place.lng }, coordinateSystem: place.coordinateSystem,
-          sourceBinding: result.receipt.bindingId, observedAt: result.receipt.receivedAt })));
-        const objects = await ingest(graph, graph.model, source, rows);
+        const privateEndpoint = input.privateRideEndpoint === true;
+        if (privateEndpoint) graph.access.useModelData(privateLocation);
+        const resolveIdentity = new EntityResolution(db);
+        const rows = await Promise.all(result.data.places.map(async place => ({
+          id: privateEndpoint ? digest(['DidiPrivatePlace', result.receipt.bindingId, place.id])
+            : (await resolveIdentity.resolve(graph, source, String(place.id), digest([result.receipt.bindingId, place.id]))).id,
+          name: place.name, city: place.city, address: place.addressAll || place.address || place.name,
+          coordinates: { lat: place.lat, lng: place.lng }, coordinateSystem: place.coordinateSystem,
+          sourceBinding: result.receipt.bindingId, observedAt: result.receipt.receivedAt,
+        })));
+        const objects = privateEndpoint ? rows.map(row => ({ type: 'Place', id: row.id }))
+          : await ingest(graph, graph.model, source, rows);
+        if (privateEndpoint) await graph.ingestBatch(rows.map((row, index) => ({
+          ref: objects[index]!, properties: { ...row, locationClassification: privateLocation },
+        })), source);
         await graph.linkBatch(objects.map(ref => ({ type: 'PlaceSource', from: ref, to: receipt })));
         return { receipt, objects };
       }
@@ -74,9 +83,5 @@ export function rideCapabilities(db: Database, resolve: SourceResolver, addition
       return { receipt, objects, request };
     },
   };
-  sources = new Sources(db, functions, new Map([...['DidiPlaces', 'DidiEstimates'].map(name => [name, projection] as const), ...additionalSources]));
-  return { functions, actions: new Actions(db, functions, effects, committedEffects), effects, sources, describe: (model: Ontology) => {
-    effects.check(model.resolvedDocument.actionTypes.flatMap(action=>action.effects?.map(effect=>effect.handler)??[]));
-    return {functions:functions.bindings(model),sources:sources.bindings(model)};
-  } };
+  return { handlers, projections: new Map(['DidiPlaces', 'DidiEstimates'].map(name => [name, projection])) };
 }

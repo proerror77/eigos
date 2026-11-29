@@ -40,7 +40,8 @@ test('colloquial Chinese requests preload their published Agent profile', () => 
   const expected: Record<string, string> = {
     '帮我叫个车去机场多少钱': 'RideQuote', '从公司到机场打个车要多久': 'RideQuote',
     '明天下午我有空吗': 'SchedulePlanning', '帮我订个周五晚上的位子': 'Dining', '附近有什么好吃的': 'Dining',
-    '下周去上海住哪里好': 'TravelOffers', '来杯拿铁': 'CoffeePickup', '我的航班延误了吗': 'TravelMonitoring',
+    '下周去上海住哪里好': 'TravelOffers', '来杯拿铁': 'CoffeePickup', '点个麦当劳巨无霸': 'McDonalds',
+    '我的航班延误了吗': 'TravelMonitoring',
     '外面会下雨吗': 'MapsAndWeather', '京东淘宝耳机比价': 'MarketplaceSearch', '帮我报名这个周末的活动': 'Events',
   };
   for (const [message, profile] of Object.entries(expected)) {
@@ -53,16 +54,14 @@ test('colloquial Chinese requests preload their published Agent profile', () => 
 });
 
 test('runtime modules stay provider-neutral outside listed compatibility contracts', () => {
-  const provider = /\.\.\/capabilities\/[\w-]+|hotel\w*|amap\w*|didi\w*|fliggy|meituan|dianping|rollinggo|\bluma\b|luckin|stripe|taobao|shopify|xiaohongshu|variflight|flightradar|fr24|mapPlace\w*/gi;
+  const provider = /\.\.\/capabilities\/[\w-]+|hotel\w*|amap\w*|didi\w*|fliggy|meituan|dianping|rollinggo|\bluma\b|luckin|mcdonalds|stripe|taobao|shopify|xiaohongshu|variflight|flightradar|fr24|mapPlace\w*/gi;
   // Existing clients and persisted tasks still send these public request and clarification fields.
-  // The organization catalogue service registers through the shared Ontology services.
   const compatibility: Record<string, string[]> = {
-    'clarification.ts': ['Amap', 'amapPlaceAmendmentSchema', 'DiDi', 'MapPlace', 'mapPlaceCorrectionSchema', 'mapPlaceCorrectionsSchema'],
-    'services.ts': ['../capabilities/public-places'],
-    'task-input.ts': ['HotelWorkflow', 'mapPlaceCorrections', 'mapPlaceCorrectionsSchema'],
+    'clarification.js': ['Amap', 'amapPlaceAmendmentSchema', 'DiDi', 'MapPlace', 'mapPlaceCorrectionSchema', 'mapPlaceCorrectionsSchema'],
+    'task-input.js': ['HotelWorkflow', 'mapPlaceCorrections', 'mapPlaceCorrectionsSchema'],
   };
   const directory = new URL('../packages/runtime/', import.meta.url);
-  for (const file of readdirSync(directory).filter(name => name.endsWith('.ts'))) {
+  for (const file of readdirSync(directory).filter(name => name.endsWith('.js'))) {
     const found = new Set([...readFileSync(new URL(file, directory), 'utf8').matchAll(provider)].map(match => match[0]));
     assert.deepEqual([...found].sort(), [...(compatibility[file] ?? [])].sort(), file);
   }
@@ -253,7 +252,10 @@ test('one confirmation resumes the original Action using current supplier receip
       .map(row => row.properties.newState), ['awaiting-input', 'confirmed', 'completed']);
     assert.equal((await f.db.query(`SELECT count(*)::int AS count FROM ${f.db.schema}.execution_trace
       WHERE task_id=$1 AND event->>'kind'='model' AND event->>'state'='started'`, [task.id])).rows[0]!.count, 1);
-    assert.equal((await f.db.query(`SELECT count(*)::int AS count FROM ${f.db.schema}.pa_requests WHERE task_id=$1`, [task.id])).rows[0]!.count, 0);
+    const replies = (await f.db.query(`SELECT id,request->>'purpose' AS purpose,request->>'capability' AS capability,response
+      FROM ${f.db.schema}.pa_requests WHERE task_id=$1`, [task.id])).rows;
+    assert.deepEqual(replies, [{ id: pending.pending!.id, purpose: 'input', capability: 'task.input.places',
+      response: { kind: 'select', places } }]);
     assert.equal(f.provider.flags.orderCreates, 0);
   } finally { await f.close(); await harness.close(); }
 });
@@ -659,8 +661,11 @@ test('the production database role can execute an inquiry without publication up
       GRANT SELECT ON ${f.db.schema}.ontology,${f.db.schema}.releases,${f.db.schema}.resource_grants,${f.db.schema}.property_security,${f.db.schema}.object_policies,${f.db.schema}.security_memberships,${f.db.schema}.edit_policies,${f.db.schema}.ontology_resource_projects,${f.db.schema}.entity_bindings,${f.db.schema}.entity_binding_history TO "${role}";
       GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.objects,${f.db.schema}.tasks,${f.db.schema}.source_calls TO "${role}";
       GRANT SELECT,INSERT ON ${f.db.schema}.task_inbox_events TO "${role}";
+      GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.task_turns TO "${role}";
       GRANT SELECT,INSERT,UPDATE,DELETE ON ${f.db.schema}.source_values,${f.db.schema}.object_edits TO "${role}";
       GRANT SELECT,INSERT ON ${f.db.schema}.edit_history TO "${role}";
+      GRANT SELECT,INSERT ON ${f.db.schema}.link_history,${f.db.schema}.change_commits TO "${role}";
+      GRANT SELECT ON ${f.db.schema}.change_journal TO "${role}";
       GRANT INSERT ON ${f.db.schema}.execution_trace TO "${role}";
       GRANT SELECT,INSERT,UPDATE ON ${f.db.schema}.action_changes,${f.db.schema}.action_undo_requests,${f.db.schema}.scenario_sessions TO "${role}";
       GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}";

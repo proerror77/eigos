@@ -1,0 +1,1011 @@
+import { readFileSync } from 'node:fs';
+import { Ontology } from '../../ontology/model.js';
+import { geopointJsonSchema, geoshapeJsonSchema } from '../../ontology/geospatial.js';
+import { commitmentState, networkContract } from '../../ontology/network-contract.js';
+import { tableCheckReservations, tableCheckReservationType } from '../../ontology/tablecheck-reservations.js';
+import { merchantAgentBookingType, merchantAgentDefinition, merchantAgentStatus, merchantAgentType } from '../../ontology/merchant-agents.js';
+import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
+import { itineraryDefinition, itineraryType } from '../../ontology/itinerary-continuity.js';
+import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
+import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
+import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
+import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
+import { decisionInterfaces } from '../../ontology/decision-definition.js';
+import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
+import { eventTripDecisionDefinition, eventTripDecisionType } from '../../ontology/event-trip-decisions.js';
+import { spatialSearchDefinition } from '../../ontology/spatial-search.js';
+import { listenerDefinition } from '../../ontology/listeners.js';
+import { documentDefinition as documents } from '../../ontology/documents.js';
+import { flightPositionFunction } from '../../ontology/flight-position.js';
+import { flightDefinition as flight, flightWatchState, flightWatchType } from '../../ontology/flight.js';
+import { mapFunctions } from '../../ontology/maps.js';
+import { weatherFunctions } from '../../ontology/weather.js';
+import { locationFunctions, taskLocationValueType } from '../../ontology/location.js';
+import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusTransitions } from '../../ontology/luckin.js';
+import {
+  mcdonaldsDefinition as mcdonalds, mcdonaldsDeliveryState, mcdonaldsOrderType, mcdonaldsStatusTransitions,
+} from '../../ontology/mcdonalds.js';
+import { deliveryFunctions } from '../../ontology/delivery.js';
+import { personalPlaceDefinition, personalPlaceType, personalPlaceVersionType } from '../../ontology/personal-places.js';
+import { buildDidiInteractiveComposition } from '../../ontology/didi-ride-endpoints.js';
+import { localDeliveryDefinition, localDeliverySearchType } from '../../ontology/local-delivery.js';
+import {
+  localDeliveryCartChangeType, localDeliveryCheckoutObservationLogType, localDeliveryCheckoutStateLogType,
+  localDeliveryCheckoutStates, localDeliveryCheckoutType, localDeliveryOrderFulfillmentLogType,
+  localDeliveryOrderType, localDeliveryTradeActions, localDeliveryTradeDefinition,
+} from '../../ontology/local-delivery-trade.js';
+import { localEmbeddingDefinition } from '../../ontology/embedding-definition.js';
+import { applicationDefinition as applications, geometryUploadCriterion } from '../../ontology/applications.js';
+import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../../ontology/scenario-definition.js';
+import { rideWatchDefinition, rideWatchState, rideWatchClosed, rideWatchType } from '../../ontology/ride-watch.js';
+import { petRideDefinition, petRideState, petRideType } from '../../ontology/pet-ride.js';
+import { continuousObservationInterface } from '../../ontology/watch-contract.js';
+import { orderContractsSlice } from '../../ontology/order-contracts.js';
+import { addProcessLogs } from '../../ontology/process-definition.js';
+import {
+  canonicalEvidenceValues,
+  identityMap,
+  type OntologySlice,
+} from '../../ontology/primitives.js';
+import { objectRefSchema, type OntologyDocument } from '../../ontology/schema.js';
+import { fliggyServicesDefinition as fliggy, marketplaceDefinition as marketplace, servicesDefinition as services } from '../../ontology/services.js';
+import { fliggyFlightBookingDefinition } from '../../ontology/fliggy-flight-booking.js';
+import { fliggyHotelDefinition } from '../../ontology/fliggy-hotel.js';
+import { immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
+import { amapObservationDefinition, amapTypeGroup } from '../../ontology/amap-observations.js';
+import { didiReadDefinitions } from '../../ontology/didi-reads.js';
+import { didiOrderDefinitions, travelDefinition as travel } from '../../ontology/travel.js';
+import { paymentsDefinition as payments } from '../../ontology/payments.js';
+import { diningEvidence, diningResearchFunctions } from '../../ontology/dining.js';
+import { dianpingResearchFunctions } from '../../ontology/dianping.js';
+import { restaurantServices } from '../../ontology/restaurant-services.js';
+import { diningReservationMachinery, diningReservations, diningReservationType } from '../../ontology/dining-reservations.js';
+import { diningActivityInputSchema, jsonSchema, recommendScheduleSchema, scheduleRecommendationSchema, stageScheduleSchema } from '../../capabilities/scheduling/contracts.js';
+import { businessAgentProfiles } from '../../ontology/agent-profiles.js';
+
+const ride = JSON.parse(readFileSync(new URL('../../ontology/definitions/ride.json', import.meta.url), 'utf8')) as OntologyDocument;
+const scheduling = JSON.parse(readFileSync(new URL('../../ontology/definitions/scheduling.json', import.meta.url), 'utf8')) as OntologyDocument;
+
+const schedulingDependencies = {
+  objectTypes: ['SchedulePlan', 'ScheduledActivity', 'CalendarAvailability', 'ScheduleResource'],
+  linkTypes: ['ActivityPlan', 'ActivityResource', 'ActivityDependency', 'PlanResource', 'PlanAvailability', 'ResourceAvailability'],
+};
+
+const diningActivityFunction: OntologyDocument['functionTypes'][number] = {
+  apiName: 'stageDiningActivity',
+  description: 'Stage a meal using the original task’s current dining availability evidence.',
+  parameters: jsonSchema(diningActivityInputSchema),
+  returns: jsonSchema(objectRefSchema),
+  edits: true,
+  dependencies: { ...schedulingDependencies, functions: ['readDiningAvailability'] },
+};
+
+const scheduleRecommendationSlice: OntologySlice = {
+  functionTypes: [
+    {
+      apiName: 'recommendSchedule',
+      description: 'Search jointly for feasible activity times across the plan resources and dependencies.',
+      parameters: jsonSchema(recommendScheduleSchema),
+      returns: jsonSchema(scheduleRecommendationSchema),
+      dependencies: schedulingDependencies,
+    },
+    {
+      apiName: 'stageScheduleRecommendation',
+      description: 'Stage a validated schedule adjustment in a Scenario.',
+      parameters: jsonSchema(stageScheduleSchema),
+      returns: jsonSchema(objectRefSchema),
+      edits: true,
+      dependencies: schedulingDependencies,
+    },
+  ],
+  actionTypes: [
+    {
+      apiName: 'StageScheduleRecommendation',
+      description: 'Propose a schedule adjustment using current activity revisions and constraints.',
+      parameters: jsonSchema(stageScheduleSchema),
+      objectParameters: { plan: 'SchedulePlan' },
+      submissionCriteria: [],
+      function: 'stageScheduleRecommendation',
+    },
+    {
+      apiName: 'StageDiningActivity',
+      description: 'Propose an internal meal activity with current PA evidence. Make no restaurant reservation.',
+      parameters: diningActivityFunction.parameters,
+      objectParameters: { plan: 'SchedulePlan' },
+      submissionCriteria: [],
+      function: diningActivityFunction.apiName,
+    },
+  ],
+};
+
+function withLegacyDependencies(
+  slice: OntologyDocument,
+  scope: readonly OntologyDocument[],
+): OntologyDocument {
+  const copy = structuredClone(slice);
+  for (const fn of copy.functionTypes) {
+    if (fn.dependencies !== undefined) continue;
+    fn.dependencies = {
+      objectTypes: [...new Set(scope.flatMap(domain => domain.objectTypes.map(type => type.apiName)))],
+      interfaceTypes: [...new Set(scope.flatMap(domain => domain.interfaceTypes.map(type => type.apiName))
+        .filter(name => name !== 'RideInquiryBase'))],
+      linkTypes: [...new Set(scope.flatMap(domain => domain.linkTypes.map(link => link.apiName)))],
+      dataSources: [...new Set(scope.flatMap(domain => domain.dataSources.map(source => source.apiName)))],
+      functions: [...new Set(scope.flatMap(domain => domain.functionTypes.filter(item => item.apiName !== fn.apiName).map(item => item.apiName)))],
+    };
+  }
+  return copy;
+}
+
+const rideWithDeps = withLegacyDependencies(ride, [ride]);
+const coreScope = [ride, scheduling, services, travel] as const;
+const schedulingWithDeps = withLegacyDependencies(scheduling, coreScope);
+const servicesWithDeps = withLegacyDependencies(services, coreScope);
+const travelWithDeps = withLegacyDependencies(travel, coreScope);
+const applicationsWithDeps: OntologySlice = {
+  ...structuredClone(applications),
+  functionTypes: structuredClone(applications).functionTypes.map(fn => ({
+    ...fn,
+    dependencies: fn.apiName === geometryUploadCriterion
+      ? {}
+      : fn.dependencies ?? {
+          objectTypes: applications.objectTypes.map(type => type.apiName),
+          linkTypes: applications.linkTypes.map(link => link.apiName),
+        },
+  })),
+};
+
+const didiInteractive = buildDidiInteractiveComposition(rideWithDeps);
+
+const standaloneFunctionsSlice: OntologySlice = {
+  interfaceTypes: [continuousObservationInterface, ...decisionInterfaces],
+  functionTypes: [
+    flightPositionFunction,
+    ...deliveryFunctions,
+    ...locationFunctions,
+    ...mapFunctions,
+    ...weatherFunctions,
+    { ...localEmbeddingDefinition, dependencies: {} },
+    diningActivityFunction,
+    ...diningResearchFunctions,
+    ...dianpingResearchFunctions,
+    ...didiReadDefinitions,
+  ],
+};
+
+const scenarioSlice: OntologySlice = {
+  objectTypes: [scenarioObjectType],
+  interfaceTypes: [scenarioInterface],
+  actionTypes: scenarioReviewDefinitions,
+};
+
+function composeDocument(
+  meta: Pick<OntologyDocument, 'id' | 'version' | 'agentProfiles' | 'imports' | 'decisionPolicies'>,
+  slices: readonly OntologySlice[],
+): OntologyDocument {
+  const cloned = slices.map(slice => structuredClone(slice));
+  return {
+    ...meta,
+    objectTypes: cloned.flatMap(slice => slice.objectTypes ?? []),
+    interfaceTypes: cloned.flatMap(slice => slice.interfaceTypes ?? []),
+    linkTypes: cloned.flatMap(slice => slice.linkTypes ?? []),
+    functionTypes: cloned.flatMap(slice => slice.functionTypes ?? []),
+    actionTypes: cloned.flatMap(slice => slice.actionTypes ?? []),
+    dataSources: cloned.flatMap(slice => slice.dataSources ?? []),
+  };
+}
+
+/** Domain packages compose into one published authority, never independent task stores. */
+export const businessDefinition: OntologyDocument = composeDocument(
+  {
+    id: ride.id,
+    version: '58',
+    agentProfiles: structuredClone(businessAgentProfiles),
+    decisionPolicies: structuredClone([
+      ...(itineraryDecisionDefinition.decisionPolicies ?? []),
+      ...(eventTripDecisionDefinition.decisionPolicies ?? []),
+    ]),
+    imports: [{
+      ontology: networkContract.id,
+      version: networkContract.version,
+      digest: new Ontology(networkContract).digest,
+      namespace: 'Net',
+      document: networkContract,
+    }],
+  },
+  [
+    rideWithDeps,
+    schedulingWithDeps,
+    servicesWithDeps,
+    travelWithDeps,
+    journey,
+    flight,
+    payments,
+    orderContractsSlice,
+    luckin,
+    mcdonalds,
+    applicationsWithDeps,
+    documents,
+    scenarioSlice,
+    standaloneFunctionsSlice,
+    amapObservationDefinition,
+    scheduleJourneyDefinition,
+    itineraryDefinition,
+    itineraryDecisionDefinition,
+    eventTripDecisionDefinition,
+    spatialSearchDefinition,
+    listenerDefinition,
+    scheduleRecommendationSlice,
+    fliggy,
+    marketplace,
+    personalPlaceDefinition,
+    localDeliveryDefinition,
+    localDeliveryTradeDefinition,
+    travelHandoffDefinition,
+    fliggyHotelDefinition,
+    tripHotelDependencyDefinition,
+    fliggyFlightBookingDefinition,
+    diningReservations,
+    restaurantServices,
+    tableCheckReservations,
+    merchantAgentDefinition,
+    petRideDefinition,
+    hotelTransferDefinition,
+    didiOrderDefinitions,
+    didiInteractive.slice,
+    rideWatchDefinition,
+  ],
+);
+
+// Cross-domain enrichments on core objects & actions.
+const objectByName = (name: string) => {
+  const found = businessDefinition.objectTypes.find(type => type.apiName === name);
+  if (!found) throw new Error(`Missing ObjectType ${name} in businessDefinition`);
+  return found;
+};
+const actionByName = (name: string) => {
+  const found = businessDefinition.actionTypes.find(action => action.apiName === name);
+  if (!found) throw new Error(`Missing ActionType ${name} in businessDefinition`);
+  return found;
+};
+
+actionByName('AuthorizeEventTrip').submissionCriteria.push(hotelDependencyCriterion);
+// Preserve the stored contract of ordinary timed rides planned before this publication.
+const executeEventTrip = actionByName('ExecuteEventTrip');
+businessDefinition.actionTypes.push({
+  ...structuredClone(executeEventTrip),
+  apiName: executeHotelDependentTrip,
+  description: 'Execute a timed trip only while its original hotel dependency is current.',
+  submissionCriteria: [hotelDependencyCriterion],
+});
+
+objectByName('ScheduledActivity').properties.dining = {
+  description: 'Verified planning evidence from the original PA for a specified dish and meal window',
+  required: false,
+  schema: jsonSchema(diningEvidence),
+};
+
+objectByName('LumaEvent').interfaces.AttendableEvent = {
+  properties: identityMap(['name', 'start', 'end', 'timeZone', 'status', 'locationPrecision', 'registrationOpen', 'approvalRequired']),
+  links: { registrations: 'registrations', trips: 'trips' },
+  actions: { register: { action: 'PrepareEventRegistration', parameters: { event: 'event', ticketId: 'ticketId', sourceTaskId: 'sourceTaskId' } } },
+};
+
+const placeType = objectByName('Place');
+placeType.classificationProperty = 'locationClassification';
+Object.assign(placeType.properties, didiInteractive.placeExtraProperties);
+placeType.properties.location = {
+  description: 'Native geospatial point with explicit coordinate reference system (WGS84 or GCJ-02)',
+  schema: geopointJsonSchema,
+  required: false,
+};
+placeType.properties.serviceArea = {
+  description: 'Optional native geospatial polygon/multipolygon/linestring with explicit CRS',
+  schema: geoshapeJsonSchema,
+  required: false,
+};
+
+const routeType = objectByName('Route');
+routeType.classificationProperty = 'locationClassification';
+Object.assign(routeType.properties, didiInteractive.routeExtraProperties);
+
+const rideRequestType = objectByName('RideRequest');
+rideRequestType.interfaces.RideInquiryWithPlaceClues = didiInteractive.clueInquiryMapping;
+rideRequestType.properties.estimateCount = {
+  description: 'Number of currently visible linked estimates',
+  schema: { type: 'integer', minimum: 0 },
+  required: false,
+  derived: { op: 'linked', path: [{ link: 'estimates' }], aggregate: 'count' },
+};
+
+objectByName('SchedulePlan').properties.state = {
+  description: 'Internal plan review state; confirmation does not write an external calendar',
+  schema: { type: 'string', enum: ['prepared', 'confirmed'] },
+  required: false,
+};
+
+// Process logs and complete Machinery transition models.
+addProcessLogs(businessDefinition, [
+  { type: itineraryType, property: 'state' },
+  { type: itineraryDecisionType, property: 'state' },
+  { type: eventTripDecisionType, property: 'state' },
+  { type: rideWatchType, property: 'state' },
+  { type: immediateRideType, property: 'state' },
+  { type: 'DidiRideOrder', property: 'state' },
+  { type: 'FliggyHotelBooking', property: 'state' },
+  { type: 'FliggyFlightBooking', property: 'issuanceState' },
+  { type: petRideType, property: 'state' },
+  { type: 'ActionConfirmation', property: 'state' },
+  { type: 'EventRegistration', property: 'state' },
+  { type: 'EventTrip', property: 'state' },
+  { type: 'StripeLinkPaymentRequest', property: 'status' },
+  { type: 'SchedulePlan', property: 'state' },
+  { type: journeyType, property: 'state' },
+  { type: flightWatchType, property: 'state' },
+  { type: diningReservationType, property: 'state' },
+  { type: tableCheckReservationType, property: 'state' },
+  { type: merchantAgentType, property: 'status' },
+  { type: merchantAgentBookingType, property: 'state' },
+  { type: pickupOrderType, property: 'state' },
+  { type: mcdonaldsOrderType, property: 'state' },
+  { type: localDeliveryCheckoutType, property: 'state' },
+  { type: localDeliveryCheckoutType, property: 'observation' },
+  { type: localDeliveryOrderType, property: 'fulfillment' },
+]);
+
+objectByName('LuckinPickupOrderStateLog').machinery = {
+  states: pickupState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
+  transitions: [
+    { from: null, to: 'previewed', action: 'PreviewLuckinPickup' },
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({
+      from: 'previewed', to, action: 'SubmitLuckinPickup', execution: { subject: 'order' },
+    })),
+    ...pickupStatusTransitions.map(edge => ({ ...edge, action: 'RefreshLuckinPickupStatus' })),
+  ],
+};
+
+objectByName('McDonaldsDeliveryOrderStateLog').machinery = {
+  states: mcdonaldsDeliveryState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
+  transitions: [
+    { from: null, to: 'previewed', action: 'PreviewMcDonaldsDelivery' },
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({
+      from: 'previewed', to, action: 'SubmitMcDonaldsDelivery', execution: { subject: 'order' },
+    })),
+    ...mcdonaldsStatusTransitions.map(edge => ({ ...edge, action: 'RefreshMcDonaldsDeliveryStatus' })),
+  ],
+};
+
+objectByName('TableCheckReservationStateLog').machinery = {
+  states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
+  transitions: [
+    { from: null, to: 'offered', action: 'PrepareTableCheckReservation' },
+    { from: 'expired', to: 'offered', action: 'PrepareTableCheckReservation' },
+    { from: 'offered', to: 'held' },
+    { from: 'held', to: 'confirmed', action: 'ConfirmTableCheckReservation' },
+    { from: 'held', to: 'unknown', action: 'ConfirmTableCheckReservation' },
+    // Before the hold was projected, existing reservations went directly from offer to result.
+    { from: 'offered', to: 'confirmed' },
+    { from: 'offered', to: 'unknown' },
+    { from: 'confirmed', to: 'canceled', action: 'CancelTableCheckReservation' },
+    { from: 'confirmed', to: 'unknown', action: 'CancelTableCheckReservation' },
+    { from: 'unknown', to: 'confirmed' },
+    { from: 'unknown', to: 'canceled' },
+    ...['offered', 'held'].map(from => ({ from, to: 'expired', action: 'ExpireTableCheckReservation' })),
+  ],
+};
+
+objectByName('DiningReservationStateLog').machinery = diningReservationMachinery;
+
+objectByName('ActionConfirmationStateLog').machinery = {
+  states: [
+    { name: 'awaiting-input' },
+    { name: 'confirmed' },
+    ...['completed', 'failed', 'canceled'].map(name => ({ name, terminal: true })),
+  ],
+  transitions: [
+    { from: null, to: 'awaiting-input' },
+    { from: 'awaiting-input', to: 'confirmed' },
+    { from: 'confirmed', to: 'awaiting-input' },
+    { from: 'awaiting-input', to: 'canceled' },
+    ...['completed', 'failed', 'canceled'].map(to => ({ from: 'confirmed', to })),
+  ],
+};
+
+objectByName('DidiImmediateRideStateLog').machinery = {
+  states: immediateRideState.options.map(name => ({ name, terminal: name !== 'unknown' && name !== 'submitted' })),
+  transitions: [
+    ...immediateRideState.options.map(to => ({ from: null, to })),
+    { from: 'unknown', to: 'submitted', action: reconcileImmediateRideAction },
+    ...['submitted', 'unknown'].map(from => ({ from, to: 'ordered', action: reconcileImmediateRideAction })),
+  ],
+  subprocesses: [
+    { link: 'approval', process: 'ActionConfirmationStateLog' },
+    { link: 'order', process: 'DidiRideOrderStateLog' },
+  ],
+};
+
+objectByName('DidiRideOrderStateLog').machinery = {
+  states: ['created', 'reported', 'unknown'].map(name => ({ name })),
+  transitions: [
+    ...['created', 'reported', 'unknown'].map(to => ({ from: null, to })),
+    { from: 'created', to: 'reported' },
+    { from: 'unknown', to: 'reported' },
+  ],
+  subprocesses: [{ link: 'watches', process: 'DidiRideWatchStateLog' }],
+};
+
+const watchPhases = rideWatchState.options.filter(state => !rideWatchClosed.has(state));
+objectByName('DidiRideWatchStateLog').machinery = {
+  states: rideWatchState.options.map(name => ({ name, terminal: rideWatchClosed.has(name) })),
+  transitions: [
+    { from: null, to: 'watching', action: 'StartDidiRideWatch' },
+    ...watchPhases.flatMap((from, index) => [...watchPhases.slice(index + 1), ...rideWatchClosed].map(to => ({ from, to }))),
+  ],
+};
+
+objectByName(localDeliveryCheckoutStateLogType).machinery = {
+  states: localDeliveryCheckoutStates.map(name => ({ name, ...(name === 'declined' || name === 'paid' ? { terminal: true } : {}) })),
+  transitions: [
+    { from: null, to: 'quoted', action: localDeliveryTradeActions.preview },
+    { from: 'quoted', to: 'declined', action: localDeliveryTradeActions.submit },
+    { from: 'quoted', to: 'order_unknown', action: localDeliveryTradeActions.submit },
+    { from: 'quoted', to: 'awaiting_payment', action: localDeliveryTradeActions.submit },
+    { from: 'order_unknown', to: 'awaiting_payment', action: localDeliveryTradeActions.refresh },
+    { from: 'awaiting_payment', to: 'payment_handoff', action: localDeliveryTradeActions.preparePayment },
+    ...['awaiting_payment', 'payment_handoff'].flatMap(from => ['payment_unknown', 'payment_verification', 'payment_failed']
+      .map(to => ({ from, to, action: localDeliveryTradeActions.pay }))),
+    ...['quoted', 'awaiting_payment', 'payment_handoff', 'payment_unknown', 'payment_verification', 'payment_failed', 'order_unknown']
+      .map(from => ({ from, to: 'paid', action: localDeliveryTradeActions.refresh })),
+    ...['quoted', 'order_unknown', 'payment_unknown', 'payment_verification', 'payment_failed'].flatMap(from =>
+      ['payment_unknown', 'payment_verification', 'payment_failed'].filter(to => to !== from)
+        .map(to => ({ from, to, action: localDeliveryTradeActions.refresh }))),
+  ],
+  subprocesses: [{ link: 'orders', process: localDeliveryOrderFulfillmentLogType }],
+  parallel: [localDeliveryCheckoutObservationLogType],
+};
+
+objectByName(localDeliveryCheckoutObservationLogType).machinery = {
+  states: [
+    { name: 'idle' },
+    { name: 'watching' },
+    ...['finished', 'timed_out', 'source_unavailable', 'stopped'].map(name => ({ name, terminal: true })),
+  ],
+  transitions: [
+    { from: null, to: 'idle', action: localDeliveryTradeActions.preview },
+    { from: 'idle', to: 'watching', action: localDeliveryTradeActions.submit },
+    ...['finished', 'timed_out', 'source_unavailable'].map(to => ({ from: 'watching', to, action: localDeliveryTradeActions.refresh })),
+    { from: 'watching', to: 'stopped', action: localDeliveryTradeActions.stopObservation },
+  ],
+};
+
+objectByName(localDeliveryOrderFulfillmentLogType).machinery = {
+  states: ['unknown', 'in_progress', 'completed', 'canceled'].map(name => ({
+    name,
+    ...(name === 'completed' || name === 'canceled' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    { from: null, to: 'unknown', action: localDeliveryTradeActions.submit },
+    ...[null, 'unknown'].flatMap(from => ['in_progress', 'completed', 'canceled'].map(to => ({ from, to, action: localDeliveryTradeActions.refresh }))),
+    ...['completed', 'canceled'].map(to => ({ from: 'in_progress', to, action: localDeliveryTradeActions.refresh })),
+  ],
+};
+
+objectByName('ItineraryContinuityDecisionStateLog').machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
+  ],
+};
+
+objectByName('EventTripDecisionStateLog').machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
+  ],
+};
+
+objectByName('MerchantAgentStatusLog').machinery = {
+  states: merchantAgentStatus.options.map(name => ({ name, terminal: name === 'suspended' })),
+  transitions: [
+    { from: null, to: 'pending_verification', action: 'RegisterMerchantAgent' },
+    { from: 'pending_verification', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'pending_verification', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'rejected', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'suspended' },
+  ],
+};
+
+objectByName('MerchantAgentBookingStateLog').machinery = {
+  states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
+  transitions: [
+    { from: null, to: 'offered', action: 'PrepareMerchantAgentBooking' },
+    { from: 'offered', to: 'held', action: 'HoldMerchantAgentBooking' },
+    { from: 'held', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'offered', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'held', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'confirmed', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'offered', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'unknown', to: 'confirmed', action: 'ReconcileMerchantAgentBooking' },
+    { from: 'unknown', to: 'canceled', action: 'ReconcileMerchantAgentBooking' },
+  ],
+};
+
+objectByName('ItineraryContinuityStateLog').machinery = {
+  states: [{ name: 'watching' }, { name: 'attention' }, { name: 'expired', terminal: true }, { name: 'stopped', terminal: true }],
+  transitions: [
+    { from: null, to: 'watching', action: 'StartItineraryContinuity' },
+    { from: 'watching', to: 'attention', action: 'CheckItineraryContinuity' },
+    { from: 'attention', to: 'watching' },
+    ...['watching', 'attention'].flatMap(from => [
+      { from, to: 'expired', action: 'CheckItineraryContinuity' },
+      { from, to: 'stopped', action: 'StopItineraryContinuity' },
+    ]),
+  ],
+  subprocesses: [
+    { link: 'flightBooking', process: 'FliggyFlightBookingIssuanceStateLog' },
+    { link: 'hotelBooking', process: 'FliggyHotelBookingStateLog' },
+  ],
+};
+
+objectByName('EventTripStateLog').machinery = {
+  states: [
+    { name: 'proposed' },
+    { name: 'authorized' },
+    { name: 'dispatched', terminal: true },
+    { name: 'canceled', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'proposed', action: 'CommitSchedulePlan' },
+    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventTrip', execution: { subject: 'trip' } },
+    { from: 'authorized', to: 'dispatched', action: 'ExecuteEventTrip', execution: { subject: 'trip' } },
+    { from: 'authorized', to: 'canceled', action: 'CancelEventTrip' },
+    { from: 'authorized', to: 'proposed', action: 'ReviewTripHotelDependency' },
+  ],
+  subprocesses: [
+    { link: 'plan', process: 'SchedulePlanStateLog' },
+    { link: 'registration', process: 'EventRegistrationStateLog' },
+  ],
+};
+
+objectByName('EventRegistrationStateLog').machinery = {
+  states: [
+    { name: 'proposed' },
+    { name: 'authorized' },
+    { name: 'confirmed', terminal: true },
+    { name: 'pending_approval' },
+    { name: 'waitlisted' },
+    { name: 'rejected', terminal: true },
+    { name: 'unknown' },
+  ],
+  transitions: [
+    { from: null, to: 'proposed', action: 'PrepareEventRegistration' },
+    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventRegistration', execution: { subject: 'registration' } },
+    ...['confirmed', 'pending_approval', 'waitlisted', 'rejected', 'unknown'].map(to => ({
+      from: 'authorized', to, action: 'ExecuteEventRegistration', execution: { subject: 'registration' },
+    })),
+    ...['pending_approval', 'waitlisted', 'unknown'].flatMap(from =>
+      ['confirmed', 'pending_approval', 'waitlisted', 'rejected', 'unknown']
+        .filter(to => to !== from)
+        .map(to => ({ from, to, action: 'RefreshEventRegistration' })),
+    ),
+  ],
+};
+
+objectByName('StripeLinkPaymentRequestStatusLog').machinery = {
+  states: [
+    { name: 'awaiting_payment' },
+    { name: 'processing' },
+    { name: 'paid', terminal: true },
+    { name: 'paid_other_method', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'awaiting_payment', action: 'PrepareStripeLinkPayment' },
+    ...['processing', 'paid', 'paid_other_method', 'expired'].map(to => ({
+      from: 'awaiting_payment', to, action: 'RefreshStripeLinkPayment',
+    })),
+    ...['paid', 'paid_other_method', 'expired'].map(to => ({
+      from: 'processing', to, action: 'RefreshStripeLinkPayment',
+    })),
+  ],
+};
+
+objectByName('SchedulePlanStateLog').machinery = {
+  states: [{ name: 'prepared' }, { name: 'confirmed', terminal: true }],
+  transitions: [
+    { from: null, to: 'prepared', action: 'PrepareSchedulePlan' },
+    { from: 'prepared', to: 'confirmed', action: 'CommitSchedulePlan' },
+  ],
+};
+
+objectByName('PetRideHandoffStateLog').machinery = {
+  states: petRideState.options.map(name => ({
+    name,
+    ...(name === 'unavailable' || name === 'declined' || name === 'expired' || name === 'recorded' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    { from: null, to: 'prepared', action: 'PreparePetRideHandoff' },
+    ...['unavailable', 'declined', 'expired', 'unknown', 'recorded'].map(to => ({
+      from: 'prepared', to, action: 'RecordPetRideReceipt',
+    })),
+    { from: 'unknown', to: 'recorded', action: 'RecordPetRideReceipt' },
+  ],
+};
+
+const calendarJourneyActive = ['pending', 'scheduled', 'due', 'risk', 'unavailable'] as const;
+const calendarJourneyChecked = ['scheduled', 'due', 'risk', 'unavailable'] as const;
+objectByName('CalendarJourneyStateLog').machinery = {
+  states: calendarJourneyState.options.map(name => ({
+    name,
+    ...(name === 'canceled' || name === 'ended' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    { from: null, to: 'pending', action: 'StartCalendarJourney' },
+    ...calendarJourneyState.options.filter(state => state !== 'pending').map(from => ({
+      from, to: 'pending', action: 'StartCalendarJourney',
+    })),
+    ...calendarJourneyActive.flatMap(from => [
+      ...calendarJourneyChecked.filter(to => to !== from).map(to => ({ from, to, action: 'CheckCalendarJourney' })),
+      { from, to: 'ended', action: 'CheckCalendarJourney' },
+      { from, to: 'canceled' },
+    ]),
+  ],
+};
+
+const flightWatchActive = ['pending', 'monitoring', 'unavailable'] as const;
+const flightWatchChecked = ['monitoring', 'unavailable', 'completed', 'ended'] as const;
+objectByName('FlightWatchStateLog').machinery = {
+  states: flightWatchState.options.map(name => ({
+    name,
+    ...(name === 'canceled' || name === 'completed' || name === 'ended' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    { from: null, to: 'pending' },
+    ...flightWatchState.options.filter(state => state !== 'pending').map(from => ({ from, to: 'pending' })),
+    ...flightWatchActive.flatMap(from =>
+      flightWatchChecked.filter(to => to !== from).map(to => ({ from, to })),
+    ),
+    ...flightWatchState.options.filter(state => state !== 'canceled').map(from => ({
+      from, to: 'canceled', action: 'CancelFlightWatch',
+    })),
+  ],
+};
+
+// Reference paths describe expected observations. Supplier status and independent readbacks
+// determine the recorded state; a graph edge does not authorize a supplier mutation.
+objectByName('FliggyHotelBookingStateLog').machinery = {
+  states: [
+    { name: 'previewed' }, { name: 'awaiting_payment' }, { name: 'pending_confirmation' },
+    { name: 'confirmed' }, { name: 'completed', terminal: true }, { name: 'refund_pending' },
+    { name: 'refund_rejected' }, { name: 'closed', terminal: true }, { name: 'canceled', terminal: true },
+    { name: 'unknown' },
+  ],
+  transitions: [
+    { from: null, to: 'previewed', action: 'PrepareFliggyHotelBooking' },
+    { from: 'previewed', to: 'awaiting_payment', action: 'CreateFliggyHotelBooking' },
+    { from: 'awaiting_payment', to: 'pending_confirmation', action: 'ConfirmFliggyHotelPayment' },
+    { from: 'pending_confirmation', to: 'confirmed' }, { from: 'confirmed', to: 'completed' },
+    ...['awaiting_payment', 'pending_confirmation', 'confirmed'].flatMap(from =>
+      ['refund_pending', 'canceled', 'closed'].map(to => ({ from, to, action: 'CancelFliggyHotelBooking' }))),
+    ...['canceled', 'closed', 'refund_rejected'].map(to => ({ from: 'refund_pending', to })),
+  ],
+};
+
+objectByName('FliggyFlightBookingIssuanceStateLog').machinery = {
+  states: [
+    { name: 'unpaid' },
+    { name: 'payment_unverified' },
+    { name: 'awaiting_issuance' },
+    { name: 'issued', terminal: true },
+    { name: 'closed', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'unpaid', action: 'CreateFliggyFlightBooking' },
+    { from: 'unpaid', to: 'closed', action: 'CloseFliggyFlightBooking' },
+    { from: 'unpaid', to: 'payment_unverified', action: 'PayFliggyFlightBooking' },
+    { from: 'unpaid', to: 'awaiting_issuance', action: 'PayFliggyFlightBooking' },
+    { from: 'unpaid', to: 'issued', action: 'PayFliggyFlightBooking' },
+    { from: 'payment_unverified', to: 'awaiting_issuance' },
+    { from: 'payment_unverified', to: 'issued' },
+    { from: 'payment_unverified', to: 'closed' },
+    { from: 'awaiting_issuance', to: 'issued' },
+  ],
+};
+
+// Palantir semantic primitives: SharedProperties, ValueTypes, StructTypes — applied AFTER ALL domains & ProcessLogs are composed.
+businessDefinition.sharedProperties = [
+  { apiName: 'BusinessName', description: 'Human-readable business name', schema: { type: 'string' }, required: false },
+  { apiName: 'ObservedAt', description: 'ISO-8601 instant when the source or PA observed this fact', schema: { type: 'string', format: 'date-time' }, required: false },
+  { apiName: 'ExpiresAt', description: 'ISO-8601 instant after which this observation or offer requires refresh', schema: { type: 'string', format: 'date-time' }, required: false },
+  { apiName: 'SourceProvider', description: 'Upstream supplier or provider name', schema: { type: 'string' }, required: false },
+  { apiName: 'SourceEvidence', description: 'Provenance classification of the recorded fact or receipt', schema: { type: 'string' }, required: false },
+  { apiName: 'LifecycleState', description: 'Current business lifecycle state governed by Actions and Machinery', schema: { type: 'string' }, required: false },
+];
+
+businessDefinition.valueTypes = [
+  { apiName: 'Timestamp', version: '1', description: 'An ISO-8601 date-time instant', schema: { type: 'string', format: 'date-time' } },
+  taskLocationValueType,
+  { apiName: 'Sha256Digest', version: '1', description: 'Lowercase hexadecimal SHA-256 content or identity digest', schema: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
+  { apiName: 'CurrencyCode', version: '1', description: 'ISO-4217 uppercase 3-letter currency code', schema: { type: 'string', pattern: '^[A-Z]{3}$' } },
+  { apiName: 'IsoDate', version: '1', description: 'ISO-8601 calendar date (YYYY-MM-DD)', schema: { type: 'string', format: 'date' } },
+  { apiName: 'LocalTime', version: '1', description: '24-hour wall-clock local time (HH:MM)', schema: { type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' } },
+  { apiName: 'EvidenceKind', version: '1', description: 'Canonical provenance/evidence kind across EIGOS observations', schema: { type: 'string', enum: [...canonicalEvidenceValues] } },
+];
+
+const coordinatesFields = placeType.properties.coordinates!.schema.properties as Record<string, Record<string, unknown>>;
+businessDefinition.structTypes = [
+  {
+    apiName: 'Coordinates',
+    description: 'Geographic coordinates (`lat`, `lng`) paired with an explicit coordinate-system declaration on the object',
+    fields: coordinatesFields,
+    required: ['lat', 'lng'],
+  },
+  {
+    apiName: 'GeoPoint',
+    description: 'Geographic coordinates (`lat`, `lng`) with an inline coordinate reference system',
+    fields: {
+      ...coordinatesFields,
+      coordinateSystem: { type: 'string', enum: ['wgs84', 'gcj02'] },
+    },
+    required: ['lat', 'lng', 'coordinateSystem'],
+  },
+  {
+    apiName: 'Money',
+    description: 'Exact monetary amount in minor currency units paired with an ISO-4217 currency code',
+    fields: {
+      amountMinor: { type: 'integer', minimum: 0 },
+      currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+    },
+    required: ['amountMinor', 'currency'],
+  },
+];
+
+const canonicalEvidenceSet = new Set<string>(canonicalEvidenceValues);
+const isNonNullStringSchema = (schema: Record<string, unknown>): boolean =>
+  schema.type === 'string' && !Array.isArray(schema.anyOf) && !Array.isArray(schema.oneOf);
+const isCanonicalEvidenceSchema = (schema: Record<string, unknown>): boolean => {
+  if (!isNonNullStringSchema(schema)) return false;
+  if (typeof schema.const === 'string') return canonicalEvidenceSet.has(schema.const);
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return schema.enum.every(value => typeof value === 'string' && canonicalEvidenceSet.has(value));
+  }
+  return false;
+};
+const structMatchKeys = (schema: Record<string, unknown>, expectedKeys: readonly string[]): boolean => {
+  if (schema.type !== 'object' || !schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties)) {
+    return false;
+  }
+  const keys = Object.keys(schema.properties).sort();
+  return keys.length === expectedKeys.length && expectedKeys.every((key, index) => keys[index] === key);
+};
+
+const hiddenProvenanceProperties = new Set<string>([
+  'bindingId',
+  'connectionRef',
+  'sourceTaskId',
+  'inputDigest',
+  'contentDigest',
+  'proofDigest',
+  'quoteDigest',
+  'couponDigest',
+  'approvalDigest',
+  'profileDigest',
+  'addressDigest',
+  'authority',
+]);
+
+for (const type of [...businessDefinition.objectTypes, ...businessDefinition.interfaceTypes]) {
+  type.properties = Object.fromEntries(Object.entries(type.properties).map(([propName, rawProperty]) => {
+    const property = structuredClone(rawProperty);
+    const schema = property.schema;
+    if (hiddenProvenanceProperties.has(propName)) {
+      property.renderHints = { ...property.renderHints, visibility: 'hidden' };
+    }
+    if (isNonNullStringSchema(schema)) {
+      if (!property.sharedProperty) {
+        if (propName === 'name') property.sharedProperty = 'BusinessName';
+        else if (propName === 'observedAt' && schema.format === 'date-time') property.sharedProperty = 'ObservedAt';
+        else if (propName === 'expiresAt' && schema.format === 'date-time') property.sharedProperty = 'ExpiresAt';
+        else if (propName === 'provider') property.sharedProperty = 'SourceProvider';
+        else if (propName === 'evidence') property.sharedProperty = 'SourceEvidence';
+        else if (propName === 'state') property.sharedProperty = 'LifecycleState';
+      }
+      if (!property.valueType) {
+        if (schema.format === 'date-time') property.valueType = { name: 'Timestamp', version: '1' };
+        else if (schema.format === 'date') property.valueType = { name: 'IsoDate', version: '1' };
+        else if (schema.pattern === '^[a-f0-9]{64}$') property.valueType = { name: 'Sha256Digest', version: '1' };
+        else if (schema.pattern === '^([01]\\d|2[0-3]):[0-5]\\d$') property.valueType = { name: 'LocalTime', version: '1' };
+        else if (
+          propName === 'currency' &&
+          (schema.pattern === '^[A-Z]{3}$' || (typeof schema.const === 'string' && /^[A-Z]{3}$/.test(schema.const)))
+        ) {
+          property.valueType = { name: 'CurrencyCode', version: '1' };
+        } else if (propName === 'evidence' && isCanonicalEvidenceSchema(schema)) {
+          property.valueType = { name: 'EvidenceKind', version: '1' };
+        }
+      }
+    } else if (!property.struct && schema.type === 'object') {
+      if (structMatchKeys(schema, ['lat', 'lng'])) {
+        property.struct = { type: 'Coordinates' };
+      } else if (structMatchKeys(schema, ['coordinateSystem', 'lat', 'lng'])) {
+        property.struct = { type: 'GeoPoint' };
+      } else if (
+        structMatchKeys(schema, ['amountMinor', 'currency']) &&
+        (schema.properties as Record<string, { type?: unknown }>).amountMinor?.type === 'integer'
+      ) {
+        property.struct = { type: 'Money' };
+      }
+    }
+    return [propName, property];
+  }));
+}
+
+// TypeGroups covering 100% of business ObjectTypes (assigned AFTER all domains are composed).
+businessDefinition.typeGroups = [
+  {
+    apiName: 'Travel',
+    displayName: '出行',
+    description: 'Places, routes, immediate bookings, confirmations and source-backed price estimates',
+    objectTypes: [...ride.objectTypes.map(type => type.apiName), petRideType, immediateRideType, 'ActionConfirmation'],
+  },
+  structuredClone(amapTypeGroup),
+  {
+    apiName: 'Scheduling',
+    displayName: '排程',
+    description: 'Resources, calendar availability and schedule plans',
+    objectTypes: scheduling.objectTypes.map(type => type.apiName),
+  },
+  {
+    apiName: 'Services',
+    displayName: '服务',
+    description: 'Provider-neutral service offerings, bookings and restaurant reservations',
+    objectTypes: [
+      ...services.objectTypes,
+      ...luckin.objectTypes,
+      ...mcdonalds.objectTypes,
+      ...fliggy.objectTypes,
+      ...marketplace.objectTypes,
+      ...travelHandoffDefinition.objectTypes,
+      ...fliggyHotelDefinition.objectTypes,
+      ...fliggyFlightBookingDefinition.objectTypes,
+      ...diningReservations.objectTypes,
+      ...restaurantServices.objectTypes,
+      ...tableCheckReservations.objectTypes,
+      ...merchantAgentDefinition.objectTypes,
+    ].map(type => type.apiName),
+  },
+  {
+    apiName: 'PersonalPlaces',
+    displayName: '个人地点',
+    description: 'Owner-confirmed locations',
+    objectTypes: [personalPlaceType, personalPlaceVersionType, 'ProviderDeliveryAddress'],
+  },
+  {
+    apiName: 'LocalDelivery',
+    displayName: '即时配送',
+    description: 'Account-scoped local delivery search, cart, checkout and order lifecycle',
+    objectTypes: [localDeliverySearchType, localDeliveryCartChangeType, localDeliveryCheckoutType, localDeliveryOrderType],
+  },
+  {
+    apiName: 'TimedTravel',
+    displayName: '定时出行',
+    description: 'Authorized event trips, itinerary continuity, dependency reviews and active travel watches',
+    objectTypes: [
+      ...travel.objectTypes,
+      ...journey.objectTypes,
+      ...flight.objectTypes,
+      ...itineraryDefinition.objectTypes,
+      ...tripHotelDependencyDefinition.objectTypes,
+      ...rideWatchDefinition.objectTypes,
+    ].map(type => type.apiName),
+  },
+  {
+    apiName: 'Decisions',
+    displayName: '决策复盘',
+    description: 'Recorded scenario decisions and independent post-outcome observations',
+    objectTypes: [
+      ...hotelTransferDefinition.objectTypes,
+      ...itineraryDecisionDefinition.objectTypes,
+      ...eventTripDecisionDefinition.objectTypes,
+    ].map(type => type.apiName),
+  },
+  {
+    apiName: 'InboundListeners',
+    displayName: '入站事件监听',
+    description: 'Normalized provider webhook and callback events ingested through Inbound Listeners',
+    objectTypes: listenerDefinition.objectTypes.map(type => type.apiName),
+  },
+  {
+    apiName: 'Payments',
+    displayName: '付款',
+    description: 'Merchant order handoff and independently read payment status',
+    objectTypes: payments.objectTypes.map(type => type.apiName),
+  },
+  {
+    apiName: 'Models',
+    displayName: '三维模型',
+    description: 'Model assets and annotations',
+    objectTypes: applications.objectTypes.map(type => type.apiName),
+  },
+  {
+    apiName: 'Documents',
+    displayName: '业务文档',
+    description: 'Versioned documents linked to business objects',
+    objectTypes: documents.objectTypes.map(type => type.apiName),
+  },
+  {
+    apiName: 'Scenarios',
+    displayName: '方案',
+    description: 'Persisted scenario metadata',
+    objectTypes: ['OntologyScenario'],
+  },
+];
+
+for (const group of businessDefinition.typeGroups) {
+  for (const name of group.objectTypes) {
+    const type = objectByName(name);
+    type.groups = [...new Set([...(type.groups ?? []), group.apiName])];
+    type.status = 'active';
+  }
+}
+for (const type of businessDefinition.objectTypes) {
+  if (!type.status && type.typeClasses?.some(tag => tag.kind === 'machinery-log')) {
+    type.status = 'active';
+  }
+}
+
+const diningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'Dining')!;
+diningProfile.actions = [
+  ...(diningProfile.actions ?? []),
+  'FindRestaurants',
+  'ReviewRestaurantVisit',
+  'PrepareTableCheckReservation',
+  'ConfirmTableCheckReservation',
+  'ReconcileTableCheckReservation',
+  'CancelTableCheckReservation',
+];
+diningProfile.functions = [
+  ...(diningProfile.functions ?? []),
+  'readRestaurantSearch',
+  'readRestaurantVisit',
+  'readTableCheckReservation',
+];
+diningProfile.instructions = [
+  ...(diningProfile.instructions ?? []),
+  {
+    action: 'FindRestaurants',
+    function: 'readRestaurantSearch',
+    text: 'Choose an exact venue from an authorized source. Keep distinct branch identities across suppliers. For Resy, specify the source explicitly and request the original PA’s official connector. For enterprise Meituan, supply a verified GCJ-02 point.',
+  },
+  {
+    action: 'ReviewRestaurantVisit',
+    function: 'readRestaurantVisit',
+    text: 'Review current options for the exact date and party size. A link or booking-support flag is a handoff, never an available slot, held table or confirmed reservation.',
+  },
+  {
+    action: 'ConfirmTableCheckReservation',
+    function: 'readTableCheckReservation',
+    text: 'Show exact offered terms and obtain the user’s approval on the original task. Read back the original reservation. If the supplier outcome is unknown, use reconciliation without resubmission.',
+  },
+];
