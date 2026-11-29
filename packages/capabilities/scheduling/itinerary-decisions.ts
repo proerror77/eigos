@@ -88,8 +88,9 @@ export function itineraryDecisionFunctions(db?: Database): ReadonlyMap<string, F
         const parsed = matchInputSchema.parse(raw);
         const { review } = parsed;
         const links = review.links;
-        // Keep the existing HotelTransferDecision sandbox pilot distinct when a RollingGoHotelOfferPlan is attached.
-        if (links.some(link => !link.removed && link.type === 'RollingGoHotelOfferPlan')) {
+        // Keep the HotelTransferDecision sandbox pilot distinct when any HotelOffer is attached to the SchedulePlan.
+        if (links.some(link => !link.removed && link.to.type === 'SchedulePlan'
+          && objects.model.implements(link.from.type, 'HotelOffer'))) {
           return { matched: false };
         }
         const activityChange = review.objects.find(
