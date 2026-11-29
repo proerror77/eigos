@@ -19,6 +19,7 @@ import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
 import { flightDefinition as flight, flightWatchState, flightWatchType } from '../../ontology/flight.js';
 import { mapFunctions } from '../../ontology/maps.js';
+import { weatherFunctions } from '../../ontology/weather.js';
 import { locationFunctions, taskLocationValueType } from '../../ontology/location.js';
 import { luckinDefinition as luckin, pickupOrderType, pickupState, pickupStatusTransitions } from '../../ontology/luckin.js';
 import {
@@ -165,6 +166,7 @@ const standaloneFunctionsSlice: OntologySlice = {
     ...deliveryFunctions,
     ...locationFunctions,
     ...mapFunctions,
+    ...weatherFunctions,
     { ...localEmbeddingDefinition, dependencies: {} },
     diningActivityFunction,
     ...diningResearchFunctions,
@@ -200,7 +202,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '58',
+    version: '59',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
