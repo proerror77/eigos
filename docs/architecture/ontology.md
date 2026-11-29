@@ -11,7 +11,7 @@
 | Interface | 属性、关系约束、Action 参数约束及具体类型的映射 | 对象集查询、关系导航、`resolveAction` |
 | Link Type | 两侧对象、两侧名称、基数 | PostgreSQL 关系表及 `Objects.follow` |
 | Action Type | 参数、对象参数类型、提交条件、对象与关系编辑规则 | `Actions.apply` 的单次事务 |
-| Function | 参数、返回值、依赖及可选版本 | 已发布实现绑定与 `Functions.invoke` |
+| Function | 参数、返回值、依赖及可选版本；组件函数另声明组件的 SHA-256 和上限 | 已发布实现绑定与 `Functions.invoke`；组件函数由 [函数宿主](../guides/function-host.md) 执行 |
 | Shared Property / Value Type / Struct | 具名共享属性、固定版本的值约束、字段结构 | 定义编译、来源及 Action 输入校验 |
 | Type Group / Metadata | 资源分组、生命周期、显示格式与提示 | 定义发现与对象视图 |
 
@@ -33,7 +33,7 @@ Interface 通过实现映射引用具体 Object Type 的属性、关系与 Actio
 2. **来源裁决。** 关键字段声明允许的来源和证据。按 Foundry 多来源对象的映射方式，除共同主键外，每个由来源填充的字段映射到一个正式来源输出。多方回报涉及同一字段时，在来源投影前裁决，或由已发布的 Function-backed Action 在提交前裁决。先核验来源资格和证据，再对合格输入应用业务优先级或时间规则。提交权限单独检查。酒店订单的取消状态由可核验的供应商证据确认。PA 提交的用户意图和回报保留为独立记录，转交的回执按其可验证出处判断。[多来源对象](https://www.palantir.com/docs/foundry/object-permissioning/multi-datasource-objects) · [编辑冲突策略](https://www.palantir.com/docs/foundry/object-edits/how-edits-applied) · [Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
 3. **Schema 治理。** 评估对象身份、字段裁决、状态含义及下游触发条件的变更对现有 PA、应用和自动化的影响。会破坏消费者契约的发布须记录受影响范围、兼容窗口或迁移方案，并在切换前验证。分支和管理 CLI 对此类发布执行同一要求。保留任务版本锁定、候选投影校验和原子切换，向后兼容的改动可走轻量审核。[分支与资源保护](https://www.palantir.com/docs/foundry/ontologies/branching-ontology) · [Schema 迁移](https://www.palantir.com/docs/foundry/object-edits/schema-migrations)
 4. **状态与时间。** 按 Machinery 模型，业务对象保存当前状态，关联的 ProcessLog 记录已提交的前后状态及转换时间。对需要历史验收的关键状态，EIGOS 扩展记录业务生效时间、来源观察时间和系统记录时间。生效时间缺失时保留未知。查询应能区分指定时点 EIGOS 当时知道的状态，以及根据当前证据判断该时点成立的状态。迟到的旧观察保留在证据历史中，经核验的更正可修订历史判断并保留获知时间。当前状态仍按已发布的证据及转换规则更新。[Machinery 日志对象](https://www.palantir.com/docs/foundry/machinery/connect-data) · [EIGOS 过程日志](../guides/process-history.md#日志来源与因果)
-5. **变化传播。** 在发布定义与自动化规则中声明消费哪些已提交的对象和关系变化，以及什么条件触发处理。状态转换复用现有 Indexer 和 ProcessLog。沿用 Automate 的至少一次执行语义，按稳定变化标识保证业务效果幂等。按持久游标恢复、重放及处理结果未知的外部副作用是 EIGOS 的验收要求。外部副作用复用 Action 的幂等提交与原操作读回。收到回执或观察后，仅当产生符合规则的正式变化才触发处理。[Automate 对象集条件](https://www.palantir.com/docs/foundry/automate/condition-objects) · [执行保证](https://www.palantir.com/docs/foundry/automate/effect-settings#execution-guarantees) · [EIGOS 过程规则](../guides/automation.md#过程规则)
+5. **变化传播。** 在发布定义与自动化规则中声明消费哪些已提交的对象和关系变化，以及什么条件触发处理。状态转换复用现有 Indexer 和 ProcessLog。同一 owner 的已提交变化按提交顺序编号，消费者按这个顺序读取，不取编辑锁，也不会越过稍后才提交的较早写入。关系增删与对象编辑在同一事务内写入关系历史。每条自动化规则是独立的消费者，保存自己的提交位置，按批读取。对象集规则只重新判定发生变化的对象；条件经过关系或派生属性时，只在依赖范围内有变化时重读集合，没有相关变化的扫描只读提交日志。Automate 不承诺事件顺序，EIGOS 的提交顺序比它更严格。沿用 Automate 的至少一次执行语义，按稳定变化标识保证业务效果幂等。按持久游标恢复、重放及处理结果未知的外部副作用是 EIGOS 的验收要求。外部副作用复用 Action 的幂等提交与原操作读回。收到回执或观察后，仅当产生符合规则的正式变化才触发处理。[Automate 对象集条件](https://www.palantir.com/docs/foundry/automate/condition-objects) · [执行保证](https://www.palantir.com/docs/foundry/automate/effect-settings#execution-guarantees) · [EIGOS 过程规则](../guides/automation.md#过程规则)
 
 飞猪酒店订单可作为隔离验收用例。下单回执、供应商回读和 PA 回报引用同一个订单，供应商证据确认取消并保留各时间，迟到的旧确认回报进入历史且当前状态保持已取消。重复投递并从持久游标恢复后，下游对同一次取消只产生一次业务效果。按同一发布版本验收身份绑定、状态回看和实际消费结果。工程验收使用 `synthetic` 数据，生产消费和供应商履约分别验收。
 
@@ -85,6 +85,8 @@ flowchart TD
 
 这些职责对应 Foundry 的 Metadata、Object databases、Object Set Service、Actions、Object Data Funnel 和 Functions。这里采用单个 PostgreSQL 存储服务，定义解析与来源连接器通过进程内模块实现。[官方运行架构](https://www.palantir.com/docs/foundry/object-backend/overview)
 
+查询执行按路线 C 演进：PostgreSQL 保留权威状态，Funnel 从提交日志维护查询结构，自有的 DataFusion 查询服务执行 Ontology 专用规划生成的计划，现有路径作为参考实现和回退。分工、计划映射、读取版本和分阶段验收见 [查询内核](query-kernel.md)。Functions、Scenarios 和 Machinery 与 Palantir 的对标计划见 [对标计划](palantir-parity.md)。
+
 ## 滴滴业务链
 
 ```mermaid
@@ -93,6 +95,11 @@ flowchart LR
     Route[Route / RideEstimatable] -->|origin / destination| Place
     Decision[RideInquiry.estimate / EstimateRide Action] --> Request[RideRequest]
     Request -->|route| Route
+    ImmediateRide[DidiImmediateRide] -->|route| Route
+    ImmediateRide -->|order| Order[DidiRideOrder]
+    Route -->|originPersonalPlace / destinationPersonalPlace| PlaceVersion[PersonalPlaceVersion]
+    PersonalPlace[PersonalPlace] -->|currentVersion| PlaceVersion
+    PersonalPlace -->|versions| PlaceVersion
     Estimate[RideEstimate / PriceEstimate] -->|request| Request
     Estimate -->|source| Receipt[SourceReceipt]
     Place -->|sources| Receipt
@@ -113,7 +120,9 @@ flowchart LR
 
 Agent 可在一次 `complete_with_action` 调用中选择 Interface Action 与结果 Function，并指定把 Action 返回的对象引用绑定到哪个函数参数。运行层执行 Action 后调用 `readRideEstimates`，后者按 `PriceEstimate` 和 source Links 检查当前来源、有效期和报价，再直接返回真实结果。验收在读取时重新执行，重复 Action 不会使旧的验收标志跳过检查。Agent 不需要在来源读取、对象创建或验收之间继续往返。
 
-外部 MCP 也发布 `complete_with_action`。调用者提供 `requestId`、Interface Action 和结果 Function 的参数绑定。Gateway 和 Worker 共用 Action Engine，Gateway 按调用者身份检查 Ontology 读写权限，并在输出前复核数据权限。使用相同请求 ID 重试时复用已提交的 Action，重新读取并核验结果。需要补充信息的请求可通过下述 Worker 任务流程处理。这里沿用 [Interface Action](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)、[Function-backed Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) 和 [Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) 的约束。组合响应由 EIGOS MCP 提供，Action 提交和结果读取各自保留原有权限及事务边界。
+外部 MCP 也发布 `complete_with_action`。调用者提供 `requestId`、Interface Action 和结果 Function 的参数绑定。Gateway 和 Worker 共用 Action Engine。通用组合需要 Ontology 读写 scopes。只有任务 scopes 的 PA 可直接调用限定的 `RideInquiry.estimate` 与 `readRideEstimates` 组合，仍须具备原有 Action、Function 和来源授权。Gateway 在输出前复核数据权限。使用相同请求 ID 重试时复用已提交的 Action，重新读取并核验结果。需要补充信息的请求可通过下述 Worker 任务流程处理。这里沿用 [Interface Action](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)、[Function-backed Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) 和 [Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) 的约束。组合响应由 EIGOS MCP 提供，Action 提交和结果读取各自保留原有权限及事务边界。
+
+MCP 的 `execute_ontology_action` 允许在同一 Eigos 发布版本中组合查询并暂存一个 Action 选择。脚本成功后，Gateway 使用现有 Action 验证和任务提交逻辑，向调用者返回原任务 ID。Worker 通过原 Action Engine 执行、审批、续接及读回。授权使用调用者的 Ontology 读写与任务 scopes，Task 入口保持原有幂等和结果访问校验。[Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
 
 如果 Action 在准备阶段返回地点候选，Action Engine 保存已选 Action、参数、结果 Function 和来源回执，绑定原任务、发布版本和请求 ID。Machinery 通过 `ActionConfirmation.state` 及 `stateLogs` 显示等待、确认、完成或终止。确认由原任务入口接受，只接受对应侧候选内的 ObjectRef。Worker 唤醒原执行后直接进入 Action Engine，沿用原请求 ID、租约、权限检查和提交事务。仍属当前来源绑定且新鲜的地点回执可以复用；变旧或变化的那一侧重新读取。唯一匹配的询价直接完成，无需确认过程对象。
 
@@ -122,6 +131,8 @@ Agent 可在一次 `complete_with_action` 调用中选择 Interface Action 与�
 如果正确地点不在原候选里，原任务调用者可用 `amend_task_place`（HTTP `POST /tasks/:id/place-amendment`）提交 `{side,address,name?,keep?}`。有多个候选的一端若保持不变，用 `keep` 指定当前候选中的 ObjectRef。Action Engine 把地址作为原调用的续接输入，验证现有授权和供应商回执，仅重新查被修正或回执过期的地点。地址和可选楼名必须能唯一对应本次来源结果，才继续询价。仍有歧义时保持原请求 ID 并再次等待确认。这里沿用 [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria) 和 Machinery 的状态模型，未增加新执行器。
 
 需要补城市或有地标线索时，Worker 可从同一 `RideRequest` 发现 `RideInquiryWithPlaceClues.estimate`。它复用现有准备、执行和报价核验，保留原 `RideInquiry` 的必填参数契约供旧客户端与历史 Workflow 使用。缺城市时在任何供应商调用前持久化原 Action；调用者通过 `supply_task_input`（HTTP `POST /tasks/:id/input`）只填充请求的城市。不接受用这条入口更改已完整的请求。
+
+常用地点通过 `RideInquiryWithPlaceClues.estimateWithEndpoints` 或 `ImmediateRideBooking.bookWithEndpoints` 传入，Action 按记录版本校验 owner 确认过的地址，并在滴滴来源中解析为实际 POI。路线保留实际 POI Link 和不可变的常用地点版本 Link。由常用地点解析的 POI 采用独立的来源对象身份，并保留机密分级。PA 共享的当前定位沿用原任务的位置请求和坐标核验。即时叫车沿 `DidiImmediateRide.route` 保留路线，沿 `DidiImmediateRide.order` 回查原单。[Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints) · [Link Types](https://www.palantir.com/docs/foundry/object-link-types/create-link-type) · [叫车与跟单](../guides/didi-ride-followup.md)
 
 地标可在首次调用时作为独立参数提供，也可用 `amend_task_place` 给原任务补 `landmark`。Action 从同一绑定获取地标与地点的回执，当地标唯一、地点名称匹配或是明确简称、同城市且位于地标 800 米范围内时筛出推荐地点。依靠地标解析的简称即使只剩一个候选，也返回正式名称和地址，收到当前候选的明确选择后才询价。当候选商铺的名字带有同一门牌下已独立返回的场馆全名时，简称匹配保留场馆。不会在多个合格场馆中按距离强选，也不会写入历史别名。既有权限、原任务身份、Machinery 状态和报价来源核验继续适用。[状态和 Action 的对应关系](https://www.palantir.com/docs/foundry/machinery/core-concepts)
 
@@ -146,15 +157,19 @@ Machinery 使用已发布对象的枚举状态和原有编辑历史；Action Eng
 
 请求、任务调度和技术调用分别保存在专用运行表。地点和路线具有业务身份，费用估计是一次来源观察，来源凭据保存在运行配置中。标准化过程保留供应商坐标系声明及价格范围。[结构指导](https://www.palantir.com/docs/foundry/ontology/ontology-structural-guidance)
 
+## 餐厅搜索与订座
+
+`RestaurantDiscovery.search` 保存各来源的结果，并用 Link 连接返回的门店。每个门店保留供应商身份。 `RestaurantVisitReview.review` 连接被选门店与该日期和人数的观察，包括真实空位、官方预订交接或来源不可用。 `RestaurantReservationOffer.prepare` 连接 TableCheck 原门店、当次观察和待批准的订座条款，确认、取消和对账通过 `NetTableReservation` 调用。详见[餐厅服务指南](../guides/restaurant-services.md)。 [Interface 实现](https://www.palantir.com/docs/foundry/interfaces/implement-interface) · [Link Types](https://www.palantir.com/docs/foundry/object-link-types/link-types-overview) · [Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
+
 ## 网页订位试点
 
 `readDiningWebAvailability` 接收餐厅、城市、当地日期和人数。从指定餐厅官网跟随订位链接，核对 SevenRooms 页面上的门店、日期和人数，从页面主结果区提取可选时段。连接配置只保存官网起点。浏览器使用独立会话，只向官网和订位页面发出读取请求。
 
 配置通过 `EIGOS_DINING_WEB_CONNECTION_FILE` 加载，由执行进程读取权限为 `0600` 的独立 JSON 文件。文件字段为 `owner`、`restaurant`、`city`、`timeZone` 和 `officialPage`。运行网页能力与订位回归测试需要 Google Chrome。隔离测试可额外配置 `sandboxOrigin`，值为带显式端口的 `http://127.0.0.1` 商家测试服务。
 
-`PrepareDiningTestReservation`、`SubmitDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`。测试商家收到提交前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
+`PrepareDiningTestReservation`、`SubmitDiningTestReservation`、`CancelDiningTestReservation` 和 `RefreshDiningTestReservation` 通过 Action 记录同一 `DiningReservation`，并可选通过 `DiningReservationVenue` / `DiningReservationVisit` Link 关联原 `RestaurantSourceVenue` 和 `RestaurantVisitOption`。测试商家收到提交或取消前，`ExternalOperations` 先保存操作标识。回执丢失时，按该标识查商家原单，核对请求条件和商家单号后写回 `receipts`。结果暂时不可见或不匹配时，保留 `unknown`，后续操作继续查询同一标识。网页提交受限于已配置的本机测试商家，回执标为 `synthetic`。 [Palantir Function-backed Actions](https://www.palantir.com/docs/foundry/action-types/function-actions-overview) · [外部写回](https://www.palantir.com/docs/foundry/action-types/webhooks) · [Machinery 状态](https://www.palantir.com/docs/foundry/machinery/core-concepts)
 
-`DiningReservation` 还没有实现网络契约的 `TableReservation`。还差的四处见 [网络契约草案](network-contract.md#订位试点的差距)。
+`DiningReservation` 已正式实现网络契约 `NetTableReservation`（与 `TableCheckReservation` 共用 `confirm`、`cancel`、`reconcile` 约束，并定义 `DiningReservationStateLog` 的 Machinery 迁移）。详见 [网络契约草案](network-contract.md#订位试点的对齐)。
 
 ### 微信小程序订位
 
@@ -171,6 +186,8 @@ Machinery 使用已发布对象的枚举状态和原有编辑历史；Action Eng
 Gateway 校验 JWT 的签名、issuer、audience、有效期和 scopes。对象、关系、任务及 Action 记录都按当前 owner 查询。来源绑定限定 owner，并在调用与入库时检查是否仍有效。
 
 Action 的对象和关系编辑与操作记录共用事务。相同 requestId 的重复请求返回原结果，参数冲突会被拒绝。数据库约束执行关系基数，失败事务回滚编辑。Provider 请求在数据库事务外进行，返回结果通过来源映射提交。[Action 语义](https://www.palantir.com/docs/foundry/action-types/overview)
+
+同一 owner 的正式 Action 提交共享该 owner 的编辑锁，并只锁自己涉及的对象：读取对象或它的关系前取该对象的共享锁，写入对象、增删关系前取相关对象（关系两端）的排他锁，锁一直持有到提交结束。编辑不同对象的提交因此并行进行，不依赖数据库的谓词锁。同一对象的并发修改仍按 revision 检查，后提交的一方得到修订冲突。只沿单个源对象的关系读取（例如关联派生属性）先锁源对象，再锁该关系的全部目标，读到的集合和目标属性在提交前都不会变。引擎无法用对象锁界定冲突范围的操作会让提交整体改用排他编辑锁重跑一次，包括其他集合查询（例如两个提交都先确认同一时段空闲）、过程日志读取、来源入库中的删除、不经对象层直接读写 Ontology 数据表的语句，以及需要超过 128 个对象锁的提交。对象锁与其他会话共用 PostgreSQL 的锁表，这个上限防止大提交把锁表占满。提交代码捕获了这一信号时同样重跑。死锁也会重跑。重跑会重新检查提交条件并执行暂存的编辑。排他锁与共享锁互斥，两类提交合起来仍可串行化。外部调用不在提交事务内，所以重跑不会重复供应商请求。Scenario 编辑与合并、批量 Action、记录决策证据的读取和 Indexer 应用来源事务仍取排他编辑锁。过程规则扫描不取编辑锁。每个写入历史的提交在 COMMIT 时进入一个很短的 owner 级临界区，领取提交序号，提交可见后才离开，所以看到某个序号就说明更小的序号都已可见。扫描按提交序号读取，既不阻塞提交，也不会越过尚未提交的较早日志。发布切换仍由发布锁和候选投影指纹保护。提交等编辑锁超过事务的 2 秒 `lock_timeout` 时，会退避后在调用方的截止时间内重跑，最长 30 秒，不再直接失败；每次退避都会释放数据库连接。Palantir 默认的快照隔离只把双方都写入的对象算作冲突，并自动重试没有外部调用的 Action。EIGOS 的对象锁同样覆盖读取，比这一默认更严格。[Action 一致性保证](https://www.palantir.com/docs/foundry/action-types/consistency-guarantees)
 
 Worker 使用 PostgreSQL 通知唤醒，行锁领取单个任务，并在执行期间续租。取消或租约失效使后续提交失败。已完成的来源调用可以在原任务内复用，结果未知的原调用会保留失败状态。
 
@@ -189,7 +206,7 @@ Worker 使用 PostgreSQL 通知唤醒，行锁领取单个任务，并在执行�
 
 ## 发布与投影
 
-`PublishedOntology` 属于运行层，包含语义定义、发布引用、数据投影标识和实现绑定。语义定义类只解释 Schema。定义摘要可保持相同，而不同实现或数据投影产生不同发布引用。所有对象和关系查询按发布引用对应的投影执行。
+`PublishedOntology` 属于运行层，包含语义定义、发布引用、数据投影标识和实现绑定。语义定义类只解释 Schema。定义摘要可保持相同，而不同实现或数据投影产生不同发布引用。所有对象和关系查询按发布引用对应的投影执行。每个进程按发布引用编译并缓存一次定义；Scenario 视图和候选评估共用这份编译结果，只附加 Scenario 或评估上下文。
 
 候选投影在现有 PostgreSQL 表中准备，验证数据类型、主键、Link 端点与基数，以及 Function 参数/返回契约和来源处理器绑定。源数据保持对当前用户可见。激活时检查准备基线、数据指纹与实现摘要，短事务切换活动指针；业务写事务使用相容的共享锁保护当前发布，供应商请求不占用该锁。旧任务结束后再切换，旧投影不接受写入。该方式对应 live/replacement pipeline 的职责，未增加数据库或复制 Foundry 的分布式服务。[Funnel 发布机制](https://www.palantir.com/docs/foundry/object-indexing/funnel-batch-pipelines/)
 
@@ -244,7 +261,11 @@ Action 检查自身应用权限，以及实际访问的对象、关系和来源�
 
 ### 供应商订单的状态与后续执行
 
-酒店预订的 `state` 与机票订单的 `issuanceState` 是业务对象的可枚举属性。Machinery 从同一属性的正式编辑历史投影 ProcessLog。滴滴跟单则沿原订单的 `watches` 关系读取 `DidiRideWatch`。参考图列出预期路径；实际状态由原订单的供应商详情和可验证回执更新。历史订单缺少出票证据时，下一次有效回查才填入出票状态。[Machinery 过程与日志](https://www.palantir.com/docs/foundry/machinery/core-concepts) · [输入状态、输出状态与自动化](https://www.palantir.com/docs/foundry/machinery/draw-a-graph)
+餐饮订单（`LuckinPickupOrder`、`McDonaldsDeliveryOrder`）实现供应商中立的 `FoodServiceOrder` Interface，飞猪酒店与国内机票预订（`FliggyHotelBooking`、`FliggyFlightBooking`）实现 `TravelBooking` Interface，供查询与接口 Action 统一解析。[Interface 实现](https://www.palantir.com/docs/foundry/interfaces/implement-interface) · [Interface Action 约束](https://www.palantir.com/docs/foundry/interfaces/interface-action-type-constraints)
+
+来源绑定、任务追踪与摘要校验字段（`bindingId`、`connectionRef`、`sourceTaskId`、各类 digest、`authority`）保留在对象定义中用于来源授权与完整性核验，并通过 `renderHints.visibility = 'hidden'` 标记为默认隐藏，避免干扰常规业务视图。`ActionConfirmation` 作为 Machinery 过程对象保留，记录需要补充输入或用户确认的 Action 状态。[Object Type 属性](https://www.palantir.com/docs/foundry/object-link-types/create-object-type)
+
+酒店预订的 `state` 与机票订单的 `issuanceState` 是业务对象的可枚举属性。Machinery 从同一属性的正式编辑历史投影 ProcessLog。滴滴跟单则沿原订单的 `watches` 关系读取 `DidiRideWatch`。参考图列出预期路径；实际状态由原订单的供应商详情和可验证回执更新。历史订单缺少出票证据时，下一次有效回查才填入出票状态。对于严格单一起始状态、不可重入的业务操作（`SubmitLuckinPickup`、`SubmitMcDonaldsDelivery`、`AuthorizeEventTrip`、`ExecuteEventTrip`、`AuthorizeEventRegistration`、`ExecuteEventRegistration`），ProcessLog 在对应 transition 上声明 `execution.subject`，由运行时在 Action 预检与提交阶段执行声明式状态准入（幂等重放先返回原结果，不受拦截）。带外部副作用恢复、实时读回校验或目标状态幂等重入的 Action（TableCheck、MerchantAgentBooking、飞猪酒店与机票的 Create/Pay/Confirm/Cancel/Close）继续由 handler 结合 `external_operations` 记录守卫，不绑定纯状态 Machinery 准入，以免拦截合法的恢复与重放。[Machinery 过程与日志](https://www.palantir.com/docs/foundry/machinery/core-concepts) · [输入状态、输出状态与自动化](https://www.palantir.com/docs/foundry/machinery/draw-a-graph) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
 
 用户发起的取消和付款仍由 PA 确认原订单与金额。连接器在派发记录的事务内登记有截止时间的原单回查，由 Worker 执行已发布的刷新 Action。平台通过原任务身份和授权持续工作，Agent 可从对象和过程日志读取进度。用户配置的状态规则也可直接绑定单个 Action；需要多步执行时再引用已保存的 Workflow。规则、排程和直接请求最终都通过原 Action 执行入口。[Automate 条件与效果](https://www.palantir.com/docs/foundry/automate/overview) · [执行与验收边界](../guides/service-planning.md#订单后台观察)
 
@@ -258,7 +279,7 @@ PDF 和 SOP 的已提取文本按不可变文档版本与切片入库，随排�
 
 Machinery 过程日志以普通 Object Type 实现共同 `ProcessLog` Interface，通过已发布 Link 关联原业务对象。正式日志投影复用编辑历史；外部观察记录独立归档，用于分析；Action、请求、原任务与来源观察时间在原事务中关联。Scenario 拟议修改不进入正式历史，排程确认沿原合并 Action 记录内部状态。Agent 通过既有 Ontology MCP 发现和查询这些对象，简单任务保持直接执行。定义、权限、升级和验收边界见 [过程日志](../guides/process-history.md)。同一投影也提供 [Machinery 流程挖掘和瓶颈分析](../guides/machinery.md)，参考流程随发布定义审阅，Workbench 和 MCP 按当前权限读取分析结果。
 
-过程规则按正式历史游标拾取状态跃迁，沿用 Workflow 队列和 Action 权限处理即时事件与停留超时。自动化可先在 Scenario 中预演。流程筛选结果可转成评估集，选定的候选按当前证据复跑后进入 Scenario 审阅。[排程、预演与评估送审](../guides/operational-scenarios.md)Agent 评估通过相同 MCP 路径执行固定业务用例，按实际工具调用、状态和差量评分。 [自动化](../guides/automation.md) · [Agent 评估](../guides/agent-evaluations.md)
+对象集规则和过程规则都按 owner 提交顺序从各自的位置消费已提交变化。对象集规则增量维护匹配集合；过程规则拾取状态跃迁，沿用 Workflow 队列和 Action 权限处理即时事件与停留超时。自动化可先在 Scenario 中预演。流程筛选结果可转成评估集，选定的候选按当前证据复跑后进入 Scenario 审阅。[排程、预演与评估送审](../guides/operational-scenarios.md)Agent 评估通过相同 MCP 路径执行固定业务用例，按实际工具调用、状态和差量评分。 [自动化](../guides/automation.md) · [Agent 评估](../guides/agent-evaluations.md)
 
 执行追踪使用原任务和 Action 身份关联来源证据、模型授权、方案审阅、编辑历史、outbox 和实际供应商回执。读取追踪时复核权限，业务结果以各原始记录为准。 [EIGOS 执行追踪](../guides/execution-trace.md) · [Palantir 执行追踪](https://www.palantir.com/docs/foundry/aip-observability/trace-view)
 

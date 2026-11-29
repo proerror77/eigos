@@ -2,7 +2,7 @@
 
 本体负责服务身份、对象关系、业务条件和授权范围；Worker 负责持久化到时执行。活动报名、行程合并、叫车授权、订单创建和独立回查分别保留状态，不以“任务完成”代替供应商履约。
 
-餐厅搜索、门店详情和点评预订入口见[大众点评连接](dianping.md)。
+餐厅搜索、门店关联、查位和订座见[餐厅服务](restaurant-services.md)。大众点评单独连接见[大众点评连接](dianping.md)。
 
 淘宝、天猫与京东商品搜索和买家交接见[淘宝和京东购物](marketplace-shopping.md)。
 
@@ -232,7 +232,7 @@ Shopify [Global Catalog](https://shopify.dev/docs/agents/catalog/global-catalog)
 {
   "name": "Review trips after confirmed hotel cancellation",
   "enabled": true,
-  "process": { "type": "FliggyHotelBookingStateLog", "to": "cancelled" },
+  "process": { "type": "FliggyHotelBookingStateLog", "to": "canceled" },
   "effect": {
     "action": "ReviewTripHotelDependency",
     "input": {},
@@ -246,7 +246,7 @@ Shopify [Global Catalog](https://shopify.dev/docs/agents/catalog/global-catalog)
 }
 ```
 
-接送和行程都可沿 `hotelDependencyReviews` 读回处置。复核保留正式转换引用、原酒店订单、能定位的原车单以及需要重新授权的状态。已有车单只回查原单，仍待确认的原操作进入 `awaiting_original_order`。未发单时撤销旧的计划执行许可，并停止仍待执行的原排程。绑定核验后的新酒店订单后，`ReplanTripHotelDependency` 使用新查或仍有效的路线，重新校验并更新原接送的时段和活动。原 PA 使用 `AuthorizeEventTrip`，传入调整后接送的当前修订和许可。批准校验该修订对应的待审复核，并在同一事务中更新复核及建立新的内部排程。
+接送可沿 `EventTrip.hotelDependencyReviews`（原酒店订单沿 `FliggyHotelBooking.tripDependencyReviews`）读回处置；所属计划与原车单经由原 `trip` 的不可变关系 `plan`、`order` 导航，复核自身保留正式转换引用、历史原酒店订单关系以及需要重新授权的状态。已有车单只回查原单，仍待确认的原操作进入 `awaiting_original_order`。未发单时撤销旧的计划执行许可，并停止仍待执行的原排程。绑定核验后的新酒店订单后，`ReplanTripHotelDependency` 使用新查或仍有效的路线，重新校验并更新原接送的时段和活动。原 PA 使用 `AuthorizeEventTrip`，传入调整后接送的当前修订和许可。批准校验该修订对应的待审复核，并在同一事务中更新复核及建立新的内部排程。
 
 授权和 `ExecuteHotelDependentTrip` 提交供应商发单意图前都会重读已绑定酒店订单，所以前序取消已经提交、Indexer 暂未处理时，旧接送也会停止在供应商写入之前。若原供应商操作意图先提交，则保留其回执并回查原操作。初次启用前或消费后才补的关系，需要从对应转换前显式重放。过程规则、读取权限、来源连接和真实履约各自校验。
 

@@ -1,85 +1,144 @@
 import { z } from 'zod';
+import {
+  defineLink,
+  defineObject,
+  evidenceOf,
+  identityMap,
+  isoDate,
+  isoTimestamp,
+  jsonSchema,
+  positiveInt,
+  sha256Digest,
+  toFunctionName,
+  trimmedText,
+} from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
+import { continuousObservationInterfaceName, nullableTimestamp } from './watch-contract.js';
 
 export const itineraryType = 'ItineraryContinuity';
 export const itineraryCheckAction = 'CheckItineraryContinuity';
 export const itineraryInput = z.strictObject({ continuity: ref });
-const evidence = z.enum(['pa_reported', 'synthetic']);
+const evidence = evidenceOf(['pa_reported', 'synthetic']);
 const place = z.strictObject({ type: z.literal('Place'), id: ref.shape.id });
-const observationTime = { observedAt: time, validUntil: time };
+const observationTime = { observedAt: isoTimestamp, validUntil: isoTimestamp };
 export const flightItineraryObservation = z.strictObject({
-  ...observationTime, state: z.enum(['expected', 'cancelled']), arrival: time.nullable(), pickup: place,
+  ...observationTime,
+  state: z.enum(['expected', 'canceled']),
+  arrival: nullableTimestamp,
+  pickup: place,
 });
 export const hotelItineraryObservation = z.strictObject({
-  ...observationTime, state: z.enum(['available', 'cancelled']), latestArrival: time.nullable(), destination: place,
+  ...observationTime,
+  state: z.enum(['available', 'canceled']),
+  latestArrival: nullableTimestamp,
+  destination: place,
 });
 export const startItineraryInput = z.strictObject({
-  plan: ref, flight: ref, transfer: ref, hotel: ref, pickup: place, destination: place,
-  flightWatch: ref.optional(), flightBooking: ref.optional(), hotelBooking: ref.optional(), rideOrder: ref.optional(),
-  calendarJourney: z.strictObject({ journey: ref, revision: z.number().int().positive() }).optional(),
+  plan: ref,
+  flight: ref,
+  transfer: ref,
+  hotel: ref,
+  pickup: place,
+  destination: place,
+  flightWatch: ref.optional(),
+  flightBooking: ref.optional(),
+  hotelBooking: ref.optional(),
+  rideOrder: ref.optional(),
+  calendarJourney: z.strictObject({ journey: ref, revision: positiveInt }).optional(),
   airportExitMinutes: z.number().int().min(0).max(360),
-  latestHotelArrival: time, deadline: time, checkEveryMinutes: z.number().int().min(1).max(1440),
+  latestHotelArrival: isoTimestamp,
+  deadline: isoTimestamp,
+  checkEveryMinutes: z.number().int().min(1).max(1440),
 });
 export const reportItineraryInput = itineraryInput.extend({
-  evidence, flight: flightItineraryObservation.optional(), hotel: hotelItineraryObservation.optional(),
+  evidence,
+  flight: flightItineraryObservation.optional(),
+  hotel: hotelItineraryObservation.optional(),
 }).refine(input => input.flight || input.hotel, 'Provide at least one itinerary observation');
 export const itineraryFlightReport = flightItineraryObservation.extend({ evidence });
 export const itineraryHotelReport = hotelItineraryObservation.extend({ evidence });
-export const bindItinerarySourceInput = itineraryInput.extend({ source: ref, revision: z.number().int().positive() });
+export const bindItinerarySourceInput = itineraryInput.extend({ source: ref, revision: positiveInt });
 export const itineraryAutomation = z.strictObject({
-  ruleId: z.uuid(), ruleRevision: z.number().int().positive(), workflowId: z.uuid(),
+  ruleId: z.uuid(),
+  ruleRevision: positiveInt,
+  workflowId: z.uuid(),
 });
-export const itineraryRevisionInput = itineraryInput.extend({ revision: z.number().int().positive() });
+export const itineraryRevisionInput = itineraryInput.extend({ revision: positiveInt });
 export const applyItineraryProposalInput = itineraryRevisionInput.extend({
-  assessmentDigest: z.string().regex(/^[a-f0-9]{64}$/), confirmNoActiveRide: z.literal(true),
+  assessmentDigest: sha256Digest,
+  confirmNoActiveRide: z.literal(true),
 });
 export const itineraryProposalCriterion = 'itineraryTransferProposalIsCurrent';
 export const itineraryPlanEdit = z.strictObject({
-  assessmentDigest: z.string(), transfer: ref, revision: z.number().int().positive(), appliedAt: time,
-  pickup: place, destination: place,
+  assessmentDigest: z.string(),
+  transfer: ref,
+  revision: positiveInt,
+  appliedAt: isoTimestamp,
+  pickup: place,
+  destination: place,
 });
 export const itineraryRouteInput = itineraryInput.extend({ travel: ref });
+/** Non-link metadata captured when binding original itinerary sources (source relationships live on Links). */
 export const itinerarySources = z.strictObject({
-  flightWatch: ref.optional(), flightBooking: ref.optional(), hotelBooking: ref.optional(), rideOrder: ref.optional(), routeEstimate: ref.optional(),
-  originalHotelCheckIn: z.iso.date().optional(),
+  originalHotelCheckIn: isoDate.optional(),
 });
 export const acknowledgeItineraryInput = itineraryInput.extend({
-  assessmentDigest: z.string().regex(/^[a-f0-9]{64}$/), note: z.string().trim().min(1).max(1000), evidence,
+  assessmentDigest: sha256Digest,
+  note: trimmedText(1000),
+  evidence,
 });
 export const itineraryAssessment = z.strictObject({
-  digest: z.string(), pickupAt: time.nullable(), arrivalAt: time.nullable(),
-  pickup: place, destination: place, latestHotelArrival: time.nullable(), orderLinked: z.boolean(),
+  digest: z.string(),
+  pickupAt: nullableTimestamp,
+  arrivalAt: nullableTimestamp,
+  pickup: place,
+  destination: place,
+  latestHotelArrival: nullableTimestamp,
+  orderLinked: z.boolean(),
   flightEvidence: z.enum(['planned', 'pa_reported', 'synthetic', 'provider']),
   hotelEvidence: z.enum(['planned', 'pa_reported', 'synthetic', 'provider']),
-  issues: z.array(z.string()), rideOrderState: z.enum(['unrecorded', 'original_active', 'original_cancelled', 'unknown']),
+  issues: z.array(z.string()),
+  rideOrderState: z.enum(['unrecorded', 'original_active', 'original_canceled', 'unknown']),
   transferDisposition: z.enum(['keep', 'propose', 'review_original_order', 'verify_route', 'waiting']),
   hotelDisposition: z.enum(['keep', 'confirm_late_arrival', 'verify_booking', 'waiting']),
 });
 export const itineraryManualHandoff = z.strictObject({
-  assessmentDigest: z.string(), note: z.string(), evidence, recordedAt: time,
+  assessmentDigest: z.string(),
+  note: z.string(),
+  evidence,
+  recordedAt: isoTimestamp,
 });
 const fields = {
-  id: z.string(), name: z.string(), state: z.enum(['watching', 'attention', 'expired', 'stopped']),
+  id: z.string(),
+  name: z.string(),
+  state: z.enum(['watching', 'attention', 'expired', 'stopped']),
   airportExitMinutes: startItineraryInput.shape.airportExitMinutes,
-  latestHotelArrival: time, deadline: time, checkEveryMinutes: startItineraryInput.shape.checkEveryMinutes,
-  sources: itinerarySources, scheduleId: z.string(), nextCheckAt: time.nullable(), checkedAt: time.nullable(),
+  latestHotelArrival: isoTimestamp,
+  deadline: isoTimestamp,
+  checkEveryMinutes: startItineraryInput.shape.checkEveryMinutes,
+  sources: itinerarySources,
+  scheduleId: z.string(),
+  nextCheckAt: nullableTimestamp,
+  checkedAt: nullableTimestamp,
   flightObservation: itineraryFlightReport.optional(),
   hotelObservation: itineraryHotelReport.optional(),
-  assessment: itineraryAssessment.optional(), handoff: itineraryManualHandoff.optional(),
-  automation: itineraryAutomation.optional(), planEdit: itineraryPlanEdit.optional(),
+  assessment: itineraryAssessment.optional(),
+  handoff: itineraryManualHandoff.optional(),
+  automation: itineraryAutomation.optional(),
+  planEdit: itineraryPlanEdit.optional(),
 };
 const targets = [
-  ['ItineraryContinuityPlan', 'plan', 'SchedulePlan', 'itineraryContinuity'],
-  ['ItineraryContinuityFlight', 'flight', 'ScheduledActivity', 'flightContinuity'],
-  ['ItineraryContinuityTransfer', 'transfer', 'ScheduledActivity', 'transferContinuity'],
-  ['ItineraryContinuityHotel', 'hotel', 'ScheduledActivity', 'hotelContinuity'],
-  ['ItineraryContinuityPickup', 'pickup', 'Place', 'pickupContinuity'],
-  ['ItineraryContinuityDestination', 'destination', 'Place', 'destinationContinuity'],
-  ['ItineraryContinuityFlightWatch', 'flightWatch', 'FlightWatch', 'itineraryContinuity'],
-  ['ItineraryContinuityHotelBooking', 'hotelBooking', 'FliggyHotelBooking', 'itineraryContinuity'],
-  ['ItineraryContinuityRideOrder', 'rideOrder', 'DidiRideOrder', 'itineraryContinuity'],
-  ['ItineraryContinuityRoute', 'routeEstimate', 'DidiDrivingEstimate', 'itineraryContinuity'],
+  ['ItineraryContinuityPlan', 'plan', 'SchedulePlan', 'itineraryContinuity', 'Original schedule plan followed by this itinerary continuity'],
+  ['ItineraryContinuityFlight', 'flight', 'ScheduledActivity', 'flightContinuity', 'Scheduled flight activity on the original plan'],
+  ['ItineraryContinuityTransfer', 'transfer', 'ScheduledActivity', 'transferContinuity', 'Scheduled inbound transfer activity on the original plan'],
+  ['ItineraryContinuityHotel', 'hotel', 'ScheduledActivity', 'hotelContinuity', 'Scheduled hotel arrival activity on the original plan'],
+  ['ItineraryContinuityPickup', 'pickup', 'Place', 'pickupContinuity', 'Original pickup location for the inbound transfer'],
+  ['ItineraryContinuityDestination', 'destination', 'Place', 'destinationContinuity', 'Original hotel destination location for the inbound transfer'],
+  ['ItineraryContinuityFlightWatch', 'flightWatch', 'FlightWatch', 'itineraryContinuity', 'Authorized flight watch supplying operational arrival evidence'],
+  ['ItineraryContinuityFlightBooking', 'flightBooking', 'FliggyFlightBooking', 'itineraryContinuity', 'Original flight order linked to the same itinerary'],
+  ['ItineraryContinuityHotelBooking', 'hotelBooking', 'FliggyHotelBooking', 'itineraryContinuity', 'Original hotel booking linked to the same itinerary'],
+  ['ItineraryContinuityRideOrder', 'rideOrder', 'DidiRideOrder', 'itineraryContinuity', 'Original ride order linked to the inbound transfer'],
+  ['ItineraryContinuityRoute', 'routeEstimate', 'DidiDrivingEstimate', 'itineraryContinuity', 'Fresh driving estimate matching the current pickup and destination'],
 ] as const;
 const operations = [
   ['StartItineraryContinuity', startItineraryInput, 'Follow an original plan with linked flight, hotel and transfer activities.', {
@@ -95,43 +154,79 @@ const operations = [
   ['AcknowledgeItineraryHandoff', acknowledgeItineraryInput, 'Record a manual handoff against the exact current assessment.'],
   ['StopItineraryContinuity', itineraryInput, 'Stop future checks on the same itinerary.'],
 ] as const;
+
 export const itineraryDefinition: Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes'> = {
-  objectTypes: [{
-    apiName: itineraryType, displayName: '行程连续跟进', primaryKey: 'id', titleProperty: 'name', interfaces: {},
-    description: 'Dependencies, evidence and the current disposition of one inbound transfer on its original schedule.',
-    properties: Object.fromEntries(Object.entries(fields).map(([name, schema]) =>
-      [name, { description: name, required: !schema.isOptional(), schema: json(schema) }])),
-  }],
-  linkTypes: [...targets.map<OntologyDocument['linkTypes'][number]>(([apiName, name, type, reverse]) => ({
-    apiName, description: 'Itinerary continuity ' + name,
-    from: { type: itineraryType, name, cardinality: 'one' },
-    to: { type, name: reverse, cardinality: 'many' },
-  })), {
-    apiName: 'ItineraryContinuityFlightBooking', description: 'Original flight order linked to the same itinerary.',
-    from: { type: itineraryType, name: 'flightBooking', cardinality: 'one' as const },
-    to: { type: 'FliggyFlightBooking', name: 'itineraryContinuity', cardinality: 'many' as const },
-  }],
-  functionTypes: [...operations.map(([action, input, description]) => ({
-    apiName: action[0]!.toLowerCase() + action.slice(1), description,
-    parameters: json(input), returns: json(ref), edits: true,
-    dependencies: {
-      objectTypes: [itineraryType, ...new Set(targets.map(([, , type]) => type)), 'ScheduleResource', 'CalendarAvailability',
-        ...(action === 'StartItineraryContinuity' ? ['CalendarJourney', 'FliggyFlightBooking'] : [])],
-      linkTypes: ['DrivingOrigin', 'DrivingDestination', 'ActivityPlan', 'ActivityDependency', 'PlanResource', 'PlanAvailability', 'ResourceAvailability', 'ActivityResource',
-        ...targets.map(([name]) => name),
-        ...(action === 'StartItineraryContinuity' ? ['CalendarJourneyPlan', 'ItineraryContinuityFlightBooking'] : [])],
+  objectTypes: [
+    defineObject({
+      apiName: itineraryType,
+      displayName: '行程连续跟进',
+      description: 'Dependencies, evidence and the current disposition of one inbound transfer on its original schedule.',
+      shape: fields,
+      descriptions: {
+        sources: 'Non-link source metadata (such as original hotel check-in date); authoritative source references are stored as Links',
+      },
+      interfaces: {
+        [continuousObservationInterfaceName]: {
+          properties: identityMap(['name', 'state', 'scheduleId', 'nextCheckAt', 'checkedAt']),
+          links: {},
+          actions: {},
+        },
+      },
+    }),
+  ],
+  linkTypes: targets.map(([apiName, name, type, reverse, description]) =>
+    defineLink({
+      apiName,
+      description,
+      from: { type: itineraryType, name, cardinality: 'one' },
+      to: { type, name: reverse, cardinality: 'many' },
+    }),
+  ),
+  functionTypes: [
+    ...operations.map(([action, input, description]) => ({
+      apiName: toFunctionName(action),
+      description,
+      parameters: jsonSchema(input),
+      returns: jsonSchema(ref),
+      edits: true,
+      dependencies: {
+        objectTypes: [
+          itineraryType,
+          ...new Set(targets.map(([, , type]) => type)),
+          'ScheduleResource',
+          'CalendarAvailability',
+          ...(action === 'StartItineraryContinuity' ? ['CalendarJourney'] : []),
+        ],
+        linkTypes: [
+          'DrivingOrigin', 'DrivingDestination', 'ActivityPlan', 'ActivityDependency',
+          'PlanResource', 'PlanAvailability', 'ResourceAvailability', 'ActivityResource',
+          ...targets.map(([name]) => name),
+          ...(action === 'StartItineraryContinuity' ? ['CalendarJourneyPlan'] : []),
+        ],
+      },
+    })),
+    {
+      apiName: itineraryProposalCriterion,
+      description: 'Check whether the reviewed transfer proposal is still current.',
+      parameters: jsonSchema(applyItineraryProposalInput),
+      returns: jsonSchema(z.boolean()),
+      dependencies: { objectTypes: [itineraryType] },
     },
-  })), {
-    apiName: itineraryProposalCriterion, description: 'Check whether the reviewed transfer proposal is still current.',
-    parameters: json(applyItineraryProposalInput), returns: json(z.boolean()), dependencies: { objectTypes: [itineraryType] },
-  }],
+  ],
   actionTypes: operations.map(([apiName, input, description, parameters]) => ({
-    apiName, description, parameters: json(input), function: apiName[0]!.toLowerCase() + apiName.slice(1),
+    apiName,
+    description,
+    parameters: jsonSchema(input),
+    function: toFunctionName(apiName),
     objectParameters: (parameters ?? { continuity: itineraryType }) as Record<string, string>,
     submissionCriteria: apiName === 'ApplyItineraryTransferProposal' ? [{
       function: itineraryProposalCriterion,
-      arguments: { continuity: { parameter: 'continuity' }, revision: { parameter: 'revision' },
-        assessmentDigest: { parameter: 'assessmentDigest' }, confirmNoActiveRide: { parameter: 'confirmNoActiveRide' } },
+      arguments: {
+        continuity: { parameter: 'continuity' },
+        revision: { parameter: 'revision' },
+        assessmentDigest: { parameter: 'assessmentDigest' },
+        confirmNoActiveRide: { parameter: 'confirmNoActiveRide' },
+      },
       message: 'Approve the latest evaluated itinerary revision',
     }] : [],
   })),

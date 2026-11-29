@@ -32,9 +32,12 @@ Gateway 和 Worker 的 `EIGOS_PAOTUI_CONNECTION_FILE` 可以指向一个专用�
 | `searchLuckinProducts`、`readLuckinProduct`、`selectLuckinProductOption` | 查选定门店的商品、规格和参考价格 |
 | `PreviewLuckinPickup` | 取得官方预览，核对店铺、SKU、数量以后保存预览 |
 | `SubmitLuckinPickup` | 原 PA 展示预览并获取本人确认。PA 复核原条款，提交一次，回传原订单 ID 和金额 |
-| `readLuckinPickup`、`readLuckinPickupStatus` | 读取原预览和订单 ID。付款后通过瑞幸回查当次订单状态和可用取餐码 |
+| `readLuckinPickup`、`readLuckinPickupStatus` | 读取原预览和订单 ID，或通过瑞幸读取原单状态和可用取餐码 |
+| `RefreshLuckinPickupStatus` | 用原订单对象和已授权的原 PA 连接回查商家订单，可在后续任务使用 |
 
-PA 使用 `LuckinPA` 加入现有待办消费流程。它从 EIGOS 读取等待中的 task，用原 request ID 回传；其本地 `LuckinMcp` 连接瑞幸，供应商凭据不进入 EIGOS。已有 PA 客户端也可使用相同 `pa-request` 和 `respond_to_task`，按返回的 schema 答复。发布端需要授予 `Luckin` 的来源、相关 Function 和 Action 以及 `LuckinPickupOrder` 读取权限。
+自取单的 `shop` Link 来自 PA 核对过的报价，可从门店的 `pickupOrders` 反查。原报价仍保留当时门店信息。通过 `stateLogs` 可读回自取单的预览、下单和后续确认的状态变化。重复或倒序的回报不会新增状态日志，取餐码留在回查结果中。
+
+PA 使用 `LuckinPA` 加入现有待办消费流程。它从 EIGOS 读取等待中的 task，用原 request ID 回传；其本地 `LuckinMcp` 连接瑞幸，供应商凭据不进入 EIGOS。已有 PA 客户端也可使用相同 `pa-request` 和 `respond_to_task`，按返回的 schema 答复。发布端需要授予 `Luckin` 的来源、相关 Function 和 Action 以及订单、门店和状态日志所需的对象与 Link 权限。
 
 在 PA 的终端上，构建后可用 `node dist/scripts/luckin-pa.js TASK_ID` 处理一次当前读取或预览待办，下一次待办出现后继续处理同一个 task。环境由 PA 本地安全加载：
 
@@ -46,6 +49,10 @@ PA 使用 `LuckinPA` 加入现有待办消费流程。它从 EIGOS 读取等待�
 | `EIGOS_LUCKIN_PA_DIRECTORY` | 由原 PA 用户持有的私有绝对目录 |
 
 实际创建订单时，PA 操作员在同一命令加 `--confirm-order`，交互显示店铺、商品和价格，输入「确认下单」才继续。前次预览与确认后的预览条款变化、账号变更或查询已过期时需要重新确认。已发送但回执丢失时查原订单，付款由用户通过 PA 收到的瑞幸二维码完成。确认后再次预览，创建订单时将官方返回的优惠券字段原样传回瑞幸。完整支付地址和优惠券凭证留在 PA，本体保存原订单 ID、金额及状态。
+
+## 麦当劳中国 MCP
+
+麦当劳中国官方 MCP（`https://mcp.mcd.cn`）沿用同样的 PA 本机模式，涵盖活动日历、优惠券查询与领券确认、营养成分、麦乐送地址/菜单/价格试算、下单确认及订单状态回查。详见 [麦当劳中国 MCP 接入指南](mcdonalds.md)。
 
 ## 运单查询供应商
 

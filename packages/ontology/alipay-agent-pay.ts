@@ -1,8 +1,16 @@
 import { z } from 'zod';
 import { sandboxAgentCapability } from './agent-profiles.js';
 import { paymentInput, preparePaymentInput } from './payments.js';
+import {
+  defineLink,
+  defineObject,
+  defineProperties,
+  isoTimestamp as time,
+  jsonSchema as json,
+  positiveCents,
+  sha256Digest,
+} from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
 
 export const alipayRehearsalSource = 'AlipayAgentPayRehearsal';
 export const alipayOrderType = 'AlipayRehearsalOrder';
@@ -19,14 +27,14 @@ const orderFacts = {
   name: identifier,
   merchant: identifier,
   merchantOrderId: orderId,
-  amountMinor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  amountMinor: positiveCents,
   currency: z.literal('CNY'),
 };
 const terms = {
   ...orderFacts,
   skuId: identifier,
   quantity: z.number().int().positive().max(100),
-  checkoutDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  checkoutDigest: sha256Digest,
   expiresAt: time,
 };
 const paymentFacts = { ...terms, status, observedAt: time, independentRead: z.literal(true), evidence };
@@ -54,9 +62,6 @@ export const alipayPaymentResult = z.strictObject({
   payment: objectRefSchema, ...paymentFacts, transactionId: transactionId.optional(), submissionState: submissionState.optional(),
 });
 
-const properties = (shape: Record<string, z.ZodType>) => Object.fromEntries(
-  Object.entries(shape).map(([name, schema]) => [name, { description: name, schema: json(schema), required: !schema.isOptional() }]),
-);
 const tag = { typeClasses: [sandboxAgentCapability] };
 const agentPayInterface = 'AgentPay';
 const paymentAction = { parameters: json(paymentInput), objectParameters: { payment: agentPayInterface }, required: true };
@@ -78,32 +83,40 @@ type RehearsalDefinition = Pick<OntologyDocument, 'objectTypes' | 'interfaceType
 /** Opt-in resources for a rehearsal through the existing Action runtime. */
 export const alipayAgentPayRehearsal: RehearsalDefinition = {
   objectTypes: [
-    { apiName: alipayOrderType, ...tag, displayName: 'Alipay rehearsal order',
+    defineObject({
+      apiName: alipayOrderType, ...tag, displayName: 'Alipay rehearsal order',
       description: 'An existing supplier order read from a synthetic order authority.',
-      primaryKey: 'id', titleProperty: 'name',
-      properties: properties({ id: identifier, ...terms, authorityId: identifier }),
-      interfaces: {} },
-    { apiName: alipayPaymentType, ...tag, displayName: 'Alipay Agent Pay rehearsal',
+      shape: { id: identifier, ...terms, authorityId: identifier },
+    }),
+    defineObject({
+      apiName: alipayPaymentType, ...tag, displayName: 'Alipay Agent Pay rehearsal',
       description: 'One payment request linked to the exact supplier order, bound to one PA task.',
-      primaryKey: 'id', titleProperty: 'name',
-      properties: properties({ id: identifier, ...paymentFacts, taskId: z.uuid(), transactionId: transactionId.optional(), submissionState: submissionState.optional() }),
-      interfaces: { [agentPayInterface]: {
-        properties: { status: 'status' }, links: {},
-        actions: {
-          submit: { action: 'SubmitAlipayAgentPayRehearsal', parameters: { payment: 'payment' } },
-          refresh: { action: 'RefreshAlipayAgentPayRehearsal', parameters: { payment: 'payment' } },
+      shape: { id: identifier, ...paymentFacts, taskId: z.uuid(), transactionId: transactionId.optional(), submissionState: submissionState.optional() },
+      interfaces: {
+        [agentPayInterface]: {
+          properties: { status: 'status' },
+          links: {},
+          actions: {
+            submit: { action: 'SubmitAlipayAgentPayRehearsal', parameters: { payment: 'payment' } },
+            refresh: { action: 'RefreshAlipayAgentPayRehearsal', parameters: { payment: 'payment' } },
+          },
         },
-      } } },
+      },
+    }),
   ],
   interfaceTypes: [{
     apiName: agentPayInterface,
     description: 'Submit an authorized payment through its source connector and refresh the original payment evidence.',
-    properties: properties({ status }), optionalProperties: [], links: {},
+    properties: defineProperties({ status }),
+    optionalProperties: [],
+    links: {},
     actions: { submit: paymentAction, refresh: paymentAction },
   }],
-  linkTypes: [{ apiName: alipayOrderPaymentLink, description: 'One payment request for the original supplier order.',
+  linkTypes: [defineLink({
+    apiName: alipayOrderPaymentLink, description: 'One payment request for the original supplier order.',
     from: { type: alipayOrderType, name: 'payment', cardinality: 'one' },
-    to: { type: alipayPaymentType, name: 'order', cardinality: 'one' } }],
+    to: { type: alipayPaymentType, name: 'order', cardinality: 'one' },
+  })],
   functionTypes: [
     ...operations.map(({ fn, input, description }) => ({
       apiName: fn, version: '1', description,
