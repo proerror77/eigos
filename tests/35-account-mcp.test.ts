@@ -349,7 +349,7 @@ test('member restaurant search uses the original account source and exposes no g
     let revokeDuringSearch = false;
     const amapFetch: typeof fetch = async (target, init) => {
       const result = await supply(target, init);
-      if (revokeDuringSearch && init?.body && JSON.parse(String(init.body)).method === 'tools/call')
+      if (revokeDuringSearch && new URL(String(target)).pathname === '/v3/place/text')
         await g.accounts.revoke(g.owner('alice'));
       return result;
     };
@@ -400,7 +400,7 @@ test('member restaurant search uses the original account source and exposes no g
     assert(!otherOwner.isError, JSON.stringify(otherOwner));
     assert.deepEqual(body(otherOwner).outcomes, [{ provider: 'Amap', status: 'authorization_required', count: 0 }]);
     assert.deepEqual(body(otherOwner).venues, []);
-    assert.deepEqual(providerCalls.map(entry => entry.name), ['maps_text_search']);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text']);
     assert.deepEqual((await (await g.call('/identity', alice.token)).json()).scopes, ['tasks:read', 'tasks:write']);
     assert.equal((await g.call('/ontology', alice.token)).status, 403);
     const catalogue = body(await alice.client.callTool({ name: 'describe_ontology', arguments: {} }));
@@ -414,7 +414,7 @@ test('member restaurant search uses the original account source and exposes no g
     const beta = await search(bob.client, { ...input, requestId: 'beta-amap-default-search' });
     assert(!beta.isError, JSON.stringify(beta));
     assert.deepEqual(body(beta).outcomes, [{ provider: 'Amap', status: 'observed', count: 1 }]);
-    assert.deepEqual(providerCalls.map(entry => entry.name), ['maps_text_search', 'maps_text_search']);
+    assert.deepEqual(providerCalls.map(entry => entry.name), ['/v3/place/text', '/v3/place/text']);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.external_operations`)).rowCount, 0);
     revokeDuringSearch = true;
     const revokedRequest = 'amap-revoked-during-search';

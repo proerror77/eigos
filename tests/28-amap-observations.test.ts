@@ -27,7 +27,10 @@ test('Amap Actions record verifiable observations and reuse the linked geocoded 
       if (url.pathname === '/v5/direction/bicycling')
         return answer({ route: { paths: [{ distance: '900', duration: '220' }] } });
       if (['/v5/direction/walking', '/v5/direction/driving'].includes(url.pathname))
-        return answer({ route: { paths: [{ distance: '1100', cost: { duration: '300' } }] } });
+        return answer({ route: { paths: [
+          { distance: '1100', cost: { duration: '300' } },
+          { distance: '1400', cost: { duration: '360' } },
+        ] } });
       if (url.pathname === '/v5/direction/transit/integrated') {
         assert.equal(url.searchParams.get('city1'), '021');
         assert.equal(url.searchParams.get('city2'), '021');
@@ -67,11 +70,22 @@ test('Amap Actions record verifiable observations and reuse the linked geocoded 
       assert.equal(transit.options[0]?.durationSeconds, 1050);
       assert.deepEqual((await call('PlanAmapRoute', input, 'bus')).observation, transit.observation);
       assert.equal(webCalls.filter(path => path === '/v5/direction/transit/integrated').length, 1);
+      let drivingObs: { type: string; id: string } | undefined;
       for (const mode of ['bicycling', 'walking', 'driving']) {
         const route = await call('PlanAmapRoute', { origin, destination, mode }, mode);
         assert.equal(route.kind, 'route');
         assert.equal(route.data.mode, mode);
+        if (mode === 'driving') {
+          assert.equal(route.options.length, 2);
+          drivingObs = route.observation;
+        }
       }
+      // Undo a batched PlanAmapRoute: removes the observation + option children without removing the reused geocoded point.
+      await f.capabilities.actions.undo(f.access, f.model, 'driving', 'undo-driving');
+      assert.equal((await graph.read(point)).ref.id, point.id);
+      await assert.rejects(graph.read(drivingObs!));
+      assert.equal((await f.db.query(`SELECT count(*)::int n FROM ${f.db.schema}.objects WHERE type='AmapRouteObservation'`)).rows[0]?.n, 3);
+      assert.equal((await f.db.query(`SELECT count(*)::int n FROM ${f.db.schema}.objects WHERE type='AmapRouteOption'`)).rows[0]?.n, 4);
       const matrix = await call('MeasureAmapDistances', { origins: [origin, destination], destination, mode: 'driving' }, 'matrix');
       assert.equal(matrix.kind, 'distance');
       assert.deepEqual(matrix.legs.map(leg => leg.distanceMeters), [900, 1200]);
