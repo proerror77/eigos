@@ -31,6 +31,28 @@ const SINGULAR_S_SUFFIX = /(?:status|address|process|progress|series|access|clas
 const UNCOUNTABLE_MANY_SUFFIX = /(?:availability|continuity|history|data|coverage|feedback|media|staff|metadata|evidence|info)$/i;
 const BRITISH_CANCELLED = /(?:^|[_-])cancelled(?:$|[_-])/i;
 
+export const HIDDEN_PROVENANCE_PROPERTIES = new Set<string>([
+  'bindingId',
+  'connectionRef',
+  'sourceTaskId',
+  'inputDigest',
+  'contentDigest',
+  'proofDigest',
+  'quoteDigest',
+  'couponDigest',
+  'approvalDigest',
+  'profileDigest',
+  'addressDigest',
+  'authority',
+]);
+
+const REQUIRED_INTERFACE_IMPLEMENTATIONS: ReadonlyArray<{ objectType: string; interfaceType: string }> = [
+  { objectType: 'LuckinPickupOrder', interfaceType: 'FoodServiceOrder' },
+  { objectType: 'McDonaldsDeliveryOrder', interfaceType: 'FoodServiceOrder' },
+  { objectType: 'FliggyHotelBooking', interfaceType: 'TravelBooking' },
+  { objectType: 'FliggyFlightBooking', interfaceType: 'TravelBooking' },
+];
+
 function collectSchemaEnumValues(schema: unknown, path: string, out: Array<{ path: string; value: string }>) {
   if (!schema || typeof schema !== 'object') return;
   if (Array.isArray(schema)) {
@@ -57,7 +79,7 @@ function collectSchemaEnumValues(schema: unknown, path: string, out: Array<{ pat
   }
 }
 
-export function checkOntologyGovernance(document: OntologyDocument, _model: Ontology): GovernanceViolation[] {
+export function checkOntologyGovernance(document: OntologyDocument, model: Ontology): GovernanceViolation[] {
   const violations: GovernanceViolation[] = [];
   const isProcessLog = (object: OntologyDocument['objectTypes'][number]) =>
     Boolean(object.typeClasses?.some(tag => tag.kind === 'machinery-log'));
@@ -188,6 +210,24 @@ export function checkOntologyGovernance(document: OntologyDocument, _model: Onto
           });
         }
       }
+      if (HIDDEN_PROVENANCE_PROPERTIES.has(propName) && property.renderHints?.visibility !== 'hidden') {
+        violations.push({
+          rule: 'provenance-property-hidden',
+          resource: `${type.apiName}.${propName}`,
+          message: `Technical provenance property ${type.apiName}.${propName} must set renderHints.visibility='hidden'`,
+        });
+      }
+    }
+  }
+
+  // 7. Required provider-neutral order and booking Interface implementations.
+  for (const { objectType, interfaceType } of REQUIRED_INTERFACE_IMPLEMENTATIONS) {
+    if (!model.objects.has(objectType) || !model.interfaces.has(interfaceType) || !model.implements(objectType, interfaceType)) {
+      violations.push({
+        rule: 'required-interface-implementation',
+        resource: `${objectType}->${interfaceType}`,
+        message: `ObjectType ${objectType} must implement provider-neutral Interface ${interfaceType}`,
+      });
     }
   }
 

@@ -3,12 +3,14 @@ import {
   cents,
   defineObject,
   evidenceOf,
+  identityMap,
   isoDate,
   isoTimestamp,
   jsonSchema,
   sha256Digest,
   toFunctionName,
 } from './primitives.js';
+import { travelBookingInterfaceName, travelBookingPropertyNames } from './order-contracts.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { observationStatus } from './watch-contract.js';
 
@@ -71,6 +73,15 @@ export const fliggyFlightBookingDefinition: Pick<OntologyDocument, 'objectTypes'
     descriptions: {
       issuanceState: 'Issuance progress of the original Jinghang order based on verified payment and ticket evidence',
       issuanceObservation: 'Status of bounded, read-only checks following the original payment dispatch',
+    },
+    interfaces: {
+      [travelBookingInterfaceName]: {
+        properties: identityMap(travelBookingPropertyNames),
+        links: {},
+        actions: {
+          refresh: { action: 'RefreshFliggyFlightBooking', parameters: { booking: 'booking' } },
+        },
+      },
     },
   })],
   functionTypes: [

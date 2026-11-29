@@ -39,6 +39,7 @@ import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from
 import { rideWatchDefinition, rideWatchState, rideWatchClosed, rideWatchType } from '../../ontology/ride-watch.js';
 import { petRideDefinition, petRideState, petRideType } from '../../ontology/pet-ride.js';
 import { continuousObservationInterface } from '../../ontology/watch-contract.js';
+import { orderContractsSlice } from '../../ontology/order-contracts.js';
 import { addProcessLogs } from '../../ontology/process-definition.js';
 import {
   canonicalEvidenceValues,
@@ -196,7 +197,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '56',
+    version: '57',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -218,6 +219,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     journey,
     flight,
     payments,
+    orderContractsSlice,
     luckin,
     mcdonalds,
     applicationsWithDeps,
@@ -353,7 +355,9 @@ objectByName('LuckinPickupOrderStateLog').machinery = {
   states: pickupState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
   transitions: [
     { from: null, to: 'previewed', action: 'PreviewLuckinPickup' },
-    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitLuckinPickup' })),
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({
+      from: 'previewed', to, action: 'SubmitLuckinPickup', execution: { subject: 'order' },
+    })),
     ...pickupStatusTransitions.map(edge => ({ ...edge, action: 'RefreshLuckinPickupStatus' })),
   ],
 };
@@ -362,7 +366,9 @@ objectByName('McDonaldsDeliveryOrderStateLog').machinery = {
   states: mcdonaldsDeliveryState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
   transitions: [
     { from: null, to: 'previewed', action: 'PreviewMcDonaldsDelivery' },
-    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({ from: 'previewed', to, action: 'SubmitMcDonaldsDelivery' })),
+    ...['awaiting_payment', 'placed', 'price_changed'].map(to => ({
+      from: 'previewed', to, action: 'SubmitMcDonaldsDelivery', execution: { subject: 'order' },
+    })),
     ...mcdonaldsStatusTransitions.map(edge => ({ ...edge, action: 'RefreshMcDonaldsDeliveryStatus' })),
   ],
 };
@@ -569,8 +575,8 @@ objectByName('EventTripStateLog').machinery = {
   ],
   transitions: [
     { from: null, to: 'proposed', action: 'CommitSchedulePlan' },
-    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventTrip' },
-    { from: 'authorized', to: 'dispatched', action: 'ExecuteEventTrip' },
+    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventTrip', execution: { subject: 'trip' } },
+    { from: 'authorized', to: 'dispatched', action: 'ExecuteEventTrip', execution: { subject: 'trip' } },
     { from: 'authorized', to: 'canceled', action: 'CancelEventTrip' },
     { from: 'authorized', to: 'proposed', action: 'ReviewTripHotelDependency' },
   ],
@@ -592,9 +598,9 @@ objectByName('EventRegistrationStateLog').machinery = {
   ],
   transitions: [
     { from: null, to: 'proposed', action: 'PrepareEventRegistration' },
-    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventRegistration' },
+    { from: 'proposed', to: 'authorized', action: 'AuthorizeEventRegistration', execution: { subject: 'registration' } },
     ...['confirmed', 'pending_approval', 'waitlisted', 'rejected', 'unknown'].map(to => ({
-      from: 'authorized', to, action: 'ExecuteEventRegistration',
+      from: 'authorized', to, action: 'ExecuteEventRegistration', execution: { subject: 'registration' },
     })),
     ...['pending_approval', 'waitlisted', 'unknown'].flatMap(from =>
       ['confirmed', 'pending_approval', 'waitlisted', 'rejected', 'unknown']
@@ -792,10 +798,28 @@ const structMatchKeys = (schema: Record<string, unknown>, expectedKeys: readonly
   return keys.length === expectedKeys.length && expectedKeys.every((key, index) => keys[index] === key);
 };
 
+const hiddenProvenanceProperties = new Set<string>([
+  'bindingId',
+  'connectionRef',
+  'sourceTaskId',
+  'inputDigest',
+  'contentDigest',
+  'proofDigest',
+  'quoteDigest',
+  'couponDigest',
+  'approvalDigest',
+  'profileDigest',
+  'addressDigest',
+  'authority',
+]);
+
 for (const type of [...businessDefinition.objectTypes, ...businessDefinition.interfaceTypes]) {
   type.properties = Object.fromEntries(Object.entries(type.properties).map(([propName, rawProperty]) => {
     const property = structuredClone(rawProperty);
     const schema = property.schema;
+    if (hiddenProvenanceProperties.has(propName)) {
+      property.renderHints = { ...property.renderHints, visibility: 'hidden' };
+    }
     if (isNonNullStringSchema(schema)) {
       if (!property.sharedProperty) {
         if (propName === 'name') property.sharedProperty = 'BusinessName';
