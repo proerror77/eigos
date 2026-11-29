@@ -1,14 +1,63 @@
-# Beta 账号申请与 Agent 接入
+# Beta Waiting List 与 Agent 接入
 
-用户用 Google 或邮箱密码在 Auth0 注册。账号页只接受带 `email_verified: true` 的签名 ID Token。用户在 `https://<gateway>/account` 提交申请，运营审核后单独提供邀请码。用户兑换邀请码开通 Beta 账号，随后在账号页接入自己的 Agent。开通后的账号共用已发布的 Beta 业务能力。
+EIGOS Beta 账号采用两步极简接入流程：
+
+1. **注册并验证邮箱**：在 `/account` 用 Google 或邮箱密码通过 Auth0 登录。账号页仅接受带 `email_verified: true` 的签名 ID Token。
+   - **`invite` 模式（默认，正式 Beta）**：首次验证登录后自动加入 Waiting List，用户在账号页查看审核状态；运营通过命令行或飞书审批卡片放行（或用户兑换仍有效的旧邀请码）后，账号激活并**自动完成 Agent 接入授权**，刷新同一页即可直接连接。
+   - **`open` 模式（开发或开放注册）**：首次验证登录后立即激活并**自动完成 Agent 接入授权**，直接进入连接页，界面体验与 `invite` 模式一致。
+2. **一键连接你的 PA（MCP / A2A）**：账号激活后，无需再先手动点击「启用 OAuth 连接」。在账号页点击「生成永久接入令牌」，网关通过 60 秒一次性加密 Flash Cookie（`__Host-eigos-account-token`）配合 `303 /account`（PRG，刷新安全）展示这一次完整令牌（`eigos_agent_*`），提供一键复制的 **MCP JSON 客户端配置**、**永久令牌 (Bearer Token)** 以及 **MCP / A2A 接入地址与 Agent Card**；同时也已准备好 **OAuth 连接**（支持 MCP OAuth / Grok，A2A 客户端请使用永久接入令牌）。
+
+运营用管理角色运行 `npm run account -- applications` 查看待审核名单。审核原记录后执行 `npm run account -- approve-waitlist <owner> <verified-email>`。开户与审核记录在同一事务提交并绑定已审核的身份和邮箱。重复批准同一账号可安全重试。已发出且有效的旧邀请码仍可兑换。
+
+### 飞书审批卡片
+
+审批服务用同一个已获准的飞书企业应用发卡和更新原卡片。客户进入 Waiting List 后，待审核卡片会发给配置的单一审批人。卡片回传经过飞书签名和应用身份验证，且必须匹配原消息、申请和审批人的 Open ID。确认点击后先显示「已收到批准，正在开通」，EIGOS 实际开通后才把原卡片改为「已开通」。[飞书回调签名](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks) · [飞书卡片接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1)
+
+运行角色沿用受控的候补审核权限。管理角色先运行 `node dist/scripts/feishu-beta-card-review.js --initialize` 建立卡片关联表。向审核运行角色授予该表的 SELECT、INSERT 和 UPDATE，申请及资源权限表的只读权限，以及 `approve-waitlist` 使用的账号建立与邀请核销权限。Gateway 无需授予审核权限。
+
+审核服务使用 `DATABASE_URL`、`EIGOS_PG_SCHEMA`、`EIGOS_SIGNUP=invite` 和 `EIGOS_FEISHU_BETA_CARD_FILE`。配置文件是由服务账号持有的私有绝对路径，字段包括 `appId`、`reviewerOpenId`、`appSecretFile`、`verificationTokenFile`、`encryptKeyFile` 和可选 `port`，默认为 3261。三个凭据文件也须在私有绝对路径。审批人 Open ID 取自同一个飞书应用。
+
+用 `node dist/scripts/feishu-beta-card-review.js` 常驻运行。服务监听 loopback。入口只把 HTTPS 路径 `/callbacks/feishu/beta-review` 转到该监听器。飞书后台在「回调配置」订阅卡片回传交互并填写该 HTTPS 地址，原消息事件仍由原服务收取。将服务放到待命后，通过飞书 URL 验证，再发布应用配置并用合成申请验证「待审核 → 已开通」及原卡更新。同一个 Feishu `uuid` 在提供方允许的去重时间内重试，无法确认早期发卡结果时由运营核对原聊天和关联表。
 
 ## 连接 MCP 或 A2A
 
-1. 登录账号页，点「生成接入令牌」。页面仅这一次显示完整令牌。把它保存到客户端的凭据配置。
-2. 支持自定义 HTTP 请求头的客户端使用 `Authorization: Bearer <接入令牌>`。MCP 地址为 `https://<gateway>/mcp`，A2A 地址为 `https://<gateway>/a2a`，A2A Agent Card 位于 `/.well-known/agent-card.json`。客户端在每次请求自动带上令牌。
-3. MCP 使用 `submit_task` 和 `get_task`。A2A 使用 `SendMessage` 提交新的文本任务，用 `GetTask` 读取原任务。两个入口共用账号下的任务。账号页的「重新生成接入令牌」会替换原令牌，「撤销 Agent 接入」会收回账号的连接授权。停用账号会阻止调用。令牌持续有效，无需定期登录。停用后恢复账号时，未撤销的令牌可以继续使用。客户端可用 `GET /identity` 核对接入身份。
+### 1. 一键生成永久接入令牌（推荐，适用所有 MCP / A2A 客户端）
 
-Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OAuth。账号会话 Cookie 用于账号页。供应商授权和需要用户确认的业务操作沿用原有流程。
+1. 登录账号页 `/account`，点击「生成永久接入令牌」。提交后通过 PRG（`303 /account` + 60 秒一次性读取即清的加密 Cookie `__Host-eigos-account-token`）展示这一次完整令牌（仅显示一次，刷新页面不会重复签发或使令牌失效），并提供一键复制按钮：
+   - **MCP JSON 配置片段**：可直接粘贴到支持远程 Streamable HTTP MCP 的客户端配置中：
+     ```json
+     {
+       "mcpServers": {
+         "eigos": {
+           "url": "https://<gateway>/mcp",
+           "headers": {
+             "Authorization": "Bearer <接入令牌>"
+           }
+         }
+       }
+     }
+     ```
+   - **永久令牌 (Bearer Token)** 与 **MCP / A2A 接入信息**：A2A 端点 `https://<gateway>/a2a` 与 Agent Card `https://<gateway>/.well-known/agent-card.json`，请求头使用 `Authorization: Bearer <接入令牌>`。**A2A 客户端目前请使用永久接入令牌（`eigos_agent_*`），暂不支持 MCP OAuth。**
+2. 账号页可随时重新生成（旧令牌立即失效），或展开「管理 / 撤销接入」并点击「确认撤销 Agent 接入」停用当前接入。客户端可用 `GET /identity` 核对接入身份。
+
+### 2. MCP 架构（消费者 `/mcp` 与运营者 `/mcp/builder`）
+
+- **消费者入口 `https://<gateway>/mcp`**：面向 Beta 账号与个人助手客户端，遵循 **MCP 2025-11-25** 授权与元数据规范。
+  - **Protected Resource Metadata（RFC 9728）**：`GET /.well-known/oauth-protected-resource/mcp` 发布资源地址、授权服务器与所需 scopes（`tasks:read`、`tasks:write`）；未认证或 scope 不足时，`401`/`403` 响应通过 `WWW-Authenticate` 返回 `resource_metadata`。
+  - **工具集合**：按账号授权暴露 `describe_ontology`、`query_ontology`、`execute_ontology`、已授权的 Beta 业务工具（`action_*` / `function_*` 与共享查询）、`submit_task`、`get_task`、`cancel_task`、`respond_to_task`（以及按权限暴露的 `apply_ontology_action` / `complete_with_action`）。消费者入口绝不暴露建模或未授权工具。
+- **运营者建模入口 `https://<gateway>/mcp/builder`**：仅限具备 Ontology 定义/建模权限的运营者使用；普通 Beta / 账号令牌访问 `/mcp/builder` 返回 `403`。
+
+### 3. A2A 接入与发现
+
+- **Agent Card**：`GET /.well-known/agent-card.json` 动态根据已发布的 EIGOS 能力与 Beta 查询生成 `skills`（覆盖天气、地点、餐厅、机票、酒店、打车估价、日程规划等），并声明 `/a2a` 实际接受的 `bearer` 安全方案（`eigos_agent_*` 永久接入令牌或第一方 OAuth 2.0 JWT；在 Foundry 网关支持 `/a2a` 成员 OAuth 前不对外宣称 A2A OAuth 授权流）。
+- **Protected Resource Metadata**：配置 `OAUTH_ISSUER` 时，提供 `GET /.well-known/oauth-protected-resource/a2a`（RFC 9728 元数据）。
+- **任务与 Action 互通**：A2A 使用 `SendMessage` 提交自然语言文本任务，或使用单个 `parts[].data` 传入 `{ action: { action: "PublishedAction", input: {...} }, read?: { function, resultParameter } }`（也支持在 `action` 内用 `interface` 选择能力），复用 `messageId` 可回读同一任务。用 `GetTask` 读取任务，用带 `taskId` 和 `paResponse` 的 `SendMessage` 提交 PA 响应。同一账号通过 `/a2a` 与 `/mcp` 共享任务视图：可在 `/a2a` 提交任务，并在 `/mcp` 用 `get_task` 读取或 `cancel_task` 取消（反之亦然）。
+
+组合查询可以直接用 A2A 的文本任务，例如比较两条航线并返回各自结果。EIGOS Agent 在同一任务内并行运行独立的已授权 Function，再把来源结果一并交给调用 Agent。MCP 客户端也可用 `query_ontology` 与 `execute_ontology` 组合读取自己的 EIGOS 对象。业务 Action 在原任务上单独处理授权和确认。[Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
+
+### 4. OAuth 连接（MCP OAuth / Grok）与隔离说明
+
+支持 Auth0 OAuth（Authorization Code + S256 PKCE）的 MCP 客户端（如 Grok）可直接使用账号页显示的 MCP 地址与 OAuth Client ID 完成连接。账号激活后已自动授权，无需额外前置点击；仅在主动撤销或合并账号后才需要重新授权。账号会话 Cookie 仅用于账号页。用户的 Agent 保管自己的 Ontology、模型和供应商连接。EIGOS 的服务连接只接收当前请求所需的数据，任务、会话批次、对象和结果按认证 owner 隔离。EIGOS Worker 自己发起的模型请求使用 EIGOS 服务端凭据，每个任务启动新的模型会话。供应商账号及订单费用按该用户的授权和条款处理。
 
 旧地址 `/members`、其子路径和已配置账号页的站点根路径会转到 `/account`。
 
@@ -16,17 +65,17 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
 
 ### 注册方式
 
-- 账号页的「注册」链接是 `/account/login?signup=1`，「登录」链接是 `/account/login`。
+- 账号页提供统一的「使用 Google 或邮箱登录 / 注册」入口（`/account/login`，同时兼容 `/account/login?signup=1` 直接打开注册页）。
 - 可用两种方式：Google（`google-oauth2` 连接）和邮箱密码（`auth0` 数据库连接）。
 - 邮箱密码注册后，Auth0 发验证邮件。验证之前，账号页只提示先验证邮箱，不开通账号。用户验证后重新登录。配置了 `OAUTH_MANAGEMENT_CLIENT_ID` 和 `OAUTH_MANAGEMENT_CLIENT_SECRET` 时，页面上还有「重新发送验证邮件」按钮，见「重发验证邮件」。
 - 同一个已验证邮箱只对应一个账号。没验证过邮箱的用户不合并。
 - 原来的账号是最先成为 EIGOS 账号的那个。已验证的用户第一次拿到 EIGOS 的 claim 时，Action 在它的 `app_metadata.eigos_since` 记下时间，以后不再改。比较两个用户时，有这个时间的排在没有的前面，时间早的排在前面；都没有时，创建早的排在前面。邮箱可能在创建很久以后才验证，所以只看创建时间，会把一个从没用过 EIGOS、甚至是别人抢先注册的账号当成原来的账号。
 - 用另一种方式再登录同一个邮箱时，如果有排在它前面、门户也能登录的已验证用户，要先并入那个用户，顺序是：
-  1. Auth0 Action 暂停这次登录，把浏览器送到合并页 `/account/link`。
-  2. 用户点「用原来的方式登录」（`/account/link/continue`），用原来的方式再登录一次。
-  3. 账号页确认这次登录是原来的那个账号，显示「继续」按钮。用户点「继续」，浏览器用 POST 把确认结果交回 Auth0，Auth0 才继续被暂停的登录。
+  1. Auth0 Action 暂停这次登录，把浏览器送到合并页 `/account/link`，页面按原连接名提示使用「Google 账号」或「邮箱密码」。
+  2. 用户点「用 Google 账号登录」或「用邮箱密码登录」（`/account/link/continue`），用原来的方式再登录一次。
+  3. 账号页确认这次登录是原来的那个账号，通过受 CSP SHA-256 哈希约束的极简脚本自动用 POST 把确认结果交回 Auth0（同时保留「继续」按钮作为无脚本回退），Auth0 才继续被暂停的登录。
   4. 两种方式合并成一个用户，对应原来那个账号的 owner。从账号页发起的登录，合并后回到账号页。
-- 账号页在第 3 步确认了原来那个账号，就撤销它的 Grok 授权，之后账号页显示「重新授权 Grok」。用户没点「继续」，授权也已经撤销。合并之前连接到这个账号的 Agent，要等刚刚证明了账号归属的人重新授权才能再用。
+- 账号页在第 3 步确认了原来那个账号，就撤销它在 EIGOS 侧的 Agent 授权（包括接入令牌和 OAuth 授权），并在配置了 Management API 客户端时一并尝试调用 Auth0 Management API 撤销该用户在 Auth0 的 grants（`DELETE /api/v2/grants?user_id=...`；调用失败只记日志，不阻断合并流程）。之后账号页显示「重新启用 Agent 接入」。用户没完成跳转，授权也已经撤销。合并之前连接到这个账号的 Agent，要等刚刚证明了账号归属的人重新启用才能再用。
 - 登录的不是原账号，或登录没有完成时，账号页显示「合并没有完成，请用原来的方式重新登录。」，用户重新登录。Auth0 继续登录之后，回到账号页的不是原来那个账号时，也是这个提示，不开会话，也不开户。
 
 ### 开户模式
@@ -35,17 +84,17 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
 
 | 值 | 新用户 |
 | --- | --- |
-| `open` | 第一次登录账号页，或第一次带着有效的 Grok 令牌访问 Gateway（例如 `/mcp`）时，自动开通账号。 |
-| `invite` | 用户用已验证邮箱提交申请，运营审核并逐个发码。新邀请码绑定申请身份和已验证的邮箱，只能兑换一次。 |
+| `open` | 第一次验证登录账号页，或第一次带着有效令牌访问 Gateway（例如 `/mcp`）时，自动开通账号并**自动完成 Agent 接入授权**；账号页沿用统一 Beta 视觉布局，直接可生成接入令牌或使用 OAuth。 |
+| `invite` | 验证登录后自动进入 Waiting List。运营通过 `approve-waitlist` 或飞书审批卡片放行（或用户兑换有效邀请码）后激活，并**自动完成 Agent 接入授权**，回到账号页即可直接连接。 |
 | `closed` | 不开新户。 |
 
 `open` 和 `invite` 要求 `EIGOS_ENFORCE_OWNER_RLS=true`。任何模式下，已有的账号都照常使用。
 
-**`open` 就是公开注册，正式环境先不要用。** 下面三件事落地之前，正式环境保持 `invite` 或 `closed`：
+**`open` 就是公开注册，正式环境先不要用。** 下面几项未完全落地之前，正式环境保持 `invite` 或 `closed`：
 
 1. Worker 改用按量计费的模型凭据。现在所有账号的任务共用一个 ChatGPT 订阅的登录凭据，公开注册可能违反这个订阅的使用条款，也很快会被限流（设计文档第 4 节第 5 条）。
 2. 每个账号的配额：每天的任务数、同时进行的任务数，以及每个连接每分钟的调用次数（设计文档第 6.9 节）。第 1 步没有做配额。
-3. 撤销 Agent 连接，或者完成合并时，同时撤销这个用户在 Auth0 里的授权记录和 refresh token，设计文档的第 4 步会做（第 6.4 节）。在这之前，合并之前连接到这个账号的 Agent，合并之后仍然拿着 refresh token，`invite` 模式也挡不住这一点：refresh token 由 Auth0 发，和 Gateway 开不开户无关。见「已知限制」。
+3. Auth0 侧授权记录撤销依赖 Management API 配置与 `delete:grants` 权限：未配置 `OAUTH_MANAGEMENT_*` 或未授予 `delete:grants` 时，合并前已颁发的 Auth0 refresh token 不会被 Auth0 侧同步撤销。见「已知限制」。
 
 在这之前，`open` 用于开发环境。正式 Beta 环境显式设置 `EIGOS_SIGNUP=invite`。
 
@@ -53,14 +102,31 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
 
 有 `Eigos` 定义授权（`view_definition`、`edit_definition` 或 `manage_definition`）的 owner 是运营者。运营者不会被开户，也不能兑换邀请码。账号页提示他继续使用原来的客户端。
 
-### Grok OAuth
+### Grok / MCP OAuth
 
-账号开通后可选用 Grok OAuth。Grok 使用授权码流程和 S256 PKCE 取得 `https://<gateway>/mcp` 的访问令牌。用户先在账号页点「授权 Grok」，页面随后显示 MCP 地址 `https://<gateway>/mcp` 和 OAuth Client ID，再到 Grok 里添加连接。顺序不能反：授权之前签发的令牌，一直被 Gateway 拒绝（403 `client_not_authorized`）。
+账号开通后已**自动授权**，可直接选用 Grok 或其他支持远程 MCP OAuth 的客户端（授权码流程 + S256 PKCE，取得 `https://<gateway>/mcp` 的访问令牌），无需再先手动点「启用 OAuth 连接」。账号页的 OAuth 折叠区提供一键复制的 MCP 地址 `https://<gateway>/mcp` 和 OAuth Client ID（A2A 客户端请使用永久接入令牌）。
 
-- 点「撤销 Agent 接入」后，Gateway 立即拒绝通用接入令牌和 Grok 令牌。
-- 撤销后可以点「重新授权 Grok」。重新授权之前签发的令牌，包括撤销之前和撤销期间签发的，继续被拒绝。所以撤销或重新授权之后，用户都要在 Grok 里重新连接，拿重新授权之后签发的令牌。
+- 展开「管理 / 撤销接入」并点「确认撤销 Agent 接入」后，页面跳转到 `/account?status=revoked`，Gateway 立即拒绝通用接入令牌和 OAuth 令牌。
+- 撤销后可以点「重新启用 Agent 接入」（跳转到 `/account?status=approved`）。重新启用之前签发的令牌，包括撤销之前和撤销期间签发的，继续被拒绝。所以撤销或重新启用之后，用户都要重新生成永久令牌或在 OAuth 客户端里重新连接，拿重新启用之后签发的令牌。
 - 停用账号同样立即拒绝它的令牌，见「运营者命令」。
-- 同一个邮箱的另一个用户要并入这个账号，账号页确认了这个账号时，Grok 授权也被撤销，见「注册方式」。
+- 同一个邮箱的另一个用户要并入这个账号，账号页确认了这个账号时，EIGOS 侧授权被撤销（且在配置 Management API 时尝试同步撤销 Auth0 grants），见「注册方式」。
+
+### 运营者连接的滴滴估价
+
+已获滴滴询价权限的运营者可以使用此入口。用户提供城市及已确认的上、下车地点时，Grok 在当前对话调用 `complete_with_action` 并直接返回报价。
+
+```json
+{
+  "requestId": "ride-quote-001",
+  "action": {
+    "interface": { "type": "RideInquiry", "action": "estimate", "implementation": "RideRequest" },
+    "input": { "city": "上海市", "origin": "上海博物馆", "destination": "上海图书馆" }
+  },
+  "read": { "function": "readRideEstimates", "resultParameter": "request" }
+}
+```
+
+此调用需要 `tasks:read`、`tasks:write` 和现有的估价 Action、来源及结果读取授权。相同 `requestId` 和参数读回原报价，仍核对来源及有效期。地点无法唯一匹配时返回 `409`，Grok 补充确认后再询价。需要 PA 提供定位或组合其他旅行能力时使用 `submit_task`。
 
 ## 上线顺序
 
@@ -70,7 +136,7 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
 
 邀请制和开放注册都要求开启 owner 隔离。暂时不能开启的部署设置 `EIGOS_SIGNUP=closed`：已有账号照常使用，不开新户。
 
-已有 `/account` 的部署沿用现有 Auth0 应用、回调和密钥。备份 schema 后停掉运行进程，再执行 `npm run db:upgrade` 和下文的 Gateway 运行角色授权。保留既有账号组权限以及仍有效的旧邀请码。重启后核对 `invite` 模式，并验证申请、发码和相互隔离的任务。以下完整步骤用于首次配置账号页或从早期 `/members` 版本升级。
+已有 `/account` 的部署沿用现有 Auth0 应用、回调和密钥。备份 schema 后停掉运行进程，再执行 `npm run db:upgrade` 和下文的 Gateway 运行角色授权。仍有效的旧邀请码可以继续兑换。启动后普通账号按固定 Beta 权限运行。重启后核对 `invite` 模式，并验证自动入队、审核放行和相互隔离的任务。以下完整步骤用于首次配置账号页或从早期 `/members` 版本升级。
 
 全新部署没有旧版本：跳过第 4 步，第 5 步用 `npm run db:init`，其余相同。
 
@@ -91,7 +157,7 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
 切换：
 
 9. 部署 Action 并放进登录流程，见「Post-Login Action」。要在新 Gateway 运行之后部署，因为 Action 会把有重复用户的登录转到 `/account/link`。
-10. 确认 `group:eigos-accounts` 已同步到当前定义。先用 `SELECT release FROM <schema>.ontology WHERE id='Eigos'` 查出业务 Ontology 的 release，运行 `npm run ontology:activate -- <release>`，运行前后各用 `SELECT count(*) FROM <schema>.resource_grants WHERE subject='group:eigos-accounts'` 查一次这个组的授权条数。怎么读结果，见「账号组」。
+10. 用管理角色运行 `npm run account -- sync-beta-grants`，按当前 Eigos 发布将账号组同步到固定 Beta 权限，见「账号组」。
 11. 按「验收」验证。通过后，从门户应用删除原回调。
 
 ### 需要授权的操作
@@ -104,12 +170,12 @@ Grok 等支持现有 Auth0 OAuth 客户端配置的 MCP 客户端仍可使用 OA
   - 处理「部署前先检查」查出的重复用户：给有数据的用户写 `app_metadata.eigos_since`，删除没验证的较早用户，手动合并邮箱只有大小写不同的用户；
   - 部署 Action，配置全部 secrets（包括 `EIGOS_CLIENT_IDS` 和 `EIGOS_CONNECTIONS`），放进登录流程。
 - **正式环境的环境变量**，Gateway 和 Worker 都要改。
-- **数据库：**`db:upgrade`，给运行角色授予新权限，`db:enable-owner-isolation`，以及用 `ontology:activate` 同步账号组。
+- **数据库：**`db:upgrade`，给运行角色授予新权限，`db:enable-owner-isolation`，以及用 `account -- sync-beta-grants` 同步账号组。
 - **部署**新版本的 Gateway 和 Worker，运行了 Indexer 的也一起部署。
 
 同时让用户确认这些后果：
 
-- **账号组的授权会扩大。** `db:upgrade` 把旧组 `group:eigos-member-queries` 的授权原样移到 `group:eigos-accounts`。上面第 10 步的 `ontology:activate`，以及以后每一次发布或激活业务 Ontology，都把这个组整组替换成全部业务授权：所有业务 Function 的 `execute_function`，所有业务 Action 的 `apply_action`，以及这些 Function 用到的全部来源的 `read_source`。旧组原来只给了一部分能力时，所有账号会多出其余的能力。
+- **旧账号组授权会收窄。** Gateway 和 Worker 在读取旧授权时只接受固定的 Beta 权限。同步命令会清除多余的授权记录。
 - **合并不能撤销，而且对整个租户生效**，见「Action 的行为」。
 - **部署前没处理的重复用户**，较新用户名下的 EIGOS 数据在合并后访问不到。会员同邮箱下还有一个较早创建、没验证的用户时也一样：那个用户一验证，会员就可能被并入它。
 - **合并之后要重新授权 Grok。** 账号页确认原来那个账号时撤销它的 Grok 授权，用户在账号页重新授权，再在 Grok 里重新连接。
@@ -179,7 +245,7 @@ Action 的源码是 `deploy/auth0/post-login.cjs`，CommonJS，不依赖 npm 包
 
 | Secret | 填什么 |
 | --- | --- |
-| `EIGOS_AUDIENCES` | 逗号分隔的 EIGOS API identifier，现在只填给自助账号用的 MCP audience `https://<gateway>/mcp`。邮箱未验证的用户拿不到它的令牌，它的 access token 由这个 Action 写入 tenant claim。主 audience（`OAUTH_AUDIENCE`）不列：这个 Action 不会对它拒绝邮箱未验证的用户，也不会往它的 access token 写 tenant claim。它的 tenant 映射仍由现有的 Post-Login Action 负责，所以要保留（见「部署前先检查」第 3 步）。以后接入 A2A 时，会再加上它自己的 audience。 |
+| `EIGOS_AUDIENCES` | 逗号分隔的 EIGOS API identifier，例如 `https://<gateway>/mcp,https://<gateway>/a2a`（启用 A2A OAuth 时一并列出 `/a2a`）。邮箱未验证的用户拿不到这些 audience 的令牌，它们的 access token 由这个 Action 写入 tenant claim。主 audience（`OAUTH_AUDIENCE`）不列：这个 Action 不会对它拒绝邮箱未验证的用户，也不会往它的 access token 写 tenant claim。它的 tenant 映射仍由现有的 Post-Login Action 负责，所以要保留（见「部署前先检查」第 3 步）。 |
 | `EIGOS_CLIENT_IDS` | 逗号分隔的 EIGOS 应用的 client ID：门户（`OAUTH_MEMBER_CLIENT_ID`）和 Grok（`OAUTH_MEMBER_MCP_CLIENT_ID`），以后接入的 EIGOS 客户端也加在这里。不要填 `OAUTH_EXISTING_CLIENT_IDS` 里运营和 PA 的客户端：它们用主 audience，tenant 映射由现有的 Action 负责。 |
 | `EIGOS_CONNECTIONS` | 逗号分隔的、门户能登录的连接，例如 `Username-Password-Authentication,google-oauth2`，和「应用和连接」里对门户启用的连接一致。只有在这些连接上有身份的用户才能做主用户，因为合并页要让用户用这个连接再登录一次。 |
 | `TENANT_CLAIM` | 令牌里的 tenant claim 名，默认 `tenant_id`。必须和 Gateway 的 `OAUTH_TENANT_CLAIM` 完全相同。 |
@@ -207,7 +273,7 @@ Action 的行为：
 - 合并时 Action 和账号页的分工：
   1. 找到排在当前用户前面的已验证用户时，Action 暂停登录，转到 `LINK_URL`，这时不写 tenant claim。
   2. 用户在合并页用原来的方式再登录。
-  3. 账号页确认这次登录是原来的那个已验证账号，撤销这个账号的 Grok 授权，然后显示「继续」按钮。用户点「继续」，浏览器用 POST 把 `session_token` 送到 `<OAUTH_ISSUER>continue?state=<暂停登录的 state>`。`session_token` 是用 `EIGOS_ACCOUNT_LINK_SECRET` 签名的 HS256 JWT，claims 是 `sub`（被合并的用户）、`state` 和 `primary`（原来的用户），5 分钟有效。页面不运行脚本，所以要用户点一下。
+  3. 账号页确认这次登录是原来的那个已验证账号，撤销这个账号的 Agent 接入授权，然后通过受 CSP SHA-256 哈希约束的极简脚本自动用 POST 把 `session_token` 送到 `<OAUTH_ISSUER>continue?state=<暂停登录的 state>`（保留「继续」按钮作为无脚本回退）。`session_token` 是用 `EIGOS_ACCOUNT_LINK_SECRET` 签名的 HS256 JWT，claims 是 `sub`（被合并的用户）、`state` 和 `primary`（原来的用户），5 分钟有效。
   4. Auth0 继续登录。Action 按暂停时的规则再核对一遍原来的用户：已验证，邮箱相同，在 `EIGOS_CONNECTIONS` 里的连接上有身份，排在当前用户前面。它还没有 `eigos_since` 时，Action 先通过 Management API 给它写上，再合并两个身份，把登录切换到原来的用户，最后写 claim。
   5. 合并没完成时登录被拒绝，用户看到提示「合并没有完成，请用原来的方式重新登录。」
   6. 被暂停的登录如果是从账号页发起的，Auth0 继续之后会回到账号页。账号页这时只接受原来那个用户的已验证登录，回来的是别人时不开会话，也不开户。
@@ -218,9 +284,9 @@ Action 出问题时，先把它从登录流程里移走，其他 Actions 不受�
 
 ### 已知限制
 
-- 重复用户检查调用 Auth0 的 `users-by-email`，它区分邮箱大小写。邮箱只有大小写不同的两个用户查不到对方，Action 不会自动合并它们。
+- 重复用户检查调用 Auth0 的 `users-by-email`，该接口在 Auth0 侧区分大小写。`post-login.cjs` 在传入邮箱包含大写字母时会自动补充查询一次全小写邮箱（覆盖 Google 小写主账号 + 邮箱密码首字母大写登录的常见场景，且对纯小写邮箱不增加额外请求）；但如果**原有主账号**在 Auth0 里以含大写的邮箱存储、而新登录使用全小写邮箱，仍查不到对方，需手动合并。
 - 合并请求不带 `connection_id`，只在租户只有一个 `auth0` 数据库连接时可靠。
-- 合并时撤销的只是 EIGOS 这边的 Grok 授权。合并之前连接到这个账号的 Agent，在 Auth0 那里还有 refresh token：用户重新授权 Grok 之后，它换来的新令牌也会被 Gateway 接受。`invite` 模式也挡不住这一点，因为 refresh token 由 Auth0 发，和 Gateway 开不开户无关。撤销连接或完成合并时，一并撤销 Auth0 里这个用户的授权记录和 refresh token，是设计文档第 4 步的必做项（第 6.4 节），也是开放注册的前提之一，见「开户模式」。
+- 合并确认时，Gateway 除了撤销 EIGOS 侧授权外，若配置了 `OAUTH_MANAGEMENT_CLIENT_ID` 和 `OAUTH_MANAGEMENT_CLIENT_SECRET`，还会尝试调用 `DELETE /api/v2/grants?user_id=...` 撤销该用户在 Auth0 的授权记录（需要 Management 应用具备 `delete:grants` 权限）。若未配置 Management API 或缺少 `delete:grants`，Auth0 侧的既有 grant/refresh token 不会被自动清除，失败只记日志不阻断合并；此时仍需注意重新授权后的旧客户端会话。
 
 ## Gateway 环境变量
 
@@ -347,6 +413,7 @@ Gateway 角色不授予 `status`、`suspended_at` 和 `suspended_reason` 的 UPD
 | `npm run account -- suspend <owner\|email> <理由…>` | 停用账号。理由 1 至 200 个字符，可以写多个词。 |
 | `npm run account -- restore <owner\|email>` | 恢复停用的账号。 |
 | `npm run account -- applications [offset]` | 查看申请的邮箱、用途、owner 和邀请有效期，每次最多 100 条。 |
+| `npm run account -- approve-waitlist <owner> <verified-email>` | 开通已审核的申请人，核对身份和邮箱。 |
 | `npm run account:invite -- <owner\|email> [小时]` | 为该申请签发一次性邀请码，默认 48 小时，可设 1 至 168 小时。 |
 | `npm run access:grant-business -- <owner>` | 把指定 owner 名下的全部授权，整体替换成当前定义的业务授权，不是追加。以后新增的能力不会自动加上。只对不走账号路径的 owner 有意义，例如运营者或本地开发身份 `local-developer`；账号的授权由 `group:eigos-accounts` 决定。对持有 `manage_definition` 的运营者或发布者（默认是 `deployment`，可用 `EIGOS_PUBLISHER_SUBJECT` 改）执行，会撤掉它的 `manage_definition`。 |
 
@@ -364,43 +431,31 @@ Gateway 角色不授予 `status`、`suspended_at` 和 `suspended_reason` 的 UPD
 
 ### 账号组
 
-Beta 账号开通并授权 Grok 后，自动使用 `group:eigos-accounts` 的统一业务能力。账号令牌和 Worker 任务加载这个组的资源授权。
+普通账号通过 `group:eigos-accounts` 使用固定的 Beta 共享查询权限。Gateway 和 Worker 在读取这组授权时按固定清单筛选。可用 `access:configure` 将业务资源授权显式加到 `group:eigos-account-actions`，或加到 `account-actions:<owner>` 供指定账号使用。两处业务授权允许应用 Action、执行 Function、读取对象与读取来源。Ontology 发布只同步共享查询组。普通账号的数据仍按 owner 隔离。
 
-- **资源授权没有作用。** `access:configure` 的 JSON 里 `subjects[].grants` 给账号 owner 写的资源授权，以及 `access:grant-business` 写给它的业务授权，对它的 Grok 访问都不起作用。目前没有只对某一个账号增减资源授权的办法。
-- **`memberships` 照常按 owner 生效。** `access:configure` 的 JSON 里 `memberships`（给 owner 配的组和标记，对象策略用）仍然按 owner 读取，对账号同样有效。memberships 里的组只影响对象策略，账号不会因加入某个组而得到该组的资源授权。
+运营者使用 `npm run account -- sync-beta-grants` 将组授权整组替换为当前 Eigos 发布中存在的固定权限。`npm run ontology:publish` 和 `npm run ontology:activate -- <release>` 对业务 Ontology 做同样的同步。其他 Ontology 的发布和 `ontology:prepare` 跳过同步。分支提案合并继续保留授权记录，必要时可以在合并后运行同步命令。新增 Function、Action、来源或对象不会进入 Beta 权限。以前的 `grant-restaurant-search` 命令是同步命令的兼容别名。
 
-同步规则：
-
-- 只有运营者命令会同步这个组。`npm run ontology:publish` 和 `npm run ontology:activate -- <release>` 成功后，如果激活的是业务 Ontology（`Eigos`），这个组的授权被整组替换为当前定义的业务授权。其他 Ontology（例如公共地点）的发布和激活不改动这个组，`ontology:prepare` 也不同步。
-- 业务授权包括：`Eigos` 的 `view_definition`，业务对象的 `view_objects`，业务 Function 的 `execute_function`，业务 Action 的 `apply_action`，以及这些 Function 用到的来源的 `read_source`。不含 `edit_definition` 和 `manage_definition`。沙箱资源只在 `EIGOS_AGENT_SANDBOX_ENABLED=true` 的本地开发环境里包含。
-- 整组替换意味着手工写在这个组上的授权，会在下一次发布或激活时被覆盖。不要再用 `access:configure` 配置 `group:eigos-accounts`。旧组 `group:eigos-member-queries` 不再使用，`db:upgrade` 把它的授权移到新组。
-- 升级后，新组先保留从旧组迁来的授权，直到下一次发布或激活才换成业务授权。要马上同步，对当前生效的 release 再运行一次 `npm run ontology:activate -- <release>`。整组替换会把旧组受限的授权扩大到全部业务能力：所有业务 Function 和 Action（包括 `apply_action`），以及这些 Function 用到的全部来源。旧组原来只给了一部分能力的部署，要在授权时让用户确认，见「需要授权的操作」。
-- **分支提案合并之后，运营者要再同步一次。** 提案的 `merge` 在运行角色下激活新版本，运行角色不能写授权表，所以 `merge` 不同步这个组，也不改任何授权行。合并之后，用管理角色运行 `npm run ontology:activate -- <release>`，`<release>` 是 `merge` 返回的 `release`。对已经生效的 release 再激活是允许的。合并到这次激活之间，账号拿不到新版本新增的业务能力的授权。
-
-确认同步，用两条查询，`<schema>` 是 `EIGOS_PG_SCHEMA`：
+可从 `resource_grants` 核对组的逐项权限。
 
 ```sql
-SELECT release FROM <schema>.ontology WHERE id='Eigos';
-SELECT count(*) FROM <schema>.resource_grants WHERE subject='group:eigos-accounts';
+SELECT permission, resource FROM <schema>.resource_grants
+WHERE subject='group:eigos-accounts' ORDER BY permission, resource;
 ```
 
-- 第一条给出业务 Ontology 当前的 release，就是 `ontology:activate` 要用的 `<release>`。`ontology` 表里每个 Ontology 各有一行，必须带 `WHERE id='Eigos'`。拿别的 Ontology（例如公共地点）的 release 运行 `ontology:activate`，命令照常成功，但会静默跳过这个组的同步。
-- 第二条是这个组现有的授权条数，0 表示还没同步过。运行 `ontology:activate` 之后，它应当等于当前定义的业务授权条数。分支合并新增了能力，或升级换掉了旧组的授权时，同步前后的条数通常不同，可以用它看同步有没有发生。`ontology:activate` 的输出里没有同步结果，只能这样查。
-
-账号读取没有 Beta 默认连接的来源时，仍需给该 owner 配置有效期明确的来源绑定，见 [供应商连接](service-planning.md#供应商连接)。账号无需提供供应商账号凭据。授权范围延续现有 Ontology 权限实现，参考 [Palantir 应用权限](https://www.palantir.com/docs/foundry/developer-console/permissions)。
+共享查询组包含飞猪和高德的来源读取权限、五项查询用到的 Function、结果对象和三个保存查询结果的 Action。查询 Action 在执行时检查对应 Function，拒绝附带声明规则或外部效果的定义。使用其他 Action 时照常检查业务资源权限、提交条件及供应商授权。部署带外部效果的账号 Action 时，为 Indexer 的运行角色提供读取账号状态所需的最小 SELECT 权限。参见 [Palantir 应用权限](https://www.palantir.com/docs/foundry/developer-console/permissions)。
 
 ### Beta 默认只读服务
 
-兑换邀请码、验证邮箱并启用 Agent 接入后，账号可使用平台启用的默认查询。飞猪默认模式是 FlyAI trial，支持航班和酒店查询。高德应用凭据仅用于天气、地点和餐厅搜索涉及的只读地图接口。已配置给该账号的专属连接优先，专属连接失效时要求恢复该连接。停用账号或撤销 Agent 接入会关闭默认查询。
+客户验证登录并通过审核，启用 Agent 接入后，账号可使用平台启用的默认查询。通过邀请码开通的账号同样适用。飞猪默认模式是 FlyAI trial，支持航班和酒店查询。高德应用凭据仅用于天气、地点和餐厅搜索涉及的只读地图接口。已配置给该账号的专属连接优先，专属连接失效时要求恢复该连接。停用账号或撤销 Agent 接入会关闭默认查询。
 
 Gateway 和 Worker 由运营统一配置：
 
 - `EIGOS_BETA_FLYAI_TRIAL_UNTIL` 填写 UTC ISO 截止时间。到期后试用查询关闭。
 - `EIGOS_BETA_AMAP_CONNECTION_FILE` 指向平台的私有高德查询配置，字段为 `active`、`expiresAt`、`keyFile` 和 `keySha256`。该配置由服务端持有。
 - 运行角色需读取 `accounts`（现有权限）及 `member_invitations.redeemed_by`。由管理角色授予最小范围的 `GRANT SELECT (redeemed_by) ON <schema>.member_invitations TO <gateway_role>, <worker_role>;`。
-- 用管理角色运行 `npm run account -- grant-restaurant-search`，向 Beta 组补充已发布的餐厅搜索和读回权限。
+- 用管理角色运行 `npm run account -- sync-beta-grants`，同步五项查询和读回权限。
 
-MCP 的 `search_restaurants` 用高德查询门店和地址。A2A 用户也可以用文本任务查询。交易操作继续使用对应的专属连接和逐次批准。
+MCP 的 `search_restaurants` 用高德查询门店和地址。A2A 用户也可以用文本任务查询。滴滴 PA 试点使用单独启用的业务授权。见 [原 PA 的滴滴连接](didi-ride-followup.md#原-pa-的滴滴连接)。
 
 ## 账号页和 Gateway 的提示
 
@@ -453,7 +508,7 @@ Gateway 按下表的顺序检查，第一个不通过的就是返回的 `reason`
 | `reason` | `error` | 含义和处理 |
 | --- | --- | --- |
 | `signup_closed` | `EIGOS sign-up is closed` | `closed` 模式，账号不存在。要开放注册，改 `EIGOS_SIGNUP`。 |
-| `invite_required` | `Redeem an EIGOS invitation on the account page first` | `invite` 模式，账号还没开通。发邀请码。 |
+| `invite_required` | `Sign in on the account page to join the EIGOS waiting list. Access opens after review.` | 新账号等待审核。 |
 | `operator_account` | `Operator accounts use their existing client` | 这个 owner 有 `Eigos` 定义授权，是运营者。继续使用原来的客户端令牌。 |
 | `account_suspended` | `This EIGOS account is suspended` | 账号已停用。运营者确认后 `npm run account -- restore`。 |
 | `client_not_allowed` | `This client is not allowed for EIGOS accounts` | 令牌不是 Grok 公共客户端（`OAUTH_MEMBER_MCP_CLIENT_ID`）为 MCP audience 签发的，也不是运营者用原有客户端签发的。令牌本身合格时，访问 `/mcp` 和 `/identity` 以外的路径也是这个原因：Grok OAuth 令牌只能用这两个路径。通用接入令牌只可使用 `/mcp`、`/a2a` 和 `/identity`。 |
@@ -485,13 +540,37 @@ Gateway 按下表的顺序检查，第一个不通过的就是返回的 `reason`
 
 如果每次登录都是 `Identity provider rejected the authorization code`，常见原因是门户应用的 client secret（`OAUTH_MEMBER_CLIENT_SECRET`）、令牌端点认证方式（`client_secret_post`）或回调地址不对。如果重发总是失败，常见原因是 Management 应用的凭据不对、没有被授权使用 Auth0 Management API 或缺少 `update:users`，以及自定义域名的部署没有设置 `OAUTH_MANAGEMENT_DOMAIN`。
 
+### Auth0 线上登录排障清单
+
+遇到线上登录或授权异常时，按下面五项逐一核对：
+
+1. **回到 `/account?status=tenant`（缺少 tenant claim）**：
+   - 确认 `deploy/auth0/post-login.cjs` 已部署并拖入 Auth0 的 **Login / Post Login** Flow。
+   - 核对 Action secrets：`EIGOS_CLIENT_IDS` 是否包含门户客户端 `OAUTH_MEMBER_CLIENT_ID`（及 OAuth 客户端），`EIGOS_AUDIENCES` 是否包含 `https://<gateway>/mcp`（启用 A2A OAuth 时含 `/a2a`），`DEFAULT_TENANT` 是否非空。
+   - 核对 Action 的 `TENANT_CLAIM` 与 Gateway 的 `OAUTH_TENANT_CLAIM` 是否完全一致（默认 `tenant_id`）。
+   - 查看 Auth0 Monitoring → Logs 中对应登录事件的 Action 执行日志，确认没有因缺少 secret 或 Management API 异常中断。
+2. **回到 `/account?status=login`（登录未完成）**：
+   - 先看 Gateway 标准错误日志是否有 `EIGOS account: sign-in could not be completed: <原因>`：
+     - **没有日志**：说明请求在发往 Auth0 换 token 前就失败了（`__Host-eigos-account-login` Cookie 缺失/过期、`state` 不匹配或缺少 `code`）。重点检查站点是否为 HTTPS、反向代理是否改写或丢弃 `Set-Cookie`/`Cookie`、以及多实例 Gateway 的 `EIGOS_PORTAL_SECRET` 是否完全一致。
+     - **`Identity provider rejected the authorization code`**：核对 `OAUTH_MEMBER_CLIENT_SECRET`、Auth0 门户应用的 Token Endpoint Authentication Method（须为 `Post` / `client_secret_post`）以及 Allowed Callback URLs 是否精确匹配 `https://<gateway>/account/callback`；单次重放/刷新旧回调 URL 也会触发此提示。
+     - **`unexpected "aud" claim value` / `signature verification failed` / `TimeoutError`**：核对 `OAUTH_ISSUER`（须带结尾 `/`）、`OAUTH_JWKS_URL`（同源）和 `OAUTH_MEMBER_CLIENT_ID`，以及 Gateway 到 Auth0 的出站网络连通性。
+3. **`EIGOS_TRUST_PROXY` 与反向代理问题**：
+   - 表单提交返回 403 `Origin is not permitted` 或 `Host is not configured`：确认反向代理透传了原始 `Host`（启用 `EIGOS_TRUST_PROXY` 时为 `X-Forwarded-Host`）且未改写 `Origin`。
+   - 代理后所有用户共享每分钟/每小时限流额度（误触发 `429`）：确认已设置合法的 `EIGOS_TRUST_PROXY`（跳数如 `1`，或 `loopback, 10.0.0.0/8` 等白名单；不要写 `true`/`false`/`/0`，否则 Gateway 与 Worker 均会拒绝启动）。
+4. **`OAUTH_MANAGEMENT_DOMAIN`（自定义域名部署）**：
+   - 当 `OAUTH_ISSUER` 使用 Auth0 自定义域名时，Auth0 Management API 及其 audience 仍位于租户默认域名（`<tenant>.<region>.auth0.com`）。
+   - 必须同时在 Gateway 设置 `OAUTH_MANAGEMENT_DOMAIN`（小写纯主机名，不带 `https://`、路径或端口）并在 Action 中将 `MANAGEMENT_DOMAIN` 设为同一域名；否则重发验证邮件和 Auth0 grant 撤销都会失败。
+5. **Auth0 grant 撤销（账号合并与撤销接入）**：
+   - 账号合并确认阶段会调用 `DELETE /api/v2/grants?user_id=<encoded>` 尝试撤销原账号在 Auth0 的授权记录；Gateway 日志若出现撤销失败提示，请检查 Management 应用是否已授予 `delete:grants`（以及 `update:users`）权限、凭据是否有效、`OAUTH_MANAGEMENT_DOMAIN` 是否正确。
+   - 撤销失败不会阻断合并，但旧客户端在 Auth0 侧的 grant 需由运营在 Auth0 Dashboard → Users → Authorized Applications 手动核对并撤销，用户随后在 `/account` 重新授权或重新生成永久接入令牌即可。
+
 ## 验收
 
-验收只做真实查询和 synthetic 执行，不写外部日历，不真实报名、下单或付款。验收前给测试 owner 配置有效期明确的 [FlyAI trial 来源绑定](service-planning.md#供应商连接)。每一项记录结果和标识，不记录令牌、邮箱、验证链接或任何凭据。
+验收做真实查询和 synthetic 执行。用没有专属飞猪或高德连接的受邀账号，核对机票、酒店、天气、地点和餐厅五项查询。用通用 Action 提交滴滴业务时，核对未获业务授权的账号被拒绝，获授权的账号由原 PA 提供连接引用并续接。用合成供应商验证独立的叫车确认和读回。记录结果和标识，凭据、邮箱和验证链接留在原系统。
 
-全程使用 `invite`。每个测试账号独立申请、兑换邀请码和授权 Grok。
+全程使用 `invite`。每个测试账号独立进入 Waiting List，通过审核后授权 Grok。
 
-1. 用新 Google 账号注册并提交申请。运营在 `applications` 查到申请后单独发码。兑换后 `account show` 返回 `active`。
+1. 使用合成身份完成验证登录。账号页显示 Waiting List，运营在 `applications` 查到记录后用 `approve-waitlist` 审核放行。随后 `account show` 返回 `active`。
 2. 用新邮箱加密码注册。验证前只看到验证提示。验证后，使用其他邮箱的申请应被拒绝。使用已验证邮箱申请后，另一个账号无法兑换该申请的码，重发后旧码失效。
 3. 用同一个邮箱换另一种方式登录，按合并页提示用原来的方式登录。合并后仍使用原 owner，原来授权过 Grok 的账号显示「重新授权 Grok」。
 4. 先在账号页授权 Grok，再在 Grok Bot 里添加连接并问一次只读航班查询。用原 `taskId` 读回结果，结果带来源证据，并在同一对话交付。

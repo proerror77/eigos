@@ -3,6 +3,10 @@
 !package-lock.json
 !.npmrc
 !tsconfig.json
+!vendor/
+!vendor/mdn-foundry/
+!vendor/mdn-foundry/**
+!scripts/materialize-foundry.mjs
 !Dockerfile
 !.dockerignore
 !apps/
@@ -10,5 +14,12 @@
 !packages/
 !packages/**
 !scripts/build.mjs
+!scripts/build-engine.mjs
+!scripts/manage-installation.ts
+!scripts/generate-ontology-sdk.ts
+!scripts/eigos-administration.ts
 !scripts/ontology.ts
+!scripts/ontology-governance.ts
+!scripts/migrations/
+!scripts/migrations/**
 !scripts/account-command.ts

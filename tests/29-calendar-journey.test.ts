@@ -168,7 +168,7 @@ test('the same PA task advances, replaces, or withdraws its calendar reminder an
     assert.equal(longer.reminder?.prepareAt, f.at(20));
     assert.equal(longer.reminder?.cause, 'route_estimate_changed');
     assert.deepEqual((await recheck()).reminder, longer.reminder);
-    const count = f.calls.filter(c => c.name === 'maps_direction_driving').length;
+    const count = f.calls.filter(c => c.name === '/v5/direction/driving').length;
     assert.equal(count, 3);
 
     f.route.condition = '小雨';

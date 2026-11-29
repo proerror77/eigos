@@ -98,6 +98,18 @@
 
 `SemanticSearch.index` 接收 `{name, objects: [{type,id}]}`，每次最多一百个对象。服务只把有权限读取的文本交给嵌入 Function。模型调用发生在业务写锁之外，写入向量前在事务中重新验证对象 revision、文本摘要及权限。每个对象单独提交，批次中途失败后可重新提交同一组对象。
 
+### 增量语义索引（Funnel 05.4）
+
+除了按需调用 `semantic_index`，也可以通过 `semantic_enable_auto_index`（`{name, backfill?}`）与 `semantic_disable_auto_index`（`{name}`）为当前发布开启基于 `change_commits` 的增量维护：
+
+- **游标表：** `semantic_index_cursors` 记录每个 `(ontology, release, name, owner)` 的消费位置 `position`、主体的存储凭据、首次回填状态（`backfill_pending` / `backfill_cursor`）以及错误隔离状态（`active` / `paused` / `error`）。发布准备与追赶通过 `copySemanticIndexes` 一并复制。
+- **增量同步：** Indexer 中的 `SemanticIndexer` 在收到 `eigos_changes` 通知或定时扫查时消费变更窗口（批量写入时自适应收缩窗口 `500 → 25 → 1`）：
+  - 若对象只修改了非索引字段（`text_digest` 未变），直接推进 `semantic_vectors.revision` 而不重复调用嵌入模型；
+  - 若索引文本变化，重新调用版本化嵌入 Function 并在事务中校验最新 revision 与权限后写入；
+  - 若对象被删除、不可见、文本为空/非字符串或因密级标签被外部模型出境策略拦截，自动清理过期向量。
+- **日志保留：** 处于 `active` 状态的 `semantic_index_cursors.position` 纳入 `LogRetention.boundary()`，防止未消费提交被提前归档。
+- **权限：** `initializeSemantic(db)` 创建 `semantic_index_cursors` 表；Gateway 与 Indexer 的运行角色需要对该表的 SELECT、INSERT、UPDATE、DELETE 权限。
+
 `SemanticSearch.search` 接收 `{name,text,limit,from?}`。服务先调用同一版本的嵌入 Function，将查询文本变成向量，然后从当前有权限读取的对象中选取仍有效的向量并计算余弦相似度。文档切片索引可通过 `from` 沿已发布的 Link 限定到具体业务对象。范围和权限都在选取前 K 项之前应用。对象已更新、已删除、文本属性被隐藏或模型绑定变化时，旧向量被排除。更新对象后重新调用 `index` 即可补充向量。 [按业务对象检索文档](document-versions.md)
 
 精确余弦检索最多扫描 10,000 个授权对象。响应保留 `search: "exact_cosine"`，并用 `backend` 报告 `jsonb` 或 `pgvector`。`status` 返回当前视图中具有有效向量的授权对象数量、模型版本、绑定和维度。HTTP、MCP 和工作台可用 `scenarioId` 查询方案。方案只使用与当前视图的对象修订和可见文本匹配的向量。

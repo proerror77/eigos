@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, SourceReadFailure, digest } from '../../core/identity.js';
 import { objectRefSchema, type ObjectRef } from '../../ontology/schema.js';
-import { marketplaceComparisonType, marketplaceOfferType, marketplaceServiceCatalog, serviceCatalog, travelOfferSearchType, travelOfferSources } from '../../ontology/services.js';
+import { marketplaceComparisonType, marketplaceOfferType, marketplaceServiceCatalog, searchLinkRole, serviceCatalog, travelOfferSearchType, travelOfferSources } from '../../ontology/services.js';
 import {
   attachServiceInput,
   marketplaceComparisonInput,
@@ -261,7 +261,8 @@ export function serviceFunctions(db: Database, resolve: ServiceResolver, getSour
       try {
         const supplierAccess = await context.objects.access.fork();
         const objects = new Objects(db, context.objects.model, supplierAccess);
-        const [page] = await objects.follow(search, service.source);
+        const link = context.objects.model.links.get(marketplaceComparisonType + service.result);
+        const [page] = await objects.follow(search, link?.from.name ?? searchLinkRole(service.result));
         if (!page) throw new Conflict('Marketplace result page is unavailable');
         const result = await readSearch(page.ref, { ...context, objects });
         await supplierAccess.refresh();
@@ -324,7 +325,9 @@ export function serviceFunctions(db: Database, resolve: ServiceResolver, getSour
     const record = await context.objects.read(search);
     const outcomes = travelOfferSearchOutcomes.parse(record.properties.outcomes);
     const pages = await Promise.all(outcomes.filter(outcome => outcome.status === 'searched').map(async ({ source }) => {
-      const [page] = await context.objects.follow(search, source);
+      const service = travelOfferSources.find(item => item.source === source)!;
+      const link = context.objects.model.links.get(travelOfferSearchType + service.result);
+      const [page] = await context.objects.follow(search, link?.from.name ?? searchLinkRole(service.result));
       if (!page) throw new Conflict('Travel search result page is unavailable');
       return readSearch(page.ref, context);
     }));
