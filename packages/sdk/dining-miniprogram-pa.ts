@@ -3,7 +3,8 @@ import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { Conflict, digest } from '../core/identity.js';
 import {
-  diningMiniProgramCapabilities as capabilities, diningMiniProgramObservation, diningMiniProgramRead, diningMiniProgramTestRequest,
+  diningMiniProgramCapabilities as capabilities, diningMiniProgramObservation, diningMiniProgramRead,
+  diningMiniProgramTestCancelRequest, diningMiniProgramTestRequest,
 } from '../ontology/dining-reservations.js';
 import { diningSandbox, diningSandboxOrigin } from '../capabilities/dining/sandbox.js';
 import type { OntologyClient } from './client.js';
@@ -50,9 +51,12 @@ export class DiningMiniProgramPA {
       if (!this.options.readAvailability) throw new Conflict('Configure the PA’s Android mini-program reader');
       return diningMiniProgramObservation.parse(await this.options.readAvailability(diningMiniProgramRead.parse(request.input), signal));
     }
-    if (request.capability !== capabilities.lookupTest && request.capability !== capabilities.submitTest)
+    if (request.capability !== capabilities.lookupTest && request.capability !== capabilities.submitTest &&
+        request.capability !== capabilities.cancelTest)
       throw new Conflict('This request is outside the PA’s dining mini-program capabilities');
-    const input = diningMiniProgramTestRequest.parse(request.input);
+    const isCancel = request.capability === capabilities.cancelTest;
+    const cancelInput = isCancel ? diningMiniProgramTestCancelRequest.parse(request.input) : undefined;
+    const input = cancelInput ?? diningMiniProgramTestRequest.parse(request.input);
     const configuration = diningMiniProgramPASandbox.parse(this.options.sandbox);
     if (input.testId !== configuration.id) throw new Conflict('This request belongs to a different test merchant');
     const sandbox = diningSandbox(configuration.origin, configuration.timeZone);
@@ -68,21 +72,27 @@ export class DiningMiniProgramPA {
     const info = await lstat(configuration.privateDirectory);
     if (!info.isDirectory() || info.mode & 0o077 || info.uid !== process.getuid?.())
       throw new Conflict('Use a private directory owned by the PA for test submissions');
-    const filename = join(configuration.privateDirectory, digest([input.testId, input.reference]) + '.dispatched');
+    const claimParts = isCancel ? [input.testId, input.reference, 'cancel'] : [input.testId, input.reference];
+    const filename = join(configuration.privateDirectory, digest(claimParts) + '.dispatched');
     const claimed = () => lstat(filename).then(() => true, error => {
       if (error.code === 'ENOENT') return false;
       throw error;
     });
     if (await claimed()) return { status: 'unknown' };
+    const dispatchWithClaim = async <T>(send: () => Promise<T>) => {
+      if (digest(await this.pending(request.taskId, signal)) !== digest(request))
+        throw new Conflict('The original test dispatch is no longer pending');
+      signal.throwIfAborted();
+      const claim = await open(filename, 'wx', 0o600);
+      try { await claim.sync(); } finally { await claim.close(); }
+      return send();
+    };
     try {
-      await sandbox.submit(input.terms, input.reference, signal, async send => {
-        if (digest(await this.pending(request.taskId, signal)) !== digest(request))
-          throw new Conflict('The original test dispatch is no longer pending');
-        signal.throwIfAborted();
-        const claim = await open(filename, 'wx', 0o600);
-        try { await claim.sync(); } finally { await claim.close(); }
-        return send();
-      });
+      if (isCancel) {
+        await sandbox.cancel(input.terms, input.reference, cancelInput!.reason, signal, dispatchWithClaim);
+      } else {
+        await sandbox.submit(input.terms, input.reference, signal, dispatchWithClaim);
+      }
       return { status: 'attempted' };
     } catch (error) {
       signal.throwIfAborted();

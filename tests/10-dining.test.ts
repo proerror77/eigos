@@ -167,8 +167,8 @@ test('a dining day trip uses read-only sources and one PA task through reviewed 
     assert.equal((meal.properties.dining as Record<string, unknown>).taskId, task.id);
     assert.equal((await live.read(result.plan.ref)).properties.state, 'confirmed');
     assert.deepEqual(searches, ['苏州 阳澄湖 大闸蟹 餐厅']);
-    assert(reads.some(call => call.name === 'maps_weather'));
-    assert(reads.filter(call => call.name === 'maps_direction_driving').length >= 2);
+    assert(reads.some(call => call.name === '/v3/weather/weatherInfo'));
+    assert(reads.filter(call => call.name === '/v5/direction/driving').length >= 2);
     assert.equal(active.provider.calls.length, 0);
     assert.equal((await active.db.query(`SELECT count(*)::int AS count FROM ${active.db.schema}.external_operations`)).rows[0]!.count, 0);
     assert.equal((await active.db.query(`SELECT count(*)::int AS count FROM ${active.db.schema}.action_effects`)).rows[0]!.count, 0);

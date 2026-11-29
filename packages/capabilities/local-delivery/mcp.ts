@@ -4,7 +4,9 @@ import { z } from 'zod';
 import { Conflict, digest } from '../../core/identity.js';
 import { readPrivateSourceFile } from '../../core/private-source.js';
 import type { LocalDeliveryProvider } from '../../ontology/local-delivery.js';
+import { sha256Digest } from '../../ontology/primitives.js';
 import type { FunctionContext } from '../../runtime/functions.js';
+import type { ProviderBudgets } from '../../runtime/provider-budgets.js';
 
 export type DeliveryConnectionPaths = Partial<Record<LocalDeliveryProvider, string | undefined>>;
 
@@ -18,7 +20,7 @@ const bindingSchema = z.strictObject({
   tokenFile: z.string().min(1),
   allowOrders: z.boolean().optional(),
   allowPayment: z.boolean().optional(),
-  tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  tokenSha256: sha256Digest,
 });
 
 const reads = [
@@ -56,7 +58,14 @@ export class DeliveryReadFailure extends Conflict {
   }
 }
 
-export async function configuredDelivery(path: string | undefined, provider: LocalDeliveryProvider, ctx: FunctionContext) {
+export async function configuredDelivery(
+  path: string | undefined,
+  provider: LocalDeliveryProvider,
+  ctx: FunctionContext,
+  budgets?: ProviderBudgets,
+) {
+  if (ctx.objects.model.scenario)
+    throw new Conflict('Read external sources before opening a scenario; scenario Functions only use Ontology data');
   const grant = async () => {
     ctx.signal.throwIfAborted();
     await ctx.assertCurrent?.();
@@ -82,6 +91,10 @@ export async function configuredDelivery(path: string | undefined, provider: Loc
     }
   };
   await grant();
+  if (budgets) {
+    await budgets.take(ctx.principal.owner, provider);
+    ctx.signal.throwIfAborted();
+  }
   const connection = await load();
   const assertBinding = async () => {
     if ((await load()).id !== connection.id) throw new Conflict('Delivery connection changed');

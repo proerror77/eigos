@@ -1,7 +1,7 @@
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import {
-  currentPersonalPlaceVersionLink, personalPlaceHistoryLink, personalPlaceInput, personalPlaceRecord,
-  personalPlaceType, personalPlaceVersionRecord, personalPlaceVersionRef, personalPlaceVersionType,
+  attachPersonalPlaceLocationInput, currentPersonalPlaceVersionLink, personalPlaceHistoryLink, personalPlaceInput,
+  personalPlaceRecord, personalPlaceType, personalPlaceVersionRecord, personalPlaceVersionRef, personalPlaceVersionType,
 } from '../ontology/personal-places.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import type { FunctionContext, FunctionHandler } from '../runtime/functions.js';
@@ -26,7 +26,8 @@ export const savePersonalPlace: FunctionHandler = (raw, ctx) => {
     if ((existing?.revision ?? 0) !== expectedRevision) throw new Conflict('The saved place changed; read its current revision');
     if (existing) {
       const current = await currentPersonalPlaceVersion(graph, ref);
-      const previous = personalPlaceVersionRecord.parse(current.properties);
+      const { location: _location, ...withoutLocation } = current.properties;
+      const previous = personalPlaceVersionRecord.parse(withoutLocation);
       if (previous.address === address && previous.city === city) return;
       await graph.unlink({ type: currentPersonalPlaceVersionLink, from: ref, to: current.ref });
       await graph.edit(ref, existing.revision, { currentVersionNumber: version });
@@ -36,5 +37,18 @@ export const savePersonalPlace: FunctionHandler = (raw, ctx) => {
     const snapshot = { type: personalPlaceVersionType, id: digest([ref.id, version]) };
     await graph.create(snapshot, personalPlaceVersionRecord.parse({ id: snapshot.id, role, name, address, city, version }));
     await graph.linkBatch([personalPlaceHistoryLink, currentPersonalPlaceVersionLink].map(type => ({ type, from: ref, to: snapshot })));
+  });
+};
+
+export const attachPersonalPlaceLocation: FunctionHandler = (raw, ctx) => {
+  if (!ctx.edit || ctx.objects.model.scenario) throw new Conflict('Attach a verified personal place location in the live Ontology');
+  const { version, expectedRevision, location } = attachPersonalPlaceLocationInput.parse(raw);
+  const ref = personalPlaceVersionRef.parse(version);
+  return ctx.edit(ref, async graph => {
+    const existing = await graph.read(ref);
+    if (existing.revision !== expectedRevision) {
+      throw new Conflict('The saved place version changed; read its current revision');
+    }
+    await graph.edit(ref, existing.revision, { location });
   });
 };

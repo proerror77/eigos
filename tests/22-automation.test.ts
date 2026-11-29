@@ -1,3 +1,4 @@
+import { readV50 } from './fixtures/history/v50.js';
 import { restaurantServices } from '../packages/ontology/restaurant-services.js';
 import { amapObservationDefinition } from '../packages/ontology/amap-observations.js';
 import { tableCheckReservations } from '../packages/ontology/tablecheck-reservations.js';
@@ -37,15 +38,16 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { Scenarios, initializeScenarioLifecycle } from '../packages/runtime/scenarios.js';
 import { decisionEvidenceSchema } from '../packages/runtime/decision-evidence.js';
 import { ExecutionTrace } from '../packages/runtime/execution-trace.js';
-import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
+import { Automation, initializeAutomation, saveRuleSchema } from '../packages/runtime/automation.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
+import { ProcessNotifications } from '../packages/runtime/process-notifications.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
 import { createCapabilities } from '../packages/capabilities/index.js';
 import type { ObjectRef } from '../packages/ontology/schema.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { addProcessLogs, processLogTarget } from '../packages/ontology/process-definition.js';
-import { bookImmediateRideAction, immediateOrderLink, immediateRideInterface, immediateRideType } from '../packages/ontology/didi-immediate-ride.js';
+import { bookImmediateRideAction, immediateOrderLink, immediateRideInterface, immediateRideType, reconcileImmediateRideAction, reconcileImmediateRideFunction } from '../packages/ontology/didi-immediate-ride.js';
 import { didiReadDefinitions } from '../packages/ontology/didi-reads.js';
 import { didiOrderDefinitions } from '../packages/ontology/travel.js';
 import { calendarJourneyDefinition } from '../packages/ontology/calendar-journey.js';
@@ -65,6 +67,8 @@ import { mapFunctions } from '../packages/ontology/maps.js';
 import { rideWatchDefinition, rideWatchType } from '../packages/ontology/ride-watch.js';
 import { fliggyServicesDefinition, marketplaceDefinition } from '../packages/ontology/services.js';
 import { checkWorkflowDependencies } from '../packages/runtime/workflow-compatibility.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { dispatchAutomation } from '../apps/indexer/dispatch.js';
 
 async function setup() {
   const f=await fixture();await initializeActionUndo(f.db);await initializeScenarioLifecycle(f.db);await initializeAutomation(f.db);
@@ -89,6 +93,23 @@ test('workflow submission and concurrent workers preserve a single authorized Ac
     assert.equal(rows[0]!.state,'completed');assert.equal(rows[0]!.step,1);
     assert.equal((await f.db.query(`SELECT count(*)::int count FROM ${f.db.schema}.actions WHERE request_id=$1`,['workflow:'+run.id+':0'])).rows[0]!.count,1);
     assert.equal((await f.automation.list(await Access.load(f.db,principal),f.model,'workflow_runs')).items.length,1);
+  }finally{await f.close();}
+});
+
+test('a workflow run logs its claim, queue time, stages and database profile under one attempt',async t=>{
+  const f=await setup();try{
+    const run=await f.automation.run(f.access,f.model,{workflow:f.workflow.id,object:f.source,requestId:'profiled-run'});
+    const logger=t.mock.method(console,'info',(_line:string)=>{});
+    assert.equal(await f.automation.runOne(),true);
+    const records=logger.mock.calls.map(call=>JSON.parse(call.arguments[0]));
+    const claim=records.find(row=>row.event==='workflow_claim'),finish=records.find(row=>row.event==='workflow_finish');
+    assert.equal(claim.workflowRunId,run.id);assert.equal(finish.workflowRunId,run.id);assert.equal(finish.attemptId,claim.attemptId);
+    assert.equal(claim.queuedMs,Date.parse(claim.claimedAt)-Date.parse(claim.runAvailableAt));
+    assert(Number.isFinite(Date.parse(claim.runCreatedAt)));
+    assert(finish.durationMs>=0&&finish.db.statements>0&&finish.db.editLockHoldMs>=0);
+    const stages=records.filter(row=>row.event==='stage_timing');
+    assert(stages.some(row=>row.stage==='action_apply'&&row.operation==='CopyRoute'&&row.db.statements>0));
+    assert(stages.every(row=>row.workflowRunId===run.id&&row.attemptId===claim.attemptId));
   }finally{await f.close();}
 });
 
@@ -359,6 +380,28 @@ test('a second published process and Action reuse related dispatch and invalidat
   }
 });
 
+test('a related process rule replays from a committed history sequence without repeating earlier transitions', async () => {
+  const f = await processSetup(true);
+  try {
+    const target = { type: 'Route', id: 'dependent' };
+    await f.graph.create(target, { id: target.id, name: 'To review' });
+    await f.graph.link({ type: 'SyntheticRouteDependency', from: f.source, to: target });
+    const related = { path: ['impactedRoutes'], sourceParameter: 'upstream', transitionParameter: 'transition', targetParameter: 'route' };
+    const rule = await f.automation.rule(f.access, f.model, {
+      name: 'Review each stall', enabled: true, process: { type: 'RouteStateLog', to: 'stalled' },
+      effect: { action: 'ReviewDependentRoute', related, input: { revision: { property: '$revision' }, name: { literal: 'Reviewed' } } },
+    });
+    await f.change('stalled'); await f.change('open'); await f.change('stalled');
+    assert.equal(await f.automation.scanOne(), true);
+    const first = (await f.runs()).map(row => String(row.process_trigger.sequence));
+    assert.equal(first.length, 2);
+    const replay = await f.automation.rule(f.access, f.model, { ...rule, replayFrom: first[0] });
+    assert.equal(await f.automation.scanOne(), true);
+    const replayed = (await f.runs()).filter(row => row.process_trigger.revision === replay.revision);
+    assert.deepEqual(replayed.map(row => String(row.process_trigger.sequence)), [first[1]]);
+  } finally { await f.close(); }
+});
+
 test('process rules deliver each committed matching transition between polls and replay checkpoints without duplicates',async()=>{
   const f = await processSetup();
   try {
@@ -367,7 +410,7 @@ test('process rules deliver each committed matching transition between polls and
     await f.change('open');
     const rule = await f.automation.rule(f.access, f.model, {name:'Each stall',workflow:f.workflow.id,
       process:{type:'RouteStateLog',from:'open',to:'stalled'},enabled:true});
-    const initial = (await f.db.query(`SELECT process_cursor::text FROM ${f.db.schema}.object_rules WHERE id=$1`, [rule.id])).rows[0]!.process_cursor;
+    const initial = (await f.db.query(`SELECT process_commit::text,process_cursor::text FROM ${f.db.schema}.object_rules WHERE id=$1`, [rule.id])).rows[0]!;
     await f.change('stalled');
     await f.change('open');
     await f.change('stalled');
@@ -377,7 +420,8 @@ test('process rules deliver each committed matching transition between polls and
     assert.equal(first.length, 2);
     assert.notEqual(first[0]!.process_trigger.sequence, first[1]!.process_trigger.sequence);
     assert(first.every(row=>row.request_id.startsWith('process-rule:')));
-    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET process_cursor=$2,last_scan=NULL WHERE id=$1`, [rule.id,initial]);
+    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET process_commit=$2,process_cursor=$3,last_scan=NULL WHERE id=$1`,
+      [rule.id,initial.process_commit,initial.process_cursor]);
     assert.equal(await f.automation.scanOne(), true);
     assert.deepEqual(await f.runs(), first);
     assert.equal(await f.automation.runOne(), true);
@@ -385,6 +429,56 @@ test('process rules deliver each committed matching transition between polls and
     assert.deepEqual((await f.runs()).map(row=>row.state), ['completed','completed']);
     assert.equal(await f.automation.runOne(), false);
   } finally { await f.close(); }
+});
+
+test('a process scan consumes committed transitions in commit order without waiting for open commits',async()=>{
+  const f=await processSetup();
+  try{
+    const rule=await f.automation.rule(f.access,f.model,{name:'Every stall',workflow:f.workflow.id,process:{type:'RouteStateLog',to:'stalled'},enabled:true});
+    const other={type:'Route',id:'second-route'};await f.graph.create(other,{id:other.id,name:'Second'});
+    const targets=async()=>(await f.db.query(`SELECT object_ref->>'id' AS id FROM ${f.db.schema}.workflow_runs ORDER BY created_at`)).rows.map(row=>row.id);
+    let release!:()=>void,entered!:()=>void,calls=0;
+    const released=new Promise<void>(resolve=>{release=resolve;}),inside=new Promise<void>(resolve=>{entered=resolve;});
+    // The held commit writes its history row first and commits last.
+    const held=f.actions.apply(await Access.load(f.db,principal),f.model,'ChangeRouteState',
+      {route:f.source,revision:(await f.graph.read(f.source)).revision,state:'stalled'},'held-transition',
+      async()=>{if(++calls===2){entered();await released;}});
+    try{
+      await inside;
+      await f.actions.apply(await Access.load(f.db,principal),f.model,'ChangeRouteState',{route:other,revision:1,state:'stalled'},'later-transition');
+      const started=performance.now();
+      assert.equal(await f.automation.scanOne(),true);
+      assert(performance.now()-started<1500,'the scan must not wait for the open commit');
+      assert.deepEqual(await targets(),[other.id]);
+    }finally{release();await held;}
+    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL WHERE id=$1`,[rule.id]);
+    assert.equal(await f.automation.scanOne(),true);
+    assert.deepEqual(await targets(),[other.id,f.source.id],'the earlier-written, later-committed transition is still consumed');
+    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL WHERE id=$1`,[rule.id]);
+    await f.automation.scanOne();
+    assert.equal((await targets()).length,2,'no transition is consumed twice');
+  }finally{await f.close();}
+});
+
+test('a process rule finishes pre-upgrade history by sequence before commit-ordered history',async()=>{
+  const f=await processSetup();
+  try{
+    await f.change('stalled');await f.change('open');
+    // History written before the commit journal existed has no transaction identity and ends at the recorded boundary.
+    await f.db.query(`UPDATE ${f.db.schema}.edit_history SET xact=NULL`);
+    await f.db.query(`UPDATE ${f.db.schema}.change_journal SET legacy_end=(SELECT max(sequence) FROM ${f.db.schema}.edit_history)`);
+    const rule=await f.automation.rule(f.access,f.model,{name:'Replayed stalls',workflow:f.workflow.id,process:{type:'RouteStateLog',to:'stalled'},enabled:true});
+    // A rule saved before that history was written still has to consume it.
+    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET process_commit=0,process_cursor=0 WHERE id=$1`,[rule.id]);
+    await f.change('stalled');
+    assert.equal(await f.automation.scanOne(),true);
+    const triggers=(await f.runs()).map(row=>Number(row.process_trigger.sequence));
+    assert.equal(triggers.length,2);
+    assert(triggers[0]!<triggers[1]!,'the legacy transition comes first');
+    await f.db.query(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL WHERE id=$1`,[rule.id]);
+    await f.automation.scanOne();
+    assert.equal((await f.runs()).length,2);
+  }finally{await f.close();}
 });
 
 test('process dwell starts only for the latest uninterrupted state and reports recorded duration', async () => {
@@ -471,6 +565,205 @@ test('Machinery reconstructs repeated paths, measures dwell and excludes a case 
     assert.equal(restricted.casesTotal, 0);
     assert.equal(restricted.paths.length, 0);
     assert(restricted.transitions.every(edge => edge.count === 0));
+  } finally { await f.close(); }
+});
+
+test('Machinery shows its four views, selects processes by state or last transition, and aggregates node and edge metrics', async () => {
+  const f = await processSetup();
+  try {
+    const definition = structuredClone(f.model.document);
+    definition.objectTypes.find(type => type.apiName === 'Route')!.properties.distance = {
+      description: 'Synthetic distance', schema: { type: 'number' }, required: false,
+    };
+    definition.objectTypes.find(type => type.apiName === 'RouteStateLog')!.machinery = {
+      states: [{ name: 'open' }, { name: 'stalled', dwellSeconds: 600 }, { name: 'done', terminal: true }],
+      transitions: [{ from: null, to: 'open' }, { from: 'open', to: 'stalled' }, { from: 'stalled', to: 'done' }],
+      metrics: {
+        node: { label: 'Distance', aggregation: { op: 'sum', property: 'distance' }, unit: 'km', colors: [{ min: 0, color: 'green' }, { min: 10, color: 'red' }] },
+        edge: { label: 'Routes', aggregation: { op: 'count' } },
+      },
+    };
+    const invalid = structuredClone(definition);
+    invalid.objectTypes.find(type => type.apiName === 'RouteStateLog')!.machinery!.metrics!.node!.aggregation = { op: 'sum', property: 'name' };
+    await assert.rejects(f.metadata.publish(invalid, f.capabilities, f.publisher), /numeric property of the tracked object type/);
+    const model = await f.metadata.publish(definition, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const graph = new Objects(f.db, model, await Access.load(f.db, principal));
+    const [first, second, third] = ['metric-first', 'metric-second', 'metric-third'].map(id => ({ type: 'Route', id }));
+    for (const [ref, distance] of [[first, 4], [second, 6], [third, 12]] as const) await graph.create(ref!, { id: ref!.id, name: ref!.id, distance });
+    const move = async (ref: { type: string; id: string }, ...path: string[]) => {
+      for (const state of path) await f.actions.apply(await Access.load(f.db, principal), model, 'ChangeRouteState',
+        { route: ref, revision: (await graph.read(ref)).revision, state }, randomUUID());
+    };
+    await move(first!, 'open', 'stalled');
+    await move(second!, 'open', 'stalled', 'open');
+    await move(third!, 'open', 'stalled', 'done');
+    const now = Date.now();
+    const analyze = async (input: Record<string, unknown>) => analyzeMachinery(f.db, await Access.load(f.db, principal), model,
+      machineryAnalysisSchema.parse({ type: 'RouteStateLog', from: new Date(now - 3600000).toISOString(), to: new Date(now + 60000).toISOString(), ...input }));
+    type View = { nodes: { state: string; value: number | null; cases?: number; color?: string }[]; edges: { from: string | null; to: string | null; value: number }[] };
+    const nodes = (view: View) => Object.fromEntries(view.nodes.map(node => [node.state, node.value]));
+    const edges = (view: View) => Object.fromEntries(view.edges.map(edge => [`${edge.from}>${edge.to}`, edge.value]));
+
+    const ever = (await analyze({ view: { kind: 'count', scope: 'historical' } })).view!;
+    assert.deepEqual(nodes(ever), { open: 3, stalled: 3, done: 1 });
+    assert.deepEqual(edges(ever), { 'null>open': 3, 'open>stalled': 3, 'stalled>done': 1, 'stalled>open': 1 });
+    // Current counts: the state each process is in, and the transition each made last.
+    const current = (await analyze({ view: { kind: 'count', scope: 'current' } })).view!;
+    assert.deepEqual(nodes(current), { open: 1, stalled: 1, done: 1 });
+    assert.deepEqual(edges(current), { 'null>open': 0, 'open>stalled': 1, 'stalled>done': 1, 'stalled>open': 1 });
+    const waiting = ((await analyze({ view: { kind: 'duration', scope: 'current' } })).view! as View).nodes.find(node => node.state === 'stalled')!;
+    assert.equal(waiting.cases, 1);
+    assert.equal(waiting.color, 'green');
+    const finished = ((await analyze({ view: { kind: 'duration', scope: 'historical' } })).view! as View).nodes.find(node => node.state === 'stalled')!;
+    assert.equal(finished.cases, 2);
+
+    const selected = async (filter: Record<string, unknown>) => (await analyze({ filter })).cases.map(item => item.object.id).sort();
+    assert.deepEqual(await selected({ states: ['stalled', 'done'], current: true }), ['metric-first', 'metric-third']);
+    assert.deepEqual(await selected({ states: ['done', 'stalled'] }), ['metric-first', 'metric-second', 'metric-third']);
+    assert.deepEqual(await selected({ edges: [{ from: 'open', to: 'stalled' }], edgeMode: 'last' }), ['metric-first']);
+    assert.deepEqual(await selected({ edges: [{ from: 'stalled', to: 'open' }, { from: 'stalled', to: 'done' }], edgeMode: 'last' }),
+      ['metric-second', 'metric-third']);
+    assert.deepEqual(await selected({ edges: [{ from: 'stalled', to: 'open' }] }), ['metric-second']);
+
+    // Metrics cover conforming processes only, so the second route, which went back to open, counts nowhere.
+    const { metrics } = await analyze({});
+    assert.equal(metrics?.node?.label, 'Distance');
+    assert.equal(metrics?.node?.unit, 'km');
+    assert.deepEqual(metrics?.node?.values.map(row => { const { state, value, color } = row as { state: string; value: number | null; color?: string };
+      return [state, value, color ?? null]; }), [['open', null, null], ['stalled', 4, 'green'], ['done', 12, 'red']]);
+    assert.deepEqual(metrics?.edge?.values.map(row => { const { from, to, value } = row as { from: string | null; to: string | null; value: number | null };
+      return [from, to, value]; }), [[null, 'open', 2], ['open', 'stalled', 2], ['stalled', 'done', 1], ['stalled', 'open', null]]);
+  } finally { await f.close(); }
+});
+
+test('a dynamic Machinery selection follows the processes as they move, while a static one keeps its cases', async () => {
+  const f = await processSetup();
+  try {
+    const sets = new ObjectSets(f.db), access = () => Access.load(f.db, principal);
+    const now = Date.now();
+    const analysis = machineryAnalysisSchema.parse({ type: 'RouteStateLog', from: new Date(now - 3600000).toISOString(),
+      to: new Date(now + 3600000).toISOString(), filter: { states: ['stalled'], current: true } });
+    await f.change('open');
+    await f.change('stalled');
+    const dynamic = await sets.save(await access(), f.model, { requestId: 'stalled-now', name: 'Stalled now', mode: 'dynamic',
+      set: { op: 'machinery', analysis } });
+    const today = (await analyzeMachinery(f.db, await access(), f.model, analysis, true)).members!;
+    const fixed = await sets.save(await access(), f.model, { requestId: 'stalled-today', name: 'Stalled today', mode: 'static',
+      set: { op: 'refs', objects: today } });
+    const members = async (id: string) => (await sets.evaluate(await access(), f.model, { set: { op: 'saved', id } })).items.map(item => item.ref.id);
+    assert.deepEqual(await members(dynamic.id), [f.source.id]);
+    assert.deepEqual(await members(fixed.id), [f.source.id]);
+    // The route leaves the selected state: the dynamic set follows it, the static one keeps it.
+    await f.change('done');
+    assert.deepEqual(await members(dynamic.id), []);
+    assert.deepEqual(await members(fixed.id), [f.source.id]);
+    // A selection that reads a saved set could reach itself, so it analyzes all readable processes or one object.
+    await assert.rejects(sets.evaluate(await access(), f.model, { set: { op: 'machinery', analysis: { ...analysis, setId: dynamic.id } } }),
+      /analyzes all readable processes or one object/);
+  } finally { await f.close(); }
+});
+
+test('a process container relates parallel processes of the same objects, aligns nested ones, and refuses cycles', async () => {
+  const f = await processSetup();
+  try {
+    const definition = structuredClone(f.model.document);
+    definition.objectTypes.find(type => type.apiName === 'Route')!.properties.priority = {
+      description: 'Synthetic route priority', schema: { type: 'string', enum: ['low', 'high'] }, required: false,
+    };
+    addProcessLogs(definition, [{ type: 'Route', property: 'priority' }, { type: 'RideRequest', property: 'status' }]);
+    const log = (name: string) => definition.objectTypes.find(type => type.apiName === name)!;
+    log('RouteStateLog').machinery = {
+      states: [{ name: 'open' }, { name: 'stalled' }, { name: 'done' }],
+      transitions: [{ from: null, to: 'open' }, { from: 'open', to: 'stalled' }, { from: 'stalled', to: 'done' }],
+      parallel: ['RoutePriorityLog'], subprocesses: [{ link: 'requests', process: 'RideRequestStatusLog' }],
+    };
+    const refused = async (change: (copy: typeof definition) => void, message: RegExp) => {
+      const copy = structuredClone(definition);
+      change(copy);
+      await assert.rejects(f.metadata.publish(copy, f.capabilities, f.publisher), message);
+    };
+    await refused(copy => { copy.objectTypes.find(type => type.apiName === 'RideRequestStatusLog')!.machinery = {
+      states: [{ name: 'requested' }, { name: 'quoted' }], transitions: [{ from: null, to: 'requested' }],
+      subprocesses: [{ link: 'route', process: 'RouteStateLog' }] }; }, /must not form a cycle: .*RouteStateLog/);
+    await refused(copy => { copy.objectTypes.find(type => type.apiName === 'RouteStateLog')!.machinery!.parallel = ['RouteStateLog']; },
+      /parallel processes require other tracked state properties of the same objects/);
+    await refused(copy => { copy.objectTypes.find(type => type.apiName === 'RouteStateLog')!.machinery!.parallel = ['RideRequestStatusLog']; },
+      /parallel processes require/);
+    const model = await f.metadata.publish(definition, f.capabilities, f.publisher);
+    await setGrants(f.db, principal.owner, businessGrants(model));
+    const graph = new Objects(f.db, model, await Access.load(f.db, principal));
+    const route = (id: string) => ({ type: 'Route', id }), request = (id: string) => ({ type: 'RideRequest', id });
+    const requestedAt = new Date().toISOString();
+    for (const [id, priority, path] of [['container-first', 'high', ['open', 'stalled']], ['container-second', 'low', ['open']]] as const) {
+      await graph.create(route(id), { id, name: id, priority });
+      for (const state of path) await graph.edit(route(id), (await graph.read(route(id))).revision, { state });
+    }
+    for (const [id, status, parent] of [['container-a', 'requested', 'container-first'], ['container-b', 'quoted', 'container-first'],
+      ['container-c', 'quoted', 'container-second']] as const) {
+      await graph.create(request(id), { id, name: id, status, requestedAt });
+      await graph.link({ type: 'RequestRoute', from: request(id), to: route(parent) });
+    }
+    const now = Date.now();
+    const result = await analyzeMachinery(f.db, await Access.load(f.db, principal), model, machineryAnalysisSchema.parse({
+      type: 'RouteStateLog', from: new Date(now - 3600000).toISOString(), to: new Date(now + 60000).toISOString() }));
+    const table = (rows: { state: string; with: { state: string | null; count: number }[] }[]) =>
+      Object.fromEntries(rows.map(row => [row.state, Object.fromEntries(row.with.map(cell => [String(cell.state), cell.count]))]));
+    // The same routes, in their priority process and their state process.
+    assert.deepEqual(result.parallel?.map(item => [item.process, item.property, table(item.states)]),
+      [['RoutePriorityLog', 'priority', { stalled: { high: 1 }, open: { low: 1 } }]]);
+    // The requests each route leads, by their own status, against the route's state.
+    assert.deepEqual(result.alignment?.map(item => [item.link, item.process, item.property, table(item.states)]),
+      [['requests', 'RideRequestStatusLog', 'status', { stalled: { requested: 1, quoted: 1 }, open: { quoted: 1 } }]]);
+  } finally { await f.close(); }
+});
+
+test('a notification rule notifies once per transition, after the dwell and only while the instance stays', async () => {
+  const f = await processSetup();
+  try {
+    const notifications = new ProcessNotifications(f.db, f.metadata);
+    const rows = async () => (await f.db.query<{ state: string; reason: string | null; message: string | null }>(
+      `SELECT state, reason, message FROM ${f.db.schema}.process_notifications ORDER BY (trigger->>'sequence')::bigint`)).rows;
+    // Each round finds every rule due, as after its scan interval.
+    const scan = async () => {
+      await f.db.query(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL`);
+      for (let i = 0; i < 4; i++) await f.automation.scanOne();
+    };
+    await f.change('open');
+    await f.automation.rule(f.access, f.model, { name: 'Stalled an hour', notify: { message: 'Route stalled for an hour' },
+      process: { type: 'RouteStateLog', to: 'stalled', dwellSeconds: 3600 }, enabled: true });
+    await f.automation.rule(f.access, f.model, { name: 'Route done', notify: {}, process: { type: 'RouteStateLog', to: 'done' }, enabled: true });
+    // A notification replaces the workflow or Action; it cannot come with one.
+    const both = { name: 'Both', notify: {}, workflow: f.workflow.id, process: { type: 'RouteStateLog', to: 'done' }, enabled: true };
+    await assert.rejects(f.automation.rule(f.access, f.model, both));
+    assert.match(JSON.stringify(saveRuleSchema.safeParse(both).error?.issues), /notification rule needs a process condition, without a workflow/);
+    // Two stalls: the first ends within the hour, the second lasts.
+    await f.change('stalled');
+    await f.change('open');
+    await f.change('stalled');
+    await scan();
+    await scan();
+    assert.deepEqual((await rows()).map(row => row.state), ['pending', 'pending'], 'one notification per transition, however often scanned');
+    assert.equal(await notifications.deliverOne(), false, 'nothing is due before the dwell passes');
+    await f.db.query(`UPDATE ${f.db.schema}.process_notifications SET available_at=available_at-interval '2 hours'`);
+    while (await notifications.deliverOne());
+    assert.deepEqual((await rows()).map(row => [row.state, row.reason]), [
+      ['dropped', 'The instance left the state before the dwell passed'], ['delivered', null]]);
+    let inbox = await notifications.list(f.access, {});
+    assert.deepEqual(inbox.items.map(item => [item.message, item.process.to, item.object.id]), [['Route stalled for an hour', 'stalled', f.source.id]]);
+    // A rule without a dwell notifies when the transition commits; the inbox shows the newest first.
+    await f.change('done');
+    await scan();
+    while (await notifications.deliverOne());
+    inbox = await notifications.list(f.access, {});
+    assert.deepEqual(inbox.items.map(item => item.process.to), ['done', 'stalled']);
+    await notifications.read(f.access, { id: inbox.items[0]!.id });
+    assert.deepEqual((await notifications.list(f.access, { unread: true })).items.map(item => item.process.to), ['stalled']);
+    const firstPage = await notifications.list(f.access, { limit: 1 });
+    assert.deepEqual((await notifications.list(f.access, { limit: 1, cursor: firstPage.cursor! })).items.map(item => item.process.to), ['stalled']);
+    await assert.rejects(notifications.read(await Access.load(f.db, { ...principal, owner: 'another-owner' }), { id: inbox.items[0]!.id }), /unavailable/);
+    // Notification rules start no workflow.
+    assert.equal((await f.runs()).length, 0);
   } finally { await f.close(); }
 });
 
@@ -701,7 +994,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   const addedActions = new Set([...laterDomains.flatMap(domain => domain.actionTypes.map(action => action.apiName)),
     ...scheduleJourneyDefinition.actionTypes.map(action => action.apiName)]);
   for (const action of didiOrderDefinitions.actionTypes) addedActions.add(action.apiName);
-  for (const action of [bookImmediateRideAction, bookWithEndpoints, estimateWithEndpoints]) addedActions.add(action);
+  for (const action of [bookImmediateRideAction, bookWithEndpoints, estimateWithEndpoints, reconcileImmediateRideAction]) addedActions.add(action);
   addedActions.add(executeHotelDependentTrip);
   addedActions.add('StageDiningActivity');
   addedActions.add('StageScheduleRecommendation');
@@ -713,15 +1006,15 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   addedActions.add('EstimateRideWithPlaceClues');
   for (const action of rideWatchDefinition.actionTypes) addedActions.add(action.apiName);
   for (const fn of rideWatchDefinition.functionTypes) addedFunctions.add(fn.apiName);
-  for (const name of ['bookDidiImmediateRide', bookWithEndpointsFunction, prepareWithEndpoints]) addedFunctions.add(name);
+  for (const name of ['bookDidiImmediateRide', bookWithEndpointsFunction, prepareWithEndpoints, reconcileImmediateRideFunction]) addedFunctions.add(name);
   addedFunctions.add('readDidiImmediateRide');
   addedFunctions.add('prepareRideInquiryWithPlaceClues');
   addedFunctions.add('readInteractiveRideEstimate');
   addedFunctions.add('recommendSchedule');
   addedFunctions.add('stageScheduleRecommendation');
-  const v9Definition = structuredClone(document);
+  const v50LocalDelivery = /TaobaoInstantDelivery|Hema|InstantDelivery|GroceryDelivery|DeliveryAddress/;
+  const v9Definition = readV50();
   v9Definition.version = '9';
-  // Historical DiDi contracts predate PA-reported observations.
   const legacyEvidence = ['live_readonly', 'provider_mock', 'fixture'];
   v9Definition.objectTypes.find(type => type.apiName === 'SourceReceipt')!.properties.evidence!.schema.enum = legacyEvidence;
   for (const name of ['searchPlaces', 'estimateRoute', 'estimateLocations']) {
@@ -752,6 +1045,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !marketplaceDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !localDeliveryTradeDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName) &&
     ![...restaurantServices.interfaceTypes, ...tableCheckReservations.interfaceTypes].some(item => item.apiName === type.apiName) &&
     !petRideDefinition.interfaceTypes.some(item => item.apiName === type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'RideRequest')!.interfaces.RideInquiryWithPlaceClues;
@@ -764,7 +1058,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   for (const type of didiOrderDefinitions.interfaceTypes) delete didiOrder.interfaces[type.apiName];
   v9Definition.interfaceTypes = v9Definition.interfaceTypes.filter(type =>
     !didiOrderDefinitions.interfaceTypes.some(item => item.apiName === type.apiName));
-  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName));
+  v9Definition.objectTypes = v9Definition.objectTypes.filter(type => !addedTypes.has(type.apiName) && !addedLogs.some(log => log.type === type.apiName) && !v50LocalDelivery.test(type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'ScheduledActivity')!.properties.dining;
   delete v9Definition.objectTypes.find(type => type.apiName === 'EventTripStateLog')!.machinery;
   const tripProperties = v9Definition.objectTypes.find(type => type.apiName === 'EventTrip')!.properties;
@@ -791,6 +1085,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !travelHandoffDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !hotelTransferDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !tripHotelDependencyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    type.apiName !== 'TripHotelReviewPlan' && type.apiName !== 'TripHotelReviewOrder' &&
     !itineraryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !scheduleJourneyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !fliggyServicesDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
@@ -798,17 +1093,18 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     ![...restaurantServices.linkTypes, ...tableCheckReservations.linkTypes, ...luckinDefinition.linkTypes].some(item => item.apiName === type.apiName) &&
     !personalPlaceDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !localDeliveryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
-    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName));
+    !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    !v50LocalDelivery.test(type.apiName));
   v9Definition.dataSources = v9Definition.dataSources.filter(source =>
     !fliggyServicesDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !hotelTransferDefinition.dataSources.some(item => item.apiName === source.apiName) &&
     !marketplaceDefinition.dataSources.some(item => item.apiName === source.apiName));
-  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName));
-  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName));
+  v9Definition.actionTypes = v9Definition.actionTypes.filter(action => !addedActions.has(action.apiName) && !v50LocalDelivery.test(action.apiName));
+  v9Definition.functionTypes = v9Definition.functionTypes.filter(fn => !addedFunctions.has(fn.apiName) && !v50LocalDelivery.test(fn.apiName));
   v9Definition.functionTypes.find(fn => fn.apiName === 'resolveRideLocations')!.description =
     'Resolve each venue by querying exact Location.name within its source receipt. One exact match resolves even when other entrances or nearby shops were returned. Multiple exact matches or no exact match require clarification. Explicit selections must belong to the corresponding source response.';
   v9Definition.valueTypes = v9Definition.valueTypes?.filter(type => type.apiName !== taskLocationValueType.apiName);
-  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && !localDeliveryProviders.some(provider => provider === group.apiName));
+  v9Definition.typeGroups = v9Definition.typeGroups?.filter(group => group.apiName !== 'Documents' && group.apiName !== 'PersonalPlaces' && group.apiName !== 'LocalDelivery' && !localDeliveryProviders.some(provider => provider === group.apiName));
   for (const group of v9Definition.typeGroups ?? []) group.objectTypes = group.objectTypes.filter(type => !addedTypes.has(type));
   assert.equal(new Ontology(v9Definition).digest, 'ab7a4e8a4c6d6c0e56eaef294ae849911f78da535e9cef2fb213bdfaa39c4d8a');
 
@@ -954,28 +1250,62 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
       /interfaceTypes\/HotelOffer/);
     await setGrants(f.db, principal.owner, businessGrants(currentModel));
     const currentAccess = await Access.load(f.db, principal);
-    assert.deepEqual((await hotelWorkflows.list(principal)).items.map(item => item.id), [approved.workflowId]);
-    const currentReplay = await prepare('Replay the v8 workflow on the current publication', {
+    // The v52 Palantir refactor intentionally updates Location/ObserveDidiDrivingTime/HotelOffer/link contracts,
+    // so pre-v52 workflows are cleanly invalidated with zero external side effects.
+    assert.deepEqual((await hotelWorkflows.list(principal)).items, []);
+    const staleBlocked = await f.tasks.submit(principal, {
+      requestId: randomUUID(), message: 'Replay pre-v52 workflow after breaking refactor',
       replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: currentDate },
     });
-    assert.equal(currentReplay.release, currentModel.release);
-    assert.notEqual(approvedBody(currentReplay).scenarioId, second.scenarioId);
-    assert.equal((await hotelWorkflows.approve(principal, approvedBody(currentReplay))).workflowId, approved.workflowId);
-    assert.equal(modelInvocations, agentRuns);
+    const preRefactorCalls = service.flags.calls.length + f.provider.calls.length;
+    await f.worker.runOne();
+    const staleFailed = await f.tasks.get(principal, staleBlocked.id);
+    assert.equal(staleFailed.state, 'failed');
+    assert.match(staleFailed.error ?? '', /Ontology.*changed/);
+    assert.equal(service.flags.calls.length + f.provider.calls.length, preRefactorCalls);
+
+    // Save the workflow on v52 and verify additive replay across v52 -> v53 with crash recovery, revocation, and breaking-change guards.
+    const v52Learned = await prepare(goal, { learnHotelWorkflow: true });
+    const v52Approved = await hotelWorkflows.approve(principal, approvedBody(v52Learned));
+    assert.equal(v52Approved.status, 'simulated');
+    assert.ok(v52Approved.workflowId);
+    const v52Stored = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [v52Approved.workflowId])).rows[0]!.body;
+    assert.equal(v52Stored.definition, currentModel.digest);
+
+    const additiveDefinition = structuredClone(document);
+    additiveDefinition.version = String(Number(document.version) + 1);
+    additiveDefinition.objectTypes.find(type => type.apiName === 'SchedulePlan')!.properties.auditNote = {
+      description: 'Optional additive audit note for cross-release workflow compatibility verification',
+      schema: { type: 'string' },
+      required: false,
+    };
+    const nextModel = await f.metadata.publish(additiveDefinition, f.capabilities, f.publisher);
+    assert.notEqual(nextModel.digest, currentModel.digest);
+    await setGrants(f.db, principal.owner, businessGrants(nextModel));
+    const nextAccess = await Access.load(f.db, principal);
+    const v52AgentRuns = modelInvocations;
+    assert.deepEqual((await hotelWorkflows.list(principal)).items.map(item => item.id), [v52Approved.workflowId]);
+    const currentReplay = await prepare('Replay the v52 workflow on the additive v53 publication', {
+      replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: currentDate },
+    });
+    assert.equal(currentReplay.release, nextModel.release);
+    assert.notEqual(approvedBody(currentReplay).scenarioId, approvedBody(v52Learned).scenarioId);
+    assert.equal((await hotelWorkflows.approve(principal, approvedBody(currentReplay))).workflowId, v52Approved.workflowId);
+    assert.equal(modelInvocations, v52AgentRuns);
     assert.equal((await hotelWorkflows.list(principal)).items.length, 1);
-    const persisted = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [approved.workflowId])).rows[0]!.body;
-    assert.deepEqual(persisted, stored);
+    const persisted = (await f.db.query(`SELECT body FROM ${f.db.schema}.workflows WHERE id=$1`, [v52Approved.workflowId])).rows[0]!.body;
+    assert.deepEqual(persisted, v52Stored);
     const automation = new Automation(f.db, f.metadata, f.capabilities.actions);
-    const names = await automation.list(currentAccess, currentModel, 'workflows');
-    assert.deepEqual(names.items.map((item) => (item as { name: string }).name), ['酒店行程 · Synthetic hotel']);
-    await assert.rejects(automation.run(currentAccess, currentModel, { workflow: approved.workflowId,
-      object: approved.plan, requestId: 'wrong-automation-runner' }), /Workflow is unavailable/);
-    await assert.rejects(automation.workflow(currentAccess, currentModel, { id: approved.workflowId, revision: 1,
+    const names = await automation.list(nextAccess, nextModel, 'workflows');
+    assert.ok(names.items.some((item) => (item as { name: string }).name === '酒店行程 · Synthetic hotel'));
+    await assert.rejects(automation.run(nextAccess, nextModel, { workflow: v52Approved.workflowId,
+      object: v52Approved.plan, requestId: 'wrong-automation-runner' }), /Workflow is unavailable/);
+    await assert.rejects(automation.workflow(nextAccess, nextModel, { id: v52Approved.workflowId, revision: 1,
       name: 'Attempt overwrite', steps: [{ name: 'One', action: 'SearchRollingGoHotels', input: {} }],
     }), /changed or is unavailable/);
 
     const interrupted = await f.tasks.submit(principal, {
-      requestId: randomUUID(), message: 'Recover this replay', replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: day(9) },
+      requestId: randomUUID(), message: 'Recover this replay', replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: day(9) },
     });
     await f.worker.runOne();
     const pending = await f.tasks.get(principal, interrupted.id);
@@ -1000,22 +1330,22 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     assert.equal((recovered.result as { hotelWorkflow: { status: string } }).hotelWorkflow.status, 'awaiting_approval');
     await hotelWorkflows.approve(principal, approvedBody(recovered));
 
-    const changed = await prepare('Another rehearsal', { replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: thirdDate } });
+    const changed = await prepare('Another rehearsal', { replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: thirdDate } });
     const change = approvedBody(changed);
     service.flags.active = false;
     try { await assert.rejects(hotelWorkflows.approve(principal, change), /revoked/); }
     finally { service.flags.active = true; }
-    await new Scenarios(f.db).discard(currentAccess, currentModel, change.scenarioId, change.revision);
+    await new Scenarios(f.db).discard(nextAccess, nextModel, change.scenarioId, change.revision);
     await assert.rejects(hotelWorkflows.approve(principal, change), /closed|changed/);
 
-    const incompatible = structuredClone(document);
+    const incompatible = structuredClone(additiveDefinition);
     incompatible.version = 'incompatible-replay';
     const step = incompatible.actionTypes.find(action => action.apiName === 'SaveScheduleActivity')!;
     step.parameters = {...step.parameters, maxProperties: 1};
     await f.metadata.publish(incompatible, f.capabilities, f.publisher);
     assert.deepEqual((await hotelWorkflows.list(principal)).items, []);
     const blocked = await f.tasks.submit(principal, { requestId: randomUUID(), message: 'Replay after a breaking contract change',
-      replayHotelWorkflow: { workflowId: approved.workflowId, checkIn: day(13) } });
+      replayHotelWorkflow: { workflowId: v52Approved.workflowId, checkIn: day(13) } });
     const sourceCalls = service.flags.calls.length + f.provider.calls.length;
     await f.worker.runOne();
     const failed = await f.tasks.get(principal, blocked.id);
@@ -1640,4 +1970,114 @@ test('a process effect checks its published Action contract before admitting lat
     assert.equal(current.enabled,false);assert.match(current.error,/scan failed/i);
     assert.equal(current.latestRun,null);assert.equal((await f.runs()).length,0);
   }finally{await f.close();}
+});
+
+test('rule scans continue while a workflow run is still executing',async()=>{
+  const controller=new AbortController();let scans=0,runs=0,release!:()=>void,scanned!:()=>void;
+  const running=new Promise<void>(resolve=>{release=resolve;}),thirdScan=new Promise<void>(resolve=>{scanned=resolve;});
+  const dispatch=dispatchAutomation({
+    cleanup:async()=>({more:false}),
+    scans:[async()=>{if(++scans===3)scanned();return false;}],
+    run:async()=>{if(++runs>1)return false;await running;return true;},
+  },controller.signal,5);
+  try{
+    await Promise.race([thirdScan,delay(2000).then(()=>{throw new Error('Rule scans waited for the running workflow');})]);
+    assert.equal(runs,1);
+  }finally{release();controller.abort();await dispatch;}
+});
+
+test('a productive rule scan wakes an idle workflow runner',async()=>{
+  const controller=new AbortController();let queued=false,scans=0,claimed!:()=>void;
+  const claim=new Promise<void>(resolve=>{claimed=resolve;});
+  const dispatch=dispatchAutomation({
+    cleanup:async()=>({more:false}),
+    scans:[async()=>{if(++scans>1)return false;await delay(20);queued=true;return true;}],
+    run:async()=>{if(!queued)return false;queued=false;claimed();return true;},
+  },controller.signal,60000);
+  try{
+    await Promise.race([claim,delay(1000).then(()=>{throw new Error('The queued workflow waited for the idle interval');})]);
+  }finally{controller.abort();await dispatch;}
+});
+
+test('a failing workflow runner stops rule scans and reports its error',async()=>{
+  const controller=new AbortController(),failure=new Error('runner failed');let scans=0;
+  await assert.rejects(dispatchAutomation({
+    cleanup:async()=>({more:false}),
+    scans:[async()=>{scans++;await delay(1);return true;}],
+    run:async()=>{await delay(20);throw failure;},
+  },controller.signal,5),failure);
+  const stopped=scans;await delay(30);assert.equal(scans,stopped);
+});
+
+test('aborting dispatch ends idle scan and run loops promptly',async()=>{
+  const controller=new AbortController();
+  const dispatch=dispatchAutomation({cleanup:async()=>({more:false}),scans:[async()=>false],run:async()=>false},controller.signal,60000);
+  await delay(10);const started=performance.now();controller.abort();await dispatch;
+  assert.ok(performance.now()-started<1000);
+});
+
+test('a Machinery proposal binds observed deviations and dwell to an independently reviewed publication', async () => {
+  const f = await processSetup();
+  try {
+    const definition = structuredClone(f.model.document);
+    const base = { states: [{name:'open'},{name:'stalled'},{name:'done',terminal:true}],
+      transitions:[{from:null,to:'open'},{from:'open',to:'done'}] };
+    definition.objectTypes.find(o=>o.apiName==='RouteStateLog')!.machinery = base;
+    const model = await f.metadata.publish(definition,f.capabilities,f.publisher);
+    const grants = [...businessGrants(model), {resource:'Eigos',permission:'manage_definition' as const}];
+    await setGrants(f.db,principal.owner,grants);
+    const reviewer = {...principal,owner:'independent-reviewer'};
+    await setGrants(f.db,reviewer.owner,grants);
+    const access = await Access.load(f.db,principal), graph = new Objects(f.db,model,access);
+    for (const state of ['open','stalled','done']) await f.actions.apply(access,model,'ChangeRouteState',
+      {route:f.source,revision:(await graph.read(f.source)).revision,state},randomUUID());
+    const history = async () => (await f.db.query(`SELECT count(*)::int AS rows,
+      md5(string_agg(row_to_json(h)::text,'' ORDER BY sequence)) AS fingerprint FROM ${f.db.schema}.edit_history h
+      WHERE release=$1 AND owner=$2 AND type='Route' AND id=$3`,[model.release,principal.owner,f.source.id])).rows[0]!;
+    const originalHistory = await history();
+    assert(originalHistory.rows > 0);
+    const services = ontologyServices(f.db,f.metadata,f.capabilities,f.capabilities.functions,f.capabilities.effects,f.actions);
+    const proposed = { ...base, transitions:[...base.transitions,{from:'open',to:'stalled'},{from:'stalled',to:'done'}] };
+    const type='RouteStateLog', from=new Date(Date.now()-3600000).toISOString(), to=new Date().toISOString();
+    const branch = await services.get('machinery_propose_model')!.invoke(principal,{type,name:'Inspect observed route delays',release:model.release,
+      model:proposed,analysis:{type,from,to}}) as {id:string;revision:number;proposalEvidence:{scope:string;summary:{
+        deviationCases:number;candidateDeviationCases:number;bottlenecks:{state:string;completedP95Ms:number|null}[];affectedEdges:unknown[]}}};
+    assert.equal(branch.proposalEvidence.scope,'recorded');
+    assert.equal(branch.proposalEvidence.summary.deviationCases,1);
+    assert.equal(branch.proposalEvidence.summary.candidateDeviationCases,0);
+    assert.equal(branch.proposalEvidence.summary.affectedEdges.length,2);
+    assert(branch.proposalEvidence.summary.bottlenecks.some(b=>b.state==='stalled' && b.completedP95Ms!==null));
+    const reviewedView = await services.get('get_branch')!.invoke(reviewer,{id:branch.id}) as typeof branch;
+    assert.equal(reviewedView.proposalEvidence.scope,'reviewer');
+    assert.equal(reviewedView.proposalEvidence.summary.deviationCases,0);
+    assert(!('machinery_evidence' in reviewedView));
+    await setGrants(f.db,principal.owner,[{resource:'Eigos',permission:'manage_definition'}]);
+    const redacted = await services.get('get_branch')!.invoke(principal,{id:branch.id}) as typeof branch;
+    assert.equal(redacted.proposalEvidence.scope,'restricted');
+    assert(!('summary' in redacted.proposalEvidence));
+    await setGrants(f.db,principal.owner,grants);
+    const editor = {...principal,owner:'candidate-editor'};
+    await setGrants(f.db,editor.owner,grants);
+    const edited = structuredClone(model.document);
+    edited.objectTypes.find(o=>o.apiName===type)!.machinery = {...proposed,states:proposed.states.map(s=>s.name==='open'?{...s,dwellSeconds:600}:s)};
+    const updated = await services.get('update_branch')!.invoke(editor,{id:branch.id,revision:branch.revision,body:edited}) as {id:string;revision:number};
+    const stale = await services.get('get_branch')!.invoke(principal,{id:branch.id}) as typeof branch;
+    assert.equal(stale.proposalEvidence.scope,'earlier_revision');
+    const staleCandidate = await services.get('prepare_branch')!.invoke(principal,{id:updated.id,revision:updated.revision}) as {id:string;revision:number;release:string};
+    await assert.rejects(services.get('review_branch')!.invoke(reviewer,{id:branch.id,revision:staleCandidate.revision,release:staleCandidate.release}),/Refresh the Machinery evidence/);
+    const refreshed = await services.get('refresh_machinery_proposal_evidence')!.invoke(principal,{id:branch.id,revision:staleCandidate.revision,analysis:{type,from,to}}) as {revision:number};
+    const prepared = await services.get('prepare_branch')!.invoke(principal,{id:branch.id,revision:refreshed.revision}) as {id:string;revision:number;release:string};
+    assert.equal((await f.metadata.active()).release,model.release);
+    const review = { id:prepared.id,revision:prepared.revision,release:prepared.release };
+    await assert.rejects(services.get('review_branch')!.invoke(principal,review),/independent review/);
+    await assert.rejects(services.get('review_branch')!.invoke(editor,review),/independent review/);
+    const approved = await services.get('review_branch')!.invoke(reviewer,review) as typeof prepared;
+    await services.get('merge_branch')!.invoke(reviewer,{id:approved.id,revision:approved.revision,release:approved.release});
+    assert.equal((await f.metadata.active()).release,prepared.release);
+    assert.deepEqual(await history(),originalHistory);
+    const source = await f.db.query(`SELECT body FROM ${f.db.schema}.releases WHERE digest=$1`,[model.release]);
+    assert.deepEqual(source.rows[0]!.body.objectTypes.find((item:{apiName:string})=>item.apiName===type).machinery,
+      model.object(type).machinery);
+    assert.equal((await f.metadata.active()).object(type).machinery!.states.find(s=>s.name==='open')!.dwellSeconds,600);
+  } finally { await f.close(); }
 });

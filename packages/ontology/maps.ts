@@ -1,21 +1,22 @@
+import { placeDetailInput } from './pickup-evidence.js';
 import { z } from 'zod';
 import {
   coordinateSystem, coordinates, requestLocationForService, serviceLocation,
 } from './location.js';
 import { currentPersonalPlaceVersionLink, personalPlaceRef, personalPlaceType, personalPlaceVersionType, privateLocation } from './personal-places.js';
+import { isoDate, isoTimestamp, jsonSchema as json, trimmedText } from './primitives.js';
 import type { OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
 
-const label = z.string().trim().min(1).max(250);
+const label = trimmedText(250);
 export const adcode = z.string().regex(/^[0-9]{6}$/);
-const poiId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+const poiId = placeDetailInput.shape.id;
 export const gcjPoint = z.strictObject({ ...coordinates, coordinateSystem: z.literal('gcj02') });
 export const mapPoint = z.strictObject({ ...coordinates, coordinateSystem });
 export const mapAddress = z.strictObject({ address: label, city: label.optional() });
 const area = {
   province: label.optional(), city: label.optional(), district: label.optional(), adcode: adcode.optional(),
 };
-const source = { provider: z.literal('Amap'), fetchedAt: time };
+const source = { provider: z.literal('Amap'), fetchedAt: isoTimestamp };
 export const geocodeResult = z.strictObject({
   ...source, candidates: z.array(z.strictObject({
     ...area, level: label.optional(), address: label.optional(), point: gcjPoint,
@@ -27,13 +28,9 @@ export const ridePickupResult = z.strictObject({
   inputCoordinateSystem: coordinateSystem, coordinateSystem: z.literal('gcj02'),
   conversion: z.enum(['converted_by_amap', 'already_gcj02']),
 });
-export const pickupCoordinateEvidence = ridePickupResult.pick({
-  provider: true, fetchedAt: true, inputCoordinateSystem: true, coordinateSystem: true, conversion: true,
-});
-
 const place = z.strictObject({ id: poiId, name: label, address: label.optional(), ...area, point: gcjPoint.optional() });
 export const mapPlaceResult = z.strictObject({ ...source, places: z.array(place).max(20) });
-export const placeDetailInput = z.strictObject({ id: poiId });
+export { placeDetailInput, pickupCoordinateEvidence } from './pickup-evidence.js';
 export const placeDetailResult = z.strictObject({ ...source, place });
 
 export const mapSearch = z.strictObject({ query: label, city: label.optional() });
@@ -70,14 +67,14 @@ export const weatherInput = z.union([
 const temperature = z.number().min(-120).max(80);
 export const weatherResult = z.discriminatedUnion('kind', [
   z.strictObject({
-    ...source, ...area, kind: z.literal('current'), reportedAt: time,
+    ...source, ...area, kind: z.literal('current'), reportedAt: isoTimestamp,
     condition: label, temperatureC: temperature, windDirection: label.optional(),
     windForce: label.optional(), humidityPct: z.number().min(0).max(100).optional(),
   }),
   z.strictObject({
-    ...source, ...area, kind: z.literal('forecast'), reportedAt: time.optional(),
+    ...source, ...area, kind: z.literal('forecast'), reportedAt: isoTimestamp.optional(),
     days: z.array(z.strictObject({
-      date: z.iso.date(), daytime: label, nighttime: label,
+      date: isoDate, daytime: label, nighttime: label,
       daytimeTemperatureC: temperature,
       nighttimeTemperatureC: temperature,
     })).min(1).max(4),

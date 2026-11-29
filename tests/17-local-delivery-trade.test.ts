@@ -1,13 +1,20 @@
-import { deliveryAddressNames } from '../packages/ontology/delivery-addresses.js';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { type LocalDeliveryProvider } from '../packages/ontology/local-delivery.js';
-import { deliveryTradeServices } from '../packages/ontology/local-delivery-trade.js';
+import { deliveryAddressNames } from '../packages/ontology/delivery-addresses.js';
+import {
+  localDeliveryAddressedSearchAction, localDeliverySearchAction, type LocalDeliveryProvider,
+} from '../packages/ontology/local-delivery.js';
+import {
+  localDeliveryCartChangeType, localDeliveryCartEditingInterface, localDeliveryCheckoutStateLogType,
+  localDeliveryCheckoutType, localDeliveryOrderType, localDeliveryOrderingInterface,
+  localDeliveryTradeActions, localDeliveryTradeReads,
+} from '../packages/ontology/local-delivery-trade.js';
 import type { ObjectRef } from '../packages/ontology/schema.js';
+import { Access, setGrants } from '../packages/runtime/access.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { PARequests } from '../packages/runtime/pa.js';
 import { fixture, principal } from './fixture.js';
@@ -187,20 +194,25 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     async run(prompt, tools) {
       const { userRequest } = JSON.parse(prompt.split('\n').at(-1)!);
       const job = jobs.get(userRequest.message)!;
-      const cart = job.alias === 'change', service = deliveryTradeServices[job.provider ?? 'TaobaoInstantDelivery'];
+      const cart = job.alias === 'change';
       await tools.get('complete_with_action')!.invoke({
-        action: { interface: { type: cart ? service.cartContract : service.orderContract,
-          ...(job.target ? { object: job.target } : { implementation: service.cartChangeType }), action: job.alias }, input: job.input },
-        read: { function: cart ? service.read.cartChange : service.read.checkout, resultParameter: cart ? 'change' : 'checkout' },
+        action: {
+          interface: {
+            type: cart ? localDeliveryCartEditingInterface : localDeliveryOrderingInterface,
+            ...(job.target ? { object: job.target } : { implementation: localDeliveryCartChangeType }),
+            action: job.alias,
+          },
+          input: job.input,
+        },
+        read: { function: cart ? localDeliveryTradeReads.cartChange : localDeliveryTradeReads.checkout, resultParameter: cart ? 'change' : 'checkout' },
       });
     },
   }, undefined, undefined, undefined, { localDelivery: paths, localDeliveryFetch: fetcher });
   const execute = (action: string, input: Record<string, unknown>) =>
     f.capabilities.actions.apply(f.access, f.model, action, input, randomUUID());
-  const checkoutView = async (checkout: ObjectRef) => {
-    const service = checkout.type === deliveryTradeServices.Hema.checkoutType ? deliveryTradeServices.Hema : deliveryTradeServices.TaobaoInstantDelivery;
-    const result = await f.capabilities.functions.invoke(f.model, service.read.checkout, { checkout }, {
-      principal, objects: new Objects(f.db, f.model, f.access), signal: new AbortController().signal,
+  const checkoutView = async (checkout: ObjectRef, access = f.access) => {
+    const result = await f.capabilities.functions.invoke(f.model, localDeliveryTradeReads.checkout, { checkout }, {
+      principal, objects: new Objects(f.db, f.model, access), signal: new AbortController().signal,
     }) as Record<string, unknown>;
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_TEST|private\.example/);
     return result;
@@ -226,6 +238,16 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     return done.result as Record<string, unknown>;
   };
   try {
+    // Verify provider-neutral Interfaces, optional Interface actions, unified ObjectTypes, and no pseudo-FK properties.
+    for (const removed of ['TaobaoInstantDeliveryCartEditing', 'TaobaoInstantDeliveryOrdering', 'HemaCartEditing', 'HemaOrdering'])
+      assert(!f.model.interfaces.has(removed));
+    const orderingInterface = f.model.interfaces.get(localDeliveryOrderingInterface)!;
+    assert.equal(orderingInterface.actions.pay?.required, false);
+    assert.equal(orderingInterface.actions.selectWindow?.required, false);
+    assert(!('deliveryAddressKey' in f.model.object(localDeliveryCartChangeType).properties));
+    assert(!('deliveryAddressKey' in f.model.object(localDeliveryCheckoutType).properties));
+    assert(!('personalPlaceVersionKey' in f.model.object(localDeliveryCheckoutType).properties));
+
     const graph = new Objects(f.db, f.model, f.access);
     const scope = { channel: 'taobao_meal', merchantId: shopId };
     const place = await execute('SavePersonalPlace', {
@@ -238,18 +260,22 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     const deliveryAddress = await execute(names.bind, {
       place, addressKey: addresses.addresses[0]!.addressKey, expectedRevision: 1, confirmed: true,
     });
-    const search = await execute('SearchTaobaoInstantDeliveryAtAddress', { query: '汉堡', destination: { source: 'personal', place } });
+    const search = await execute(localDeliveryAddressedSearchAction, {
+      provider: 'TaobaoInstantDelivery', query: '汉堡', destination: { source: 'personal', place },
+    });
     const cartChange = { ...scope, itemId: 'meal1', variantRef: variants.meal, quantity: 1, cartRevision: cartVersion.taobao, search };
-    await assert.rejects(execute('ChangeTaobaoInstantDeliveryCart', cartChange), /interactive PA task/);
+    await assert.rejects(execute(localDeliveryTradeActions.change, cartChange), /interactive PA task/);
     const declined = await interactive({ alias: 'change', input: cartChange }, 'taobao_instant_delivery.cart_approval', 'decline');
     assert.equal(declined.state, 'declined');
     assert.deepEqual(mutations, []);
     const changed = await interactive({ alias: 'change', input: cartChange }, 'taobao_instant_delivery.cart_approval');
     assert.equal(changed.state, 'changed');
+    assert.equal(changed.provider, 'TaobaoInstantDelivery');
 
     const change = changed.change as ObjectRef;
+    assert.equal(change.type, localDeliveryCartChangeType);
     assert((await graph.follow(search, 'cartChanges')).some(row => row.ref.id === change.id));
-    const preview = () => execute('PreviewTaobaoInstantDeliveryCheckout', {
+    const preview = () => execute(localDeliveryTradeActions.preview, {
       ...scope, cartRevision: cartVersion.taobao, maxAmountMinor: 1900, cartChange: change,
     });
     const originalAddress = addressText;
@@ -257,21 +283,25 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     await assert.rejects(preview(), /selected delivery address changed/);
     addressText = originalAddress;
     const order = await preview();
+    assert.equal(order.type, localDeliveryCheckoutType);
     assert.deepEqual((await graph.follow(order, 'cartChange')).map(row => row.ref), [change]);
-    assert.deepEqual((await graph.follow(order, 'deliveryAddress', 'TaobaoInstantDeliveryOrdering')).map(row => row.ref),
+    assert.deepEqual((await graph.follow(order, 'deliveryAddress', localDeliveryOrderingInterface)).map(row => row.ref),
       [deliveryAddress]);
     const [confirmedVersion] = await graph.follow(order, 'personalPlaceVersion');
     assert.equal(confirmedVersion?.properties.version, 1);
     assert.equal(confirmedVersion?.properties.address, originalAddress);
     assert.equal((await checkoutView(order)).totalMinor, 1500);
+    assert.equal((await checkoutView(order)).provider, 'TaobaoInstantDelivery');
     const submitted = await interactive({ alias: 'submit', target: order, input: { checkout: order } }, 'taobao_instant_delivery.order_approval');
     assert.equal(submitted.state, 'awaiting_payment');
     assert.deepEqual(submitted.orderIds, [orderIds.taobao]);
     const [supplier] = await graph.follow(order, 'orders');
+    assert.equal(supplier?.ref.type, localDeliveryOrderType);
+    assert.equal(supplier?.properties.provider, 'TaobaoInstantDelivery');
     assert.equal(supplier?.properties.nativeOrderId, orderIds.taobao);
     assert.equal(supplier?.properties.state, 'submitted');
     assert.deepEqual((await graph.follow(supplier!.ref, 'checkout')).map(row => row.ref), [order]);
-    const direct = await execute('PreviewTaobaoInstantDeliveryCheckout', {
+    const direct = await execute(localDeliveryTradeActions.preview, {
       ...scope, cartRevision: cartVersion.taobao, maxAmountMinor: 1900,
     });
     assert.deepEqual((await graph.follow(direct, 'deliveryAddress')).map(row => row.ref), [deliveryAddress]);
@@ -279,7 +309,7 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     assert.deepEqual((await graph.follow(direct, 'cartChange')).map(row => row.ref), [change]);
     const job = (await f.db.query(`SELECT id,body FROM ${f.db.schema}.scheduled_actions WHERE body->'arguments'->'checkout'->>'id'=$1`,
       [order.id])).rows[0]!;
-    assert.equal(job.body.action, 'RefreshTaobaoInstantDeliveryOrder');
+    assert.equal(job.body.action, localDeliveryTradeActions.refresh);
     assert.deepEqual(job.body.arguments, { checkout: order });
     assert.equal(typeof job.body.sourceTaskId, 'string');
     const paidAck = await interactive({ alias: 'pay', target: order, input: { checkout: order } }, 'taobao_instant_delivery.payment_approval');
@@ -306,13 +336,13 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     assert((await graph.follow(order, 'stateLogs')).some(log => log.properties.newState === 'paid'));
     assert.deepEqual((await graph.follow(order, 'observationLogs')).map(log => log.properties.newState),
       ['idle', 'watching', 'finished']);
-    const checkoutModel = f.model.object('TaobaoInstantDeliveryCheckoutStateLog').machinery;
+    const checkoutModel = f.model.object(localDeliveryCheckoutStateLogType).machinery;
     assert(checkoutModel?.transitions.some(edge => edge.from === 'quoted' && edge.to === 'paid' &&
-      edge.action === 'RefreshTaobaoInstantDeliveryOrder'));
+      edge.action === localDeliveryTradeActions.refresh));
     await execute('SavePersonalPlace', {
       address: '虚构区新住址1号', city: '上海市', role: 'home', expectedRevision: 1, confirmed: true,
     });
-    await assert.rejects(execute('PreviewTaobaoInstantDeliveryCheckout', {
+    await assert.rejects(execute(localDeliveryTradeActions.preview, {
       ...scope, cartRevision: cartVersion.taobao, maxAmountMinor: 1900,
     }), /personal delivery address changed/);
     assert.equal((await graph.follow(order, 'personalPlaceVersion'))[0]?.properties.address, originalAddress);
@@ -323,48 +353,67 @@ test('buyer transactions require separate PA approvals, preserve unknown attempt
     const retailAdded = await interactive({ alias: 'change', input: { ...retail, itemId: '66', query: '牛奶',
       quantity: 1, cartRevision: retailVersion } }, 'taobao_instant_delivery.cart_approval');
     assert.equal(retailAdded.state, 'changed');
-    const retailCheckout = await execute('PreviewTaobaoInstantDeliveryCheckout', { ...retail, cartRevision: retailVersion,
+    const retailCheckout = await execute(localDeliveryTradeActions.preview, { ...retail, cartRevision: retailVersion,
       retailDelivery: 'earliest', maxAmountMinor: 1900 });
     assert.equal((await checkoutView(retailCheckout)).totalMinor, 1500);
 
-    const hemaSearch = await execute('SearchHemaProducts', { query: '牛奶' });
-    const hemaAdded = await interactive({ provider: 'Hema', alias: 'change', input: { merchantId: shopId, itemId: '55',
+    const hemaSearch = await execute(localDeliverySearchAction, { provider: 'Hema', query: '牛奶' });
+    const hemaAdded = await interactive({ provider: 'Hema', alias: 'change', input: { channel: 'hema', merchantId: shopId, itemId: '55',
       variantRef: variants.hema, query: '牛奶', quantity: 1, cartRevision: cartVersion.hema, search: hemaSearch } }, 'hema.cart_approval');
     assert.equal(hemaAdded.state, 'changed');
+    assert.equal(hemaAdded.provider, 'Hema');
     assert.deepEqual((await graph.follow(hemaSearch, 'cartChanges')).map(row => row.ref), [hemaAdded.change]);
-    const hema = await execute('PreviewHemaCheckout', { cartRevision: cartVersion.hema, maxAmountMinor: 1900, lineIds: ['129'] });
-    assert.equal(hema.type, 'HemaCheckout');
-    assert.equal(order.type, 'TaobaoInstantDeliveryCheckout');
-    assert(!f.model.actions.has('PreviewLocalDeliveryCheckout'));
+    const hema = await execute(localDeliveryTradeActions.preview, {
+      channel: 'hema', cartRevision: cartVersion.hema, maxAmountMinor: 1900, lineIds: ['129'],
+    });
+    assert.equal(hema.type, localDeliveryCheckoutType);
+    assert.equal(order.type, localDeliveryCheckoutType);
+    assert.equal((await checkoutView(hema)).provider, 'Hema');
     assert(!f.model.actions.has('PayHemaOrder'));
-    assert.equal((await graph.follow(hema, 'stateLogs'))[0]?.ref.type, 'HemaCheckoutStateLog');
-    assert.equal((await graph.follow(order, 'stateLogs'))[0]?.ref.type, 'TaobaoInstantDeliveryCheckoutStateLog');
-    await assert.rejects(f.capabilities.functions.invoke(f.model, 'readHemaCheckout', { checkout: order }, {
-      principal, objects: graph, signal: new AbortController().signal,
-    }), /Reference the original delivery checkout/);
-    await assert.rejects(execute('RefreshTaobaoInstantDeliveryOrder', { checkout: hema }), /type does not satisfy/);
-    await assert.rejects(execute('RefreshHemaOrder', { checkout: order }), /type does not satisfy/);
-    await assert.rejects(execute('PayTaobaoInstantDeliveryOrder', { checkout: hema }), /type does not satisfy/);
+    assert.equal((await graph.follow(hema, 'stateLogs'))[0]?.ref.type, localDeliveryCheckoutStateLogType);
+    assert.equal((await graph.follow(order, 'stateLogs'))[0]?.ref.type, localDeliveryCheckoutStateLogType);
+
+    // Cross-provider tampering and optional provider-specific Actions remain strictly isolated.
+    await assert.rejects(execute(localDeliveryTradeActions.pay, { checkout: hema }), /Only an original unpaid Taobao order/);
+    await assert.rejects(execute(localDeliveryTradeActions.selectWindow, { checkout: order, optionIndex: 0 }), /current Hema quote/);
+    await assert.rejects(execute(localDeliveryTradeActions.preview, {
+      channel: 'hema', cartRevision: cartVersion.hema, maxAmountMinor: 1900, lineIds: ['129'], cartChange: change,
+    }), /original cart change does not match/);
+
     assert.equal((await checkoutView(hema)).requiresDeliveryChoice, true);
-    await execute('SelectHemaDeliveryWindow', { checkout: hema, optionIndex: 0 });
+    await execute(localDeliveryTradeActions.selectWindow, { checkout: hema, optionIndex: 0 });
     assert.equal((await checkoutView(hema)).requiresDeliveryChoice, false);
     const unknown = await interactive({ provider: 'Hema', alias: 'submit', target: hema, input: { checkout: hema } }, 'hema.order_approval');
     assert.equal(unknown.state, 'order_unknown');
-    await execute('RefreshHemaOrder', { checkout: hema });
+    await execute(localDeliveryTradeActions.refresh, { checkout: hema });
     assert.deepEqual((await checkoutView(hema)).orderIds, [orderIds.hema]);
-    await execute('PrepareHemaPayment', { checkout: hema });
+    await execute(localDeliveryTradeActions.preparePayment, { checkout: hema });
     assert.equal((await checkoutView(hema)).paymentEntry, 'hema_official_app');
-    await execute('StopHemaOrderObservation', { checkout: hema });
+    await execute(localDeliveryTradeActions.stopObservation, { checkout: hema });
     assert.equal((await checkoutView(hema)).observation, 'stopped');
-    assert.deepEqual((await graph.follow(hema, 'orders')).map(row => row.ref.type), ['HemaOrder']);
-    const jobsByProvider = (await f.db.query(`SELECT body->>'action' AS action FROM ${f.db.schema}.scheduled_actions ORDER BY action`)).rows;
-    assert.deepEqual(jobsByProvider.map(row => row.action), ['RefreshHemaOrder', 'RefreshTaobaoInstantDeliveryOrder']);
+    assert.deepEqual((await graph.follow(hema, 'orders')).map(row => row.ref.type), [localDeliveryOrderType]);
+    assert.deepEqual((await graph.follow(hema, 'orders')).map(row => row.properties.provider), ['Hema']);
+    const jobsByProvider = (await f.db.query(`SELECT body->>'action' AS action, body->'arguments'->'checkout'->>'id' AS checkout_id FROM ${f.db.schema}.scheduled_actions ORDER BY checkout_id`)).rows;
+    assert.deepEqual(jobsByProvider.map(row => row.action), [localDeliveryTradeActions.refresh, localDeliveryTradeActions.refresh]);
+    assert.deepEqual(jobsByProvider.map(row => row.checkout_id).sort(), [hema.id, order.id].sort());
     assert.equal(await f.worker.runOne('scheduled'), false);
     assert.deepEqual(mutations, [
       'account_cart_change', 'account_submit:taobao', 'pay_order', 'account_retail_add', 'account_cart_add', 'account_submit:hema',
     ]);
     const pending = await f.db.query(`SELECT split_part(operation_key, ':', 1) as kind, state FROM ${f.db.schema}.external_operations`);
     assert.deepEqual(pending.rows.filter(record => record.state !== 'confirmed'), []);
+
+    // Revoking Taobao source permission blocks reading Taobao checkouts while Hema remains authorized.
+    await setGrants(f.db, principal.owner, [
+      { resource: 'Eigos', permission: 'view_definition' },
+      { resource: 'Eigos/object/LocalDeliveryCheckout', permission: 'view_objects' },
+      { resource: 'Eigos/object/LocalDeliveryOrder', permission: 'view_objects' },
+      { resource: 'Eigos/function/readLocalDeliveryCheckout', permission: 'execute_function' },
+      { resource: 'Eigos/source/Hema', permission: 'read_source' },
+    ]);
+    const hemaOnly = await Access.load(f.db, principal);
+    await assert.rejects(checkoutView(order, hemaOnly), /read_source/);
+    assert.equal((await checkoutView(hema, hemaOnly)).provider, 'Hema');
   } finally {
     await f.close();
     await rm(directory, { recursive: true, force: true });
