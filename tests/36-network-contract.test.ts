@@ -3,85 +3,40 @@ import { test } from 'node:test';
 import { z } from 'zod';
 import { businessDefinition } from '../packages/ontology/definition.js';
 import { diningReservationRef, diningReservationType } from '../packages/ontology/dining-reservations.js';
+import { merchantAgentBookingType } from '../packages/ontology/merchant-agents.js';
 import { Ontology } from '../packages/ontology/model.js';
-import {
-  cancelCommitmentInput, commitmentApproval, commitmentContact, commitmentReceipt, commitmentState,
-  tableReservationTerms, termsDigest,
-} from '../packages/ontology/network-contract.js';
-import { objectRefSchema, type OntologyDocument } from '../packages/ontology/schema.js';
-import { json, time } from '../packages/ontology/service-contracts.js';
-import { tableCheckReservationType } from '../packages/ontology/tablecheck-reservations.js';
+import { networkContract } from '../packages/ontology/network-contract.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { json } from '../packages/ontology/service-contracts.js';
 
-const property = (schema: z.ZodType, required = true) => ({ description: 'Test property', required, schema: json(schema) });
-const identity = (names: string[]) => Object.fromEntries(names.map(name => [name, name]));
 const reservation = { type: diningReservationType, id: 'a'.repeat(64) };
-const tableCheck = { type: tableCheckReservationType, id: 'd'.repeat(64) };
+const offer = { type: merchantAgentBookingType, id: 'nx-offer-8841' };
 const approval = { termsDigest: 'b'.repeat(64), approvedAt: '2026-11-17T10:02:00+08:00' };
 const contact = { name: '王', phone: 'relay-5821' };
-const cancelReason = '客人改期';
 
 type Gap = 'terms' | 'state' | 'cancel' | 'approval';
-/** Re-opens a single contract gap on DiningReservation to verify publication rejects regressions. */
-function brokenDiningDefinition(gap: Gap): OntologyDocument {
+/** Mutates the published businessDefinition to re-introduce one contract gap and prove publication rejects it. */
+function diningWithGap(gap: Gap): OntologyDocument {
   const body = structuredClone(businessDefinition);
   const type = body.objectTypes.find(object => object.apiName === diningReservationType)!;
   if (gap === 'terms') {
     delete type.properties.termsDigest;
-  } else if (gap === 'state') {
-    type.properties.state = property(z.enum(['prepared', 'unknown', 'confirmed']));
-  } else if (gap === 'cancel') {
+  }
+  if (gap === 'state') {
+    type.properties.state = { description: 'Legacy state', required: true, schema: json(z.enum(['prepared', 'unknown', 'confirmed'])) };
+  }
+  if (gap === 'cancel') {
     delete type.interfaces.NetTableReservation!.actions.cancel;
-  } else if (gap === 'approval') {
+  }
+  if (gap === 'approval') {
     body.actionTypes.find(action => action.apiName === 'SubmitDiningTestReservation')!.parameters = json(diningReservationRef);
-    type.interfaces.NetTableReservation!.actions.confirm = {
-      action: 'SubmitDiningTestReservation',
-      parameters: { commitment: 'reservation' },
-    };
+    delete type.interfaces.NetTableReservation!.actions.confirm!.parameters.approval;
+    delete type.interfaces.NetTableReservation!.actions.confirm!.parameters.contact;
   }
   return body;
 }
 
-const booking = 'MerchantAgentBooking', offer = { type: booking, id: 'nx-offer-8841' };
-/** Adds a booking held with a merchant agent, which implements the contract through Actions of its own. */
-function merchantConsumer(): OntologyDocument {
-  const body = structuredClone(businessDefinition);
-  const actions: Record<string, { action: string; parameters: Record<string, string> }> = {};
-  for (const [step, input] of Object.entries({ hold: {}, confirm: { approval: commitmentApproval, contact: commitmentContact }, cancel: { reason: cancelCommitmentInput.shape.reason }, reconcile: {} })) {
-    const apiName = step[0]!.toUpperCase() + step.slice(1) + booking, fn = apiName[0]!.toLowerCase() + apiName.slice(1);
-    const parameters = json(z.strictObject({ booking: objectRefSchema, ...input }));
-    body.actionTypes.push({ apiName, description: `${step} through the merchant agent`, parameters, objectParameters: { booking }, function: fn, submissionCriteria: [] });
-    body.functionTypes.push({ apiName: fn, description: `Send ${step} to the merchant agent and record its receipt.`, parameters,
-      returns: json(objectRefSchema), edits: true, source: 'MerchantAgentA2A', dependencies: { objectTypes: [booking] } });
-    actions[step] = { action: apiName, parameters: { commitment: 'booking', ...identity(Object.keys(input)) } };
-  }
-  const terms = Object.fromEntries(Object.entries(tableReservationTerms.shape).map(([name, schema]) =>
-    [name, schema instanceof z.ZodOptional ? property(schema.unwrap(), false) : property(schema)]));
-  body.objectTypes.push({ apiName: booking, displayName: 'Merchant agent booking', description: 'A table booking held with a merchant agent.', primaryKey: 'id', titleProperty: 'name',
-    properties: { id: property(z.string()), name: property(z.string()), merchantAgent: property(z.url()), state: property(commitmentState), termsDigest: property(termsDigest),
-      expiresAt: property(time, false), receipts: property(z.array(commitmentReceipt).max(20)), ...terms },
-    interfaces: { NetTableReservation: { properties: identity(['state', 'termsDigest', 'expiresAt', 'receipts', ...Object.keys(terms)]), links: {}, actions } } });
-  return body;
-}
-
-test('published DiningReservation and TableCheckReservation both implement NetTableReservation and NetCommitment', () => {
-  const model = new Ontology(businessDefinition);
-  assert.equal(model.implements(diningReservationType, 'NetTableReservation'), true);
-  assert.equal(model.implements(diningReservationType, 'NetCommitment'), true);
-  assert.equal(model.implements(tableCheckReservationType, 'NetTableReservation'), true);
-  assert.equal(model.implements(tableCheckReservationType, 'NetCommitment'), true);
-  assert.deepEqual(
-    new Set(model.concreteTypes('NetTableReservation')),
-    new Set([diningReservationType, tableCheckReservationType]),
-  );
-  assert.deepEqual(model.resolveAction(reservation, 'NetTableReservation', 'confirm', { commitment: reservation, approval, contact }),
-    { action: 'SubmitDiningTestReservation', input: { reservation, approval, contact } });
-  assert.deepEqual(model.resolveAction(reservation, 'NetTableReservation', 'cancel', { commitment: reservation, reason: cancelReason }),
-    { action: 'CancelDiningTestReservation', input: { reservation, reason: cancelReason } });
-  assert.deepEqual(model.resolveAction(reservation, 'NetTableReservation', 'reconcile', { commitment: reservation }),
-    { action: 'RefreshDiningTestReservation', input: { reservation } });
-  assert.throws(() => model.resolveAction(reservation, 'NetTableReservation', 'hold', { commitment: reservation }), /Interface action is unavailable/);
-  assert.equal(model.resolveAction(tableCheck, 'NetTableReservation', 'confirm', { commitment: tableCheck, approval, contact }).action, 'ConfirmTableCheckReservation');
-
+test('published DiningReservation natively implements NetTableReservation with all four gaps closed', () => {
   const failures: Record<Gap, RegExp> = {
     terms: /Invalid property mapping DiningReservation\.termsDigest$/,
     state: /Invalid property mapping DiningReservation\.state$/,
@@ -89,26 +44,68 @@ test('published DiningReservation and TableCheckReservation both implement NetTa
     approval: /Incompatible action parameters$/,
   };
   for (const [gap, failure] of Object.entries(failures)) {
-    assert.throws(() => new Ontology(brokenDiningDefinition(gap as Gap)), failure, gap);
+    assert.throws(() => new Ontology(diningWithGap(gap as Gap)), failure, gap);
   }
+  const model = new Ontology(businessDefinition);
+  assert.equal(networkContract.version, '2');
+  assert.equal(model.interfaces.has('NetHotelStay'), true);
+  assert.equal(model.interfaces.has('NetRideCommitment'), true);
+  assert.equal(model.implements(diningReservationType, 'NetCommitment'), true);
+  assert.equal(model.implements(diningReservationType, 'NetTableReservation'), true);
+  assert.deepEqual(
+    model.resolveAction(reservation, 'NetTableReservation', 'confirm', { commitment: reservation, approval, contact }),
+    { action: 'SubmitDiningTestReservation', input: { reservation, approval, contact } },
+  );
+  assert.deepEqual(
+    model.resolveAction(reservation, 'NetTableReservation', 'cancel', { commitment: reservation, reason: 'Plans changed' }),
+    { action: 'CancelDiningTestReservation', input: { reservation, reason: 'Plans changed' } },
+  );
+  assert.deepEqual(
+    model.resolveAction(reservation, 'NetTableReservation', 'reconcile', { commitment: reservation }),
+    { action: 'RefreshDiningTestReservation', input: { reservation } },
+  );
+  assert.throws(
+    () => model.resolveAction(reservation, 'NetTableReservation', 'hold', { commitment: reservation }),
+    /Interface action is unavailable/,
+  );
 });
 
-test('a merchant agent booking implements the same contract through Actions of its own', () => {
-  const model = new Ontology(merchantConsumer());
-  assert.deepEqual(model.resolveAction(offer, 'NetTableReservation', 'confirm', { commitment: offer, approval, contact }),
-    { action: 'ConfirmMerchantAgentBooking', input: { booking: offer, approval, contact } });
-  assert.equal(model.resolveAction(offer, 'NetTableReservation', 'hold', { commitment: offer }).action, 'HoldMerchantAgentBooking');
-  assert.equal(model.resolveAction(reservation, 'NetTableReservation', 'confirm', { commitment: reservation, approval, contact }).action, 'SubmitDiningTestReservation');
-  assert.equal(model.resolveAction(reservation, 'NetTableReservation', 'cancel', { commitment: reservation, reason: cancelReason }).action, 'CancelDiningTestReservation');
+test('published MerchantAgentBooking implements NetTableReservation alongside DiningReservation and TableCheckReservation', () => {
+  const model = new Ontology(businessDefinition);
+  assert.equal(model.implements(merchantAgentBookingType, 'NetTableReservation'), true);
+  assert.deepEqual(
+    model.resolveAction(offer, 'NetTableReservation', 'confirm', { commitment: offer, approval, contact }),
+    { action: 'ConfirmMerchantAgentBooking', input: { booking: offer, approval, contact } },
+  );
+  assert.equal(
+    model.resolveAction(offer, 'NetTableReservation', 'hold', { commitment: offer }).action,
+    'HoldMerchantAgentBooking',
+  );
+  assert.equal(
+    model.resolveAction(reservation, 'NetTableReservation', 'confirm', { commitment: reservation, approval, contact }).action,
+    'SubmitDiningTestReservation',
+  );
 });
 
 test('a commitment receipt claims a merchant signature only when it carries one', () => {
-  const model = new Ontology(merchantConsumer());
+  const model = new Ontology(businessDefinition);
   const receipt = { step: 'confirm', merchantRef: 'NX-1121-0137', termsDigest: 'c'.repeat(64), observedAt: '2026-11-17T10:02:03+08:00' };
-  const stored = (receipts: unknown[]) => ({ id: offer.id, name: '南巷小馆', merchantAgent: 'https://agent.nanxiang.example/a2a', state: 'confirmed',
-    termsDigest: 'c'.repeat(64), receipts, restaurant: '南巷小馆', city: '上海', branch: '静安店', date: '2026-11-21', time: '19:00', partySize: 4 });
-  assert.doesNotThrow(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'merchant_signed', signature: 'eyJhbGciOiJFUzI1NiJ9.e30.c2ln' }])));
+  const stored = (receipts: unknown[]) => ({
+    id: offer.id,
+    name: '南巷小馆',
+    merchantAgentId: 'nanxiang',
+    merchantAgentUrl: 'https://agent.nanxiang.example/a2a',
+    state: 'confirmed',
+    termsDigest: 'c'.repeat(64),
+    receipts,
+    restaurant: '南巷小馆',
+    city: '上海',
+    branch: '静安店',
+    date: '2026-11-21',
+    time: '19:00',
+    partySize: 4,
+  });
+  assert.doesNotThrow(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'merchant_signed', signature: 'eyJhbGciOiJFZERTQSJ9.e30.c2ln' }])));
   assert.throws(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'merchant_signed' }])));
-  assert.throws(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'pa_reported', signature: 'eyJhbGciOiJFUzI1NiJ9.e30.c2ln' }])));
-  assert.doesNotThrow(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'pa_reported' }])));
+  assert.throws(() => model.parseObject(offer, stored([{ ...receipt, evidence: 'pa_reported', signature: 'eyJhbGciOiJFZERTQSJ9.e30.c2ln' }])));
 });

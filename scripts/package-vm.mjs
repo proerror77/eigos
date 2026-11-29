@@ -38,9 +38,17 @@ const model = new Ontology(
 if (model.document.id !== 'Eigos') throw new Error('EIGOS registration requires its Eigos definition');
 await writeFile(join(solution, 'ontology.json'), JSON.stringify(model.document) + '\n');
 const native = {};
+async function kernelProtocol() {
+  for (const file of ['kernel/src/types.rs', 'kernel/src/main.rs']) {
+    const source = await readFile(file, 'utf8').catch(() => '');
+    const version = /^(?:pub\s+)?const PROTOCOL: u32 = ([0-9]+);$/m.exec(source);
+    if (version) return Number(version[1]);
+  }
+  throw new Error('Missing protocol declaration in the pinned query kernel source');
+}
 async function functionHostProtocol() {
   const source = await readFile('function-host/src/main.rs', 'utf8');
-  const version = /^const PROTOCOL: u32 = ([0-9]+);$/m.exec(source);
+  const version = /^(?:pub\s+)?const PROTOCOL: u32 = ([0-9]+);$/m.exec(source);
   if (!version) throw new Error('Missing protocol declaration in the pinned function host source');
   return Number(version[1]);
 }
@@ -55,7 +63,7 @@ for (const [name, variable] of [
     await chmod(join(core, 'bin', name), 0o755);
     native[name] = {
       sha256: sha256(await readFile(binary)),
-      protocol: name === 'function-host' ? await functionHostProtocol() : 2,
+      protocol: name === 'function-host' ? await functionHostProtocol() : await kernelProtocol(),
       ...(name === 'function-host' ? { world: 'eigos:function/handler@0.2.0' } : {}),
     };
   }

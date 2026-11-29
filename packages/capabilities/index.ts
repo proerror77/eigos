@@ -13,7 +13,9 @@ import { registerDocumentFunction } from '../ontology/documents.js';
 import { registerSchedulePlanDocument } from './documents.js';
 import { dianpingFunctions } from './dining/dianping.js';
 import { diningResearch } from './dining/research.js';
-import { diningReservationFunctions } from './dining/reservations.js';
+import { diningReservationFunctions, diningReservationV2Versions } from './dining/reservations.js';
+import { diningReservationLegacyFunctionTypes } from '../ontology/dining-reservations.js';
+import { merchantAgentFunctions } from './merchant-agents.js';
 import { configuredFlightradar24 } from './flight/flightradar24.js';
 import { fliggyHotelFunctions } from './fliggy/hotel-booking.js';
 import { fliggyFlightBookingFunctions } from './fliggy/flight-booking.js';
@@ -57,6 +59,8 @@ import { assembleRuntime } from '../runtime/assembly.js';
 import { schedulingFunctions } from './scheduling/functions.js';
 import { transferDecisionFunctions, transferDecisionSupport, transferObservationProjection } from './scheduling/transfer-decisions.js';
 import { transferObservationSource } from '../ontology/hotel-transfer-decisions.js';
+import { itineraryDecisionFunctions, itineraryDecisionObservationProjection } from './scheduling/itinerary-decisions.js';
+import { itineraryDecisionObservationSource } from '../ontology/itinerary-decisions.js';
 import { serviceFunctions, serviceProjections } from './services/functions.js';
 import { configuredServices, unavailableServices, type ServiceResolver } from './services/sources.js';
 import type { Sources } from '../runtime/sources.js';
@@ -125,7 +129,7 @@ export function createCapabilities(
     fr24?: string; fr24Entrypoint?: string; calendar?: string; calendarFetch?: typeof fetch; travelPA?: string; travelPAFetch?: typeof fetch;
     xiaohongshu?: string; xiaohongshuFetch?: typeof fetch; dianping?: string; dianpingFetch?: typeof fetch; diningWeb?: string; diningMiniProgram?: string;
     tableCheck?: string; meituanDining?: string; tableCheckFetch?: typeof fetch; meituanDiningFetch?: typeof fetch;
-    fliggyHotel?: string; fliggyHotelFetch?: typeof fetch; fliggyFlight?: string; fliggyFlightFetch?: typeof fetch } = {},
+    fliggyHotel?: string; fliggyHotelFetch?: typeof fetch; fliggyFlight?: string; fliggyFlightFetch?: typeof fetch; merchantAgentFetch?: typeof fetch } = {},
 ) {
   let sources: Sources;
   const amap = configuredAmap(connections.amap, connections.amapFetch);
@@ -133,10 +137,11 @@ export function createCapabilities(
   const getFunctions = () => capabilities.functions;
   const notifications = configuredTravelNotifications(db, getFunctions, connections.travelPA, connections.travelPAFetch);
   const handlers = new Map([
-    ...schedulingFunctions(db),
+    ...schedulingFunctions(db, getFunctions),
     ...itineraryContinuityFunctions(db, () => capabilities.actions),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
+    ...itineraryDecisionFunctions(db),
     ...diningResearch(connections.xiaohongshu, connections.xiaohongshuFetch),
     ...dianpingFunctions(connections.dianping, connections.dianpingFetch),
     ...restaurantFunctions(getFunctions, {
@@ -146,6 +151,7 @@ export function createCapabilities(
     }),
     ...tableCheckReservationFunctions(db, connections.tableCheck, connections.tableCheckFetch),
     ...diningReservationFunctions(db, connections.diningWeb, connections.diningMiniProgram),
+    ...merchantAgentFunctions(db, connections.merchantAgentFetch),
     ...applicationFunctions(db),
     [registerDocumentFunction, registerSchedulePlanDocument],
     ...serviceFunctions(db, services, () => sources),
@@ -174,10 +180,18 @@ export function createCapabilities(
   ]);
   const didi = didiCapabilities(db, source, () => sources, getFunctions);
   const scenarioDecisions = db.sandboxEnabled ? transferDecisionSupport(db) : undefined;
-  const capabilities = assembleRuntime(db, new Ontology(businessDefinition).resolvedDocument.functionTypes,
+  const capabilities = assembleRuntime(db, [
+      ...new Ontology(businessDefinition).resolvedDocument.functionTypes,
+      ...diningReservationLegacyFunctionTypes,
+    ],
     new Map([...handlers, ...didi.handlers]),
-    new Map([...didi.projections, ...serviceProjections(services), [transferObservationSource, transferObservationProjection]]),
-    { functions: [localEmbeddingVersion, ...(extensions.functions ?? [])],
+    new Map([
+      ...didi.projections,
+      ...serviceProjections(services),
+      [transferObservationSource, transferObservationProjection],
+      [itineraryDecisionObservationSource, itineraryDecisionObservationProjection],
+    ]),
+    { functions: [localEmbeddingVersion, ...diningReservationV2Versions(db, connections.diningWeb, connections.diningMiniProgram), ...(extensions.functions ?? [])],
       effects: new Map([...(extensions.effects ?? []), ...notifications.handlers]), sources: extensions.sources,
       componentSources: extensions.componentSources, componentModels: extensions.componentModels, scenarioDecisions },
     notifications.committed);

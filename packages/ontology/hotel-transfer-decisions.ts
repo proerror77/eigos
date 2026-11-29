@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { sandboxAgentCapability } from './agent-profiles.js';
+import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import {
   defineLink,
   defineObject,
@@ -68,6 +69,16 @@ export const hotelTransferDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
       apiName: transferDecisionType,
       displayName: '酒店接驳决策',
       description: 'A synthetic itinerary decision bound to a confirmed Scenario review.',
+      interfaces: {
+        [decisionRecordInterfaceName]: {
+          properties: {
+            ...identityMap(['id', 'name', 'date', 'matchKey', 'release', 'scenarioId', 'scenarioRevision', 'snapshot', 'reviewer', 'approvedAt', 'verifyBy', 'judgment', 'adoptedLesson']),
+            outcome: 'result',
+          },
+          links: { observation: 'observation' },
+          actions: {},
+        },
+      },
       shape: {
         id: z.string(),
         name: z.string(),
@@ -97,6 +108,13 @@ export const hotelTransferDefinition: Pick<OntologyDocument, 'objectTypes' | 'li
       displayName: '合成接驳回执',
       description: 'An independent authenticated synthetic feed observation of a transfer.',
       titleProperty: 'id',
+      interfaces: {
+        [decisionOutcomeObservationInterfaceName]: {
+          properties: identityMap(['id', 'decisionId', 'observedAt', 'evidence']),
+          links: {},
+          actions: {},
+        },
+      },
       schema: transferObservation,
       descriptions: {
         decisionId: 'Producer-supplied correlation key matching the HotelTransferDecision primary key; verified before linking via HotelTransferDecisionObservation because Indexing projects object properties only.',

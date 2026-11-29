@@ -61,13 +61,25 @@ export const diningBookingReceipt = z.strictObject({
   evidence: z.literal('synthetic'),
 });
 export const diningCommitmentReceipt = observedReceipt.extend({ evidence: z.literal('synthetic') });
+export const diningSyntheticReceipt = diningCommitmentReceipt;
 export const diningReservationRef = z.strictObject({ reservation: objectRefSchema });
-export const diningReservationSubmitInput = diningReservationRef.extend({
+export const diningReservationConfirmInput = diningReservationRef.extend({
   approval: commitmentApproval,
   contact: commitmentContact,
 });
+export const diningReservationSubmitInput = diningReservationConfirmInput;
 export const diningReservationCancelInput = diningReservationRef.extend({
   reason: cancelCommitmentInput.shape.reason,
+});
+export const diningReservationLegacyData = z.strictObject({
+  id: sha256Digest,
+  name: venueName,
+  terms: diningReservationTerms,
+  environment: z.literal('synthetic'),
+  channel: z.enum(['web', 'miniprogram']),
+  binding: sha256Digest,
+  state: z.enum(['prepared', 'unknown', 'confirmed']),
+  receipt: diningBookingReceipt.nullable(),
 });
 export const diningReservationData = diningReservationTerms.extend({
   id: sha256Digest,
@@ -144,7 +156,7 @@ const edit = (apiName: string, parameters: z.ZodType, description: string, exist
 const edits = [
   edit('PrepareDiningTestReservation', diningPrepareWebInput, 'Prepare exact terms for an explicitly requested synthetic restaurant web reservation.'),
   edit('PrepareDiningMiniProgramTestReservation', diningPrepareMiniProgramInput, 'Prepare exact terms for a synthetic WeChat mini-program reservation at the matching configured branch.'),
-  edit('SubmitDiningTestReservation', diningReservationSubmitInput, 'Submit an approved synthetic reservation through its recorded channel. Look up its original reference if the response is lost.', true),
+  edit('SubmitDiningTestReservation', diningReservationConfirmInput, 'Submit an approved synthetic reservation through its recorded channel. Look up its original reference if the response is lost.', true),
   edit('CancelDiningTestReservation', diningReservationCancelInput, 'Cancel a confirmed synthetic reservation through its recorded channel and verify cancellation by original-order lookup.', true),
   edit('RefreshDiningTestReservation', diningReservationRef, 'Look up an already attempted synthetic reservation or cancellation using its original reference and record a verified receipt.', true),
 ];
@@ -157,6 +169,48 @@ const linkedDependencies = {
   objectTypes: [diningReservationType, restaurantVenueType, restaurantVisitType],
   linkTypes: [diningReservationVenueLink, diningReservationVisitLink, restaurantVisitLink],
 };
+
+export const submitDiningTestReservationV2Definition: OntologyDocument['functionTypes'][number] & { version: string } = {
+  apiName: 'submitDiningTestReservation',
+  version: '2.0.0',
+  description: 'Submit an approved synthetic reservation through its recorded channel. Look up its original reference if the response is lost.',
+  parameters: json(diningReservationConfirmInput),
+  returns: json(objectRefSchema),
+  edits: true,
+  typeClasses: [sandboxAgentCapability],
+  dependencies: { objectTypes: [diningReservationType] },
+};
+
+export const readDiningReservationV2Definition: OntologyDocument['functionTypes'][number] & { version: string } = {
+  apiName: 'readDiningReservation',
+  version: '2.0.0',
+  typeClasses: [sandboxAgentCapability],
+  parameters: json(diningReservationRef),
+  dependencies: linkedDependencies,
+  returns: json(diningReservationReadResult),
+  description: 'Read this reservation’s recorded state, exact terms, linked venue/visit, and verified merchant receipts.',
+};
+
+/** Historical v50 unversioned dining reservation Function contracts preserved for seamless release upgrades. */
+export const diningReservationLegacyFunctionTypes: OntologyDocument['functionTypes'] = [
+  {
+    apiName: 'submitDiningTestReservation',
+    description: 'Submit a prepared synthetic reservation through its recorded channel. Look up its original reference if the response is lost.',
+    parameters: json(diningReservationRef),
+    returns: json(objectRefSchema),
+    edits: true,
+    typeClasses: [sandboxAgentCapability],
+    dependencies: { objectTypes: [diningReservationType] },
+  },
+  {
+    apiName: 'readDiningReservation',
+    typeClasses: [sandboxAgentCapability],
+    parameters: json(diningReservationRef),
+    dependencies: { objectTypes: [diningReservationType] },
+    returns: json(diningReservationLegacyData.omit({ binding: true })),
+    description: 'Read this reservation’s recorded state, exact terms and verified merchant receipt.',
+  },
+];
 
 export const diningReservations: Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'functionTypes' | 'actionTypes'> = {
   objectTypes: [
@@ -213,20 +267,18 @@ export const diningReservations: Pick<OntologyDocument, 'objectTypes' | 'linkTyp
       returns: json(diningMiniProgramAvailability), dependencies: {},
       description: 'Ask the original PA to read available table times in the configured official WeChat mini program for the exact restaurant branch, local date and number of guests.',
     },
-    ...edits.map(action => ({
-      apiName: action.function, description: action.description, parameters: action.parameters, returns: json(objectRefSchema),
-      ...(action.apiName === 'PrepareDiningMiniProgramTestReservation' ? { source: diningMiniProgramSource } :
-        action.apiName === 'PrepareDiningTestReservation' ? { source: diningWebSource } : {}),
-      edits: true, typeClasses: [sandboxAgentCapability],
-      dependencies: action.apiName === 'PrepareDiningTestReservation' || action.apiName === 'PrepareDiningMiniProgramTestReservation'
-        ? linkedDependencies : { objectTypes: [diningReservationType] },
-    })),
-    {
-      apiName: 'readDiningReservation', typeClasses: [sandboxAgentCapability], parameters: json(diningReservationRef),
-      dependencies: linkedDependencies,
-      returns: json(diningReservationReadResult),
-      description: 'Read this reservation’s recorded state, exact terms, linked venue/visit, and verified merchant receipts.',
-    },
+    ...edits
+      .filter(action => action.apiName !== 'SubmitDiningTestReservation')
+      .map(action => ({
+        apiName: action.function, description: action.description, parameters: action.parameters, returns: json(objectRefSchema),
+        ...(action.apiName === 'PrepareDiningMiniProgramTestReservation' ? { source: diningMiniProgramSource } :
+          action.apiName === 'PrepareDiningTestReservation' ? { source: diningWebSource } : {}),
+        edits: true, typeClasses: [sandboxAgentCapability],
+        dependencies: action.apiName === 'PrepareDiningTestReservation' || action.apiName === 'PrepareDiningMiniProgramTestReservation'
+          ? linkedDependencies : { objectTypes: [diningReservationType] },
+      })),
+    submitDiningTestReservationV2Definition,
+    readDiningReservationV2Definition,
   ],
   actionTypes: edits,
 };

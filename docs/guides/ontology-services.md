@@ -5,8 +5,10 @@ Gateway 通过 HTTP `POST /ontology/services/<operation>` 和 MCP `ontology_<ope
 | 职责 | 操作 |
 | --- | --- |
 | 对象集 | `evaluate_set`、`aggregate_set`、`save_set`、`get_set`、`list_sets`、`delete_set` |
-| 来源索引 | `submit_index`、`index_status`、`retry_index`、`cancel_index` |
-| 编辑与物化 | `edit_history`、`edit_policy`、`materialize`、`read_materialization`、`materialized_links` |
+| 来源索引与推送接入 | `submit_index`、`index_status`、`retry_index`、`cancel_index`、`create_inbound_listener`、`list_inbound_listeners`、`revoke_inbound_listener`、`inbound_listener_deliveries`、`submit_stream_batch`、`change_consumer_lag` |
+| 编辑与物化 | `edit_history`、`edit_policy`、`materialize`、`read_materialization`、`materialized_links`、`read_as_of`、`follow_as_of` |
+| 时序与时空轨迹 | `ingest_time_series`、`read_time_series` |
+| 语义与决策闭环 | `semantic_configure`、`semantic_index`、`semantic_status`、`semantic_enable_auto_index`、`semantic_disable_auto_index`、`mark_decision_ready`、`confirm_decision_outcome` |
 | [组织公共地点](shared-public-places.md) | `list_public_places`、`publish_public_place`、`withdraw_public_place` |
 | 发布治理 | `project`、`assign_project`、`create_branch`、`get_branch`、`list_branches`、`update_branch`、`prepare_branch`、`review_branch`、`merge_branch`、`rebase_branch`、`catch_up_branch` |
 | 逻辑与副作用 | `function_versions`、`effect_status`、`retry_effect` |
@@ -64,12 +66,12 @@ Gateway 可配置 `QUERY_DATABASE_URL` 使用独立只读连接池，包括已�
 | 对象编辑 | `source_values`、`object_edits` 的 SELECT/INSERT/UPDATE/DELETE，`edit_history`、`link_history`、`change_commits` 的 SELECT/INSERT 和序列 USAGE，`change_journal` 的 SELECT，业务对象与关系的相应编辑权限 |
 | 对象集 | `object_sets` 的 SELECT/INSERT/UPDATE/DELETE |
 | 方案审阅 | `scenario_approvals` 的 SELECT/INSERT/UPDATE |
-| 索引生产与消费 | `index_streams`、`index_transactions` 的 SELECT/INSERT/UPDATE，加对象编辑权限 |
+| 索引生产与消费 | `index_streams`、`index_transactions` 的 SELECT/INSERT/UPDATE/DELETE，`inbound_listeners`、`inbound_listener_buckets`、`inbound_deliveries`、`inbound_stream_batches`、`time_series_points` 的 SELECT/INSERT/UPDATE，加对象编辑权限 |
 | 物化 | `materializations`、`materialized_objects`、`materialized_links` 的 SELECT/INSERT |
 | 副作用 | `action_effects` 的 SELECT/INSERT/UPDATE，以及核对提交凭据所需的 `actions` SELECT |
 | 发布管理 | 治理与发布表的编辑权限，以及候选对象、关系和来源/编辑状态复制权限 |
-| 语义索引发布接续 | 发布管理角色对 `semantic_indexes`、`semantic_vectors` 的 SELECT/INSERT/DELETE；配置与向量指纹同样参与发布校验 |
-| 查询连接 | 对象、关系、`storage_identity` 的 SELECT，连接强制只读 |
+| 语义索引发布接续与增量维护 | 发布管理角色对 `semantic_indexes`、`semantic_vectors`、`semantic_index_cursors` 的 SELECT/INSERT/DELETE；Gateway 与 Indexer 对 `semantic_index_cursors` 的 SELECT/INSERT/UPDATE；配置与向量指纹同样参与发布校验 |
+| 查询连接 / Query Kernel | 对象、关系、`storage_identity`、`edit_history`、`link_history`、`change_commits`、`time_series_points` 及 Scenario 表的 SELECT，连接强制只读 |
 
 MCP 和 HTTP 的 `follow_links` 每次最多返回 100 个对象，Agent 的 `follow_links` 每条关系最多 50 个。更大的关系使用带 `from` 的对象查询，按 `cursor` 翻页。运行层需要完整结果时，每条关系最多读取 1000 个对象，超过上限会停止并提示分页。Workbench 的关系浏览同样按 `cursor` 翻页，最多显示 1000 个对象；编辑整组前置活动前必须读完全部关系。本地嵌入队列已满时返回 503，可稍后重试同一请求；供应商返回无法识别的金额按来源失败返回 502。
 

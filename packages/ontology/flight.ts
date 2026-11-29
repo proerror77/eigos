@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import {
   defineLink,
   defineObject,
@@ -13,6 +14,7 @@ import {
   trimmedText,
 } from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
+import { timeSeriesRefJsonSchema, timeSeriesRefSchema } from './time-series.js';
 import { continuousObservationInterfaceName, nullableTimestamp } from './watch-contract.js';
 
 const iata = z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/);
@@ -116,6 +118,8 @@ export const flightWatch = z.strictObject({
   alertVersion: nonNegativeInt,
   liveTracking: liveTracking.extend({ authorityId }).nullable().optional(),
   bookedLeg: bookedLeg.optional(),
+  trackSeries: geotemporalSeriesRefSchema.optional(),
+  altitudeSeries: timeSeriesRefSchema.optional(),
 });
 export const flightWatchRead = flightWatch.pick({
   state: true, reason: true, checks: true, nextCheckAt: true, checkedAt: true,
@@ -155,6 +159,18 @@ export const flightDefinition: Pick<OntologyDocument, 'objectTypes' | 'functionT
       displayName: 'Flight watch',
       description: 'A user-authorized bounded watch on a selected flight leg with supplier-backed state and versioned changes.',
       schema: flightWatch,
+      extraProperties: {
+        trackSeries: {
+          description: 'Independent geotemporal trajectory series reference (explicit CRS) for live aircraft telemetry.',
+          required: false,
+          schema: geotemporalSeriesRefJsonSchema,
+        },
+        altitudeSeries: {
+          description: 'Independent numeric time-series reference for aircraft altitude telemetry.',
+          required: false,
+          schema: timeSeriesRefJsonSchema,
+        },
+      },
       interfaces: {
         [continuousObservationInterfaceName]: {
           properties: identityMap(['name', 'state', 'scheduleId', 'nextCheckAt', 'checkedAt', 'observedAt']),

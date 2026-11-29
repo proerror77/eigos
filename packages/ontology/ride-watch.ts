@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import {
   defineLink,
   defineObject,
@@ -64,6 +65,7 @@ export const rideWatchFields = observation.extend({
   id: z.string(), name: z.string(),
   scheduleId: z.string().min(1), sourceAuthority: z.string().min(1),
   notifyArrival: z.boolean(), failures: z.number().int().min(0).max(3),
+  trackSeries: geotemporalSeriesRefSchema.optional(),
 });
 export const rideWatchRead = observation.extend({
   watch: ref, order: ref, revision: positiveInt,
@@ -83,6 +85,13 @@ export const rideWatchDefinition: OntologyDocument = {
     apiName: rideWatchType, displayName: 'DiDi ride tracking',
     description: 'Bounded, read-only observations of an original DiDi order.',
     schema: rideWatchFields,
+    extraProperties: {
+      trackSeries: {
+        description: 'Independent geotemporal trajectory series reference (explicit CRS) for driver telemetry.',
+        required: false,
+        schema: geotemporalSeriesRefJsonSchema,
+      },
+    },
     interfaces: {
       [continuousObservationInterfaceName]: {
         properties: identityMap(['name', 'state', 'scheduleId', 'nextCheckAt', 'observedAt']),

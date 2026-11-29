@@ -10,6 +10,7 @@ import { transferLessonReference, type ScenarioDecisionMemory } from '../../onto
 import type { LinkData, ObjectData, ObjectRef } from '../../ontology/schema.js';
 import { Access, PermissionDenied } from '../../runtime/access.js';
 import type { Database } from '../../runtime/database.js';
+import { assertDecisionEvidenceVisible } from '../../runtime/decision-loop.js';
 import type { FunctionHandler } from '../../runtime/functions.js';
 import { Objects } from '../../runtime/objects.js';
 import type { ScenarioDecisionContext, ScenarioDecisionSupport } from '../../runtime/scenarios.js';
@@ -30,14 +31,8 @@ function offerDecisionLinks(model: Ontology) {
   );
 }
 
-// Reuse Scenario's cross-account review policy: the author owns the data, and the invited reviewer
-// must also be able to read the row and every field shown in the review.
-function visible(graph: Objects, reviewer: Access, item: ObjectData, fields: readonly string[]) {
-  reviewer.readRow(graph.model, item.ref.type, item.properties);
-  if (fields.some(field => item.properties[field] == null || !reviewer.cell(graph.model, item.ref.type, field, item.properties))) {
-    throw new PermissionDenied('Decision evidence requires visible properties');
-  }
-}
+// Reuse Foundry's generic cross-account review evidence visibility check.
+const visible = assertDecisionEvidenceVisible;
 function localSlot(value: string, timeZone: string) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',

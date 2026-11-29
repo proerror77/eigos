@@ -1,13 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { Ontology } from '../../ontology/model.js';
+import { geopointJsonSchema, geoshapeJsonSchema } from '../../ontology/geospatial.js';
 import { commitmentState, networkContract } from '../../ontology/network-contract.js';
 import { tableCheckReservations, tableCheckReservationType } from '../../ontology/tablecheck-reservations.js';
+import { merchantAgentBookingType, merchantAgentDefinition, merchantAgentStatus, merchantAgentType } from '../../ontology/merchant-agents.js';
 import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
 import { itineraryDefinition, itineraryType } from '../../ontology/itinerary-continuity.js';
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
 import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
+import { decisionInterfaces } from '../../ontology/decision-definition.js';
+import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
 import { documentDefinition as documents } from '../../ontology/documents.js';
 import { flightPositionFunction } from '../../ontology/flight-position.js';
 import { flightDefinition as flight, flightWatchState, flightWatchType } from '../../ontology/flight.js';
@@ -149,7 +153,7 @@ const applicationsWithDeps: OntologySlice = {
 const didiInteractive = buildDidiInteractiveComposition(rideWithDeps);
 
 const standaloneFunctionsSlice: OntologySlice = {
-  interfaceTypes: [continuousObservationInterface],
+  interfaceTypes: [continuousObservationInterface, ...decisionInterfaces],
   functionTypes: [
     flightPositionFunction,
     ...deliveryFunctions,
@@ -170,7 +174,7 @@ const scenarioSlice: OntologySlice = {
 };
 
 function composeDocument(
-  meta: Pick<OntologyDocument, 'id' | 'version' | 'agentProfiles' | 'imports'>,
+  meta: Pick<OntologyDocument, 'id' | 'version' | 'agentProfiles' | 'imports' | 'decisionPolicies'>,
   slices: readonly OntologySlice[],
 ): OntologyDocument {
   const cloned = slices.map(slice => structuredClone(slice));
@@ -189,8 +193,9 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '52',
+    version: '55',
     agentProfiles: structuredClone(businessAgentProfiles),
+    decisionPolicies: structuredClone([...(itineraryDecisionDefinition.decisionPolicies ?? [])]),
     imports: [{
       ontology: networkContract.id,
       version: networkContract.version,
@@ -216,6 +221,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     amapObservationDefinition,
     scheduleJourneyDefinition,
     itineraryDefinition,
+    itineraryDecisionDefinition,
     scheduleRecommendationSlice,
     fliggy,
     marketplace,
@@ -229,6 +235,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     diningReservations,
     restaurantServices,
     tableCheckReservations,
+    merchantAgentDefinition,
     petRideDefinition,
     hotelTransferDefinition,
     didiOrderDefinitions,
@@ -274,6 +281,16 @@ objectByName('LumaEvent').interfaces.AttendableEvent = {
 const placeType = objectByName('Place');
 placeType.classificationProperty = 'locationClassification';
 Object.assign(placeType.properties, didiInteractive.placeExtraProperties);
+placeType.properties.location = {
+  description: 'Native geospatial point with explicit coordinate reference system (WGS84 or GCJ-02)',
+  schema: geopointJsonSchema,
+  required: false,
+};
+placeType.properties.serviceArea = {
+  description: 'Optional native geospatial polygon/multipolygon/linestring with explicit CRS',
+  schema: geoshapeJsonSchema,
+  required: false,
+};
 
 const routeType = objectByName('Route');
 routeType.classificationProperty = 'locationClassification';
@@ -297,6 +314,7 @@ objectByName('SchedulePlan').properties.state = {
 // Process logs and complete Machinery transition models.
 addProcessLogs(businessDefinition, [
   { type: itineraryType, property: 'state' },
+  { type: itineraryDecisionType, property: 'state' },
   { type: rideWatchType, property: 'state' },
   { type: immediateRideType, property: 'state' },
   { type: 'DidiRideOrder', property: 'state' },
@@ -312,6 +330,8 @@ addProcessLogs(businessDefinition, [
   { type: flightWatchType, property: 'state' },
   { type: diningReservationType, property: 'state' },
   { type: tableCheckReservationType, property: 'state' },
+  { type: merchantAgentType, property: 'status' },
+  { type: merchantAgentBookingType, property: 'state' },
   { type: pickupOrderType, property: 'state' },
   { type: mcdonaldsOrderType, property: 'state' },
   { type: localDeliveryCheckoutType, property: 'state' },
@@ -449,6 +469,50 @@ objectByName(localDeliveryOrderFulfillmentLogType).machinery = {
     { from: null, to: 'unknown', action: localDeliveryTradeActions.submit },
     ...[null, 'unknown'].flatMap(from => ['in_progress', 'completed', 'canceled'].map(to => ({ from, to, action: localDeliveryTradeActions.refresh }))),
     ...['completed', 'canceled'].map(to => ({ from: 'in_progress', to, action: localDeliveryTradeActions.refresh })),
+  ],
+};
+
+objectByName('ItineraryContinuityDecisionStateLog').machinery = {
+  states: [
+    { name: 'pending_observation' },
+    { name: 'ready_for_review' },
+    { name: 'verified', terminal: true },
+    { name: 'expired', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'pending_observation' },
+    { from: 'pending_observation', to: 'ready_for_review' },
+    { from: 'pending_observation', to: 'verified' },
+    { from: 'ready_for_review', to: 'verified' },
+    { from: 'pending_observation', to: 'expired' },
+    { from: 'ready_for_review', to: 'expired' },
+  ],
+};
+
+objectByName('MerchantAgentStatusLog').machinery = {
+  states: merchantAgentStatus.options.map(name => ({ name, terminal: name === 'suspended' })),
+  transitions: [
+    { from: null, to: 'pending_verification', action: 'RegisterMerchantAgent' },
+    { from: 'pending_verification', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'pending_verification', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'rejected', to: 'verified', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'rejected', action: 'VerifyMerchantAgentAdmission' },
+    { from: 'verified', to: 'suspended' },
+  ],
+};
+
+objectByName('MerchantAgentBookingStateLog').machinery = {
+  states: commitmentState.options.map(name => ({ name, terminal: name === 'canceled' || name === 'fulfilled' })),
+  transitions: [
+    { from: null, to: 'offered', action: 'PrepareMerchantAgentBooking' },
+    { from: 'offered', to: 'held', action: 'HoldMerchantAgentBooking' },
+    { from: 'held', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'offered', to: 'confirmed', action: 'ConfirmMerchantAgentBooking' },
+    { from: 'held', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'confirmed', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'offered', to: 'canceled', action: 'CancelMerchantAgentBooking' },
+    { from: 'unknown', to: 'confirmed', action: 'ReconcileMerchantAgentBooking' },
+    { from: 'unknown', to: 'canceled', action: 'ReconcileMerchantAgentBooking' },
   ],
 };
 
@@ -775,6 +839,7 @@ businessDefinition.typeGroups = [
       ...diningReservations.objectTypes,
       ...restaurantServices.objectTypes,
       ...tableCheckReservations.objectTypes,
+      ...merchantAgentDefinition.objectTypes,
     ].map(type => type.apiName),
   },
   {
@@ -806,7 +871,10 @@ businessDefinition.typeGroups = [
     apiName: 'Decisions',
     displayName: '决策复盘',
     description: 'Recorded scenario decisions and independent post-outcome observations',
-    objectTypes: hotelTransferDefinition.objectTypes.map(type => type.apiName),
+    objectTypes: [
+      ...hotelTransferDefinition.objectTypes,
+      ...itineraryDecisionDefinition.objectTypes,
+    ].map(type => type.apiName),
   },
   {
     apiName: 'Payments',

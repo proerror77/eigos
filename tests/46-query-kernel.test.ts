@@ -802,7 +802,7 @@ test('the query kernel reads a Scenario\'s edits over the live data like the ref
     const predates = Object.assign(Object.create(f.kernel) as KernelClient, { protocol: undefined, health: async () => ({ status: 'ok', loaded: true }) });
     assert.equal(await evaluateWithKernel(predates, view, access, new Objects(f.db, view, access), { set: sets[0] as never, limit: 10 }), undefined);
     assert((await evaluateWithKernel(f.kernel, view, access, new Objects(f.db, view, access), { set: sets[0] as never, limit: 10 }))?.items.length);
-    assert.equal((await f.kernel.health()).protocol, 2);
+    assert(((await f.kernel.health()).protocol ?? 0) >= 3);
     // The reference reports a Scenario that is no longer open, so the kernel leaves it to the reference.
     const current = Number((await f.db.query<{ revision: string }>(`SELECT revision FROM ${f.db.schema}.scenarios WHERE id=$1`, [scene.id])).rows[0]!.revision);
     await scenarios.discard(access, f.model, scene.id, current);
@@ -869,9 +869,13 @@ test('relationship reads use the kernel while hydrating classified source and ta
     for (const clearance of clearances) {
       await compareQuery(f,clearance,{type:'Place',where:{id:'p1'},orderBy:[{property:'name'}]});
       const access = await Access.load(f.db,principal), graph = new Objects(f.db,f.model,access);
-      const partial = await access.measureEgress(() => queryWithKernel(f.kernel,f.model,access,graph,{
-        query:querySchema.parse({type:'Place',orderBy:[{property:'name'}],limit:1}),offset:0 }),clearance);
-      assert.equal(partial.result,undefined,'a partial page cannot account for classified cells outside the page');
+      const query = querySchema.parse({type:'Place',orderBy:[{property:'name'}],limit:1});
+      const partial = await access.measureEgress(() => queryWithKernel(f.kernel,f.model,access,graph,{ query, offset:0 }), clearance);
+      const refAccess = await Access.load(f.db,principal);
+      const expected = await refAccess.measureEgress(() => withQueryKernels(noKernel, () => new Objects(f.db,f.model,refAccess).query(query)), clearance);
+      assert(partial.result, 'protocol v3 serves partial pages of classified types directly');
+      assert.deepEqual(partial.result.items, expected.result.items);
+      assert.deepEqual(partial.classification, expected.classification);
     }
     const read = async (clearance: Clearance) => {
       const access = await Access.load(f.db, principal), graph = new Objects(f.db, f.model, access);

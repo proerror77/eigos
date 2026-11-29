@@ -94,6 +94,7 @@ export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'func
       apiName: fliggyHotelBookingType,
       displayName: 'Fliggy hotel booking',
       description: 'An exact distribution rate, purchaser approval and independently read original order state.',
+      bitemporal: true,
       shape: storedFacts,
       extraProperties: {
         cancellationObservation: {
