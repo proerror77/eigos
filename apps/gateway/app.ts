@@ -22,6 +22,7 @@ import { verifier, type VerifyToken } from './auth.js';
 import { createHostApp, type BusinessAdapter, type HostAppOptions } from './host.js';
 import { eigosAgentCard, mountA2AProtectedResourceMetadata } from './a2a-eigos.js';
 import { mountBuilderMcp, registerConsumerMcpTools } from './mcp-consumer.js';
+import { registerRideCard, rideCardInstructions } from './ride-card.js';
 
 const rideQuoteRequestSchema = completeWithActionRequestSchema.pick({ requestId: true }).extend({
   ontology: z.literal('Eigos').optional(),
@@ -68,7 +69,7 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
   const adapter: BusinessAdapter = {
     instructions(member, quoteOnly) {
       const taskInstructions = member ? `The five shared Beta queries are ready without supplier setup. Discover authorized business Actions with describe_ontology. Keep the original task ID. When it is waiting for your PA, use respond_to_task with its exact request ID and response schema. For didi.authorize, check the user's own DiDi MCP connection. If it is missing, present input.authorizationUrl as a clickable link and keep the original request pending until the user returns. Keep all supplier keys in the PA's private configuration. For didi.read, use the requested tool and return the normalized observation and receipt. For ride.confirm_immediate_order, get human confirmation of the exact current fare and vehicle. For didi.place_order, use the PA's durable DiDi runner for the approved request. Present pa_reported results as received by the PA. ${paTravelInstructions}` : paTravelInstructions;
-      return [quoteOnly ? rideQuoteInstructions : '', taskInstructions].filter(Boolean).join(' ');
+      return [quoteOnly ? rideQuoteInstructions : '', taskInstructions, rideCardInstructions].filter(Boolean).join(' ');
     },
     card: eigosAgentCard(config.PUBLIC_URL, capabilities),
     profile(app) {
@@ -97,6 +98,28 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
       mountBuilderMcp(app, config, db, metadata, capabilities, principal);
     },
     registerTools({ server, tasks, metadata, p, member, quoteOnly, response, publicTask, authorize, completeQuote }) {
+      const readRideCardFunction = async (fnName: 'readRideEstimates' | 'readDidiRideWatch', input: Record<string, unknown>) => {
+        if (member) await db.transaction(client => authorize(client));
+        if (!p.scopes.includes('tasks:read')) requireScope(p, 'ontology:read');
+        const model = await metadata.active('Eigos');
+        const access = await Access.load(db, p, undefined, [model.document.id]);
+        access.function(model, fnName);
+        const result = await capabilities.functions.invoke(model, fnName, input, {
+          principal: p,
+          objects: new Objects(db, model, access),
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Result permissions changed');
+        return result;
+      };
+      registerRideCard(server, {
+        task: async id => {
+          if (member) await db.transaction(client => authorize(client));
+          return publicTask(await tasks.get(p, id));
+        },
+        quote: request => readRideCardFunction('readRideEstimates', { request }),
+        watch: watch => readRideCardFunction('readDidiRideWatch', { watch }),
+      });
       if (quoteOnly) server.registerTool('complete_with_action', {
         description: 'Return a DiDi fare estimate in one call when both venues and the city are known. This call uses RideInquiry.estimate and reads its verified result.',
         inputSchema: rideQuoteRequestSchema,

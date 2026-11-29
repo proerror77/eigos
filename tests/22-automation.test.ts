@@ -48,6 +48,8 @@ import type { ObjectRef } from '../packages/ontology/schema.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { addProcessLogs, processLogTarget } from '../packages/ontology/process-definition.js';
 import { bookImmediateRideAction, immediateOrderLink, immediateRideInterface, immediateRideType, reconcileImmediateRideAction, reconcileImmediateRideFunction } from '../packages/ontology/didi-immediate-ride.js';
+import { partnerRideLifecycle } from '../packages/ontology/partner-ride-lifecycle.js';
+import { partnerRideDefinitions } from '../packages/ontology/partner-rides.js';
 import { didiReadDefinitions } from '../packages/ontology/didi-reads.js';
 import { didiOrderDefinitions } from '../packages/ontology/travel.js';
 import { calendarJourneyDefinition } from '../packages/ontology/calendar-journey.js';
@@ -984,7 +986,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   const laterDomains = [
     calendarJourneyDefinition, flightDefinition, luckinDefinition, documentDefinition, fliggyServicesDefinition,
     fliggyFlightBookingDefinition, fliggyHotelDefinition, diningReservations, restaurantServices, tableCheckReservations, marketplaceDefinition, petRideDefinition,
-    travelHandoffDefinition, hotelTransferDefinition, tripHotelDependencyDefinition, itineraryDefinition, personalPlaceDefinition, localDeliveryDefinition, localDeliveryTradeDefinition, amapObservationDefinition,
+    travelHandoffDefinition, hotelTransferDefinition, tripHotelDependencyDefinition, itineraryDefinition, personalPlaceDefinition, localDeliveryDefinition, localDeliveryTradeDefinition, amapObservationDefinition, partnerRideLifecycle,
   ];
   const addedTypes = new Set([
     ...laterDomains.flatMap(domain => domain.objectTypes.map(type => type.apiName)), 'ActionConfirmation', rideWatchType, immediateRideType,
@@ -1000,7 +1002,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
   addedActions.add('StageDiningActivity');
   addedActions.add('StageScheduleRecommendation');
   const addedFunctions = new Set([
-    ...laterDomains.flatMap(domain => domain.functionTypes), ...scheduleJourneyDefinition.functionTypes, ...didiOrderDefinitions.functionTypes, ...didiReadDefinitions,
+    ...laterDomains.flatMap(domain => domain.functionTypes), ...scheduleJourneyDefinition.functionTypes, ...didiOrderDefinitions.functionTypes, ...didiReadDefinitions, ...partnerRideDefinitions,
     ...deliveryFunctions, ...locationFunctions, ...mapFunctions, ...weatherFunctions, ...dianpingResearchFunctions, flightPositionFunction,
   ].map(fn => fn.apiName));
   for (const name of ['stageDiningActivity', 'searchRestaurantNotes', 'readWeatherHistory', 'readDiningAvailability']) addedFunctions.add(name);
@@ -1048,7 +1050,8 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !localDeliveryTradeDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
     !v50LocalDelivery.test(type.apiName) &&
     ![...restaurantServices.interfaceTypes, ...tableCheckReservations.interfaceTypes].some(item => item.apiName === type.apiName) &&
-    !petRideDefinition.interfaceTypes.some(item => item.apiName === type.apiName));
+    !petRideDefinition.interfaceTypes.some(item => item.apiName === type.apiName) &&
+    !partnerRideLifecycle.interfaceTypes.some(item => item.apiName === type.apiName));
   delete v9Definition.objectTypes.find(type => type.apiName === 'RideRequest')!.interfaces.RideInquiryWithPlaceClues;
   const didiOrder = v9Definition.objectTypes.find(type => type.apiName === 'DidiRideOrder')!;
   const originalOrderEvidence = ['live', 'provider_mock', 'synthetic'];
@@ -1095,6 +1098,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !personalPlaceDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !localDeliveryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !localDeliveryTradeDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    !partnerRideLifecycle.linkTypes.some(link => link.apiName === type.apiName) &&
     !v50LocalDelivery.test(type.apiName));
   v9Definition.dataSources = v9Definition.dataSources.filter(source =>
     !fliggyServicesDefinition.dataSources.some(item => item.apiName === source.apiName) &&

@@ -55,6 +55,8 @@ import type { SourceResolver } from './didi/functions.js';
 import { closeRideWatchSchedule } from './didi/watch-schedule-status.js';
 import { didiRideWatchFunctions } from './didi/ride-watch.js';
 import { petRideFunctions } from './didi/pet-ride.js';
+import { partnerRideLifecycleFunctions } from './partner-rides/lifecycle.js';
+import { partnerRideFunctions } from './partner-rides/functions.js';
 import { didiCapabilities } from './didi/pipeline.js';
 import { assembleRuntime } from '../runtime/assembly.js';
 import { schedulingFunctions } from './scheduling/functions.js';
@@ -88,7 +90,7 @@ const registerServices: RegisterServices = (register, db, metadata, actions) => 
       withdrawPublicPlaceSchema, true, (access, input) => publicPlaces.withdraw(access, input));
 };
 
-export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_QWEATHER_CONNECTION_FILE?: string }, extensions: RuntimeExtensions,
+export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_PARTNER_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, extensions: RuntimeExtensions,
   source = configuredSource(config.EIGOS_DIDI_CONNECTION_FILE, config.EIGOS_DIDI_WATCH_SANDBOX_CONNECTION_FILE),
   { marketplaceFetch, ...fetchers }: ProviderFetch = {}) {
   const eligible = (owner: string) => hasBetaReadAccess(db, owner);
@@ -99,6 +101,7 @@ export function configuredCapabilities(db: Database, config: ConnectionConfig & 
     configuredServices(config.EIGOS_SERVICE_CONNECTION_FILE, undefined, marketplaceFetch, config,
       trialUntil ? { eligible, trialUntil } : undefined),
     configuredStripeSandbox(config.EIGOS_STRIPE_SANDBOX_CONNECTION_FILE), {
+      partnerRides: config.EIGOS_PARTNER_RIDE_CONNECTION_FILE ?? process.env.EIGOS_PARTNER_RIDE_CONNECTION_FILE,
       fliggyFlight: config.EIGOS_FLIGGY_FLIGHT_CONNECTION_FILE,
       fliggyHotel: config.EIGOS_FLIGGY_HOTEL_CONNECTION_FILE,
       paotui: config.EIGOS_PAOTUI_CONNECTION_FILE,
@@ -131,7 +134,7 @@ export function createCapabilities(
   extensions: RuntimeExtensions = {},
   services: ServiceResolver = unavailableServices,
   stripe: StripeSandboxResolver = configuredStripeSandbox(),
-  connections: { paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch; betaAmap?: Parameters<typeof configuredAmap>[2]; qweather?: string; qweatherFetch?: typeof fetch; variFlight?: string; variFlightFetch?: typeof fetch;
+  connections: { partnerRides?: string; paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch; betaAmap?: Parameters<typeof configuredAmap>[2]; qweather?: string; qweatherFetch?: typeof fetch; variFlight?: string; variFlightFetch?: typeof fetch;
     fr24?: string; fr24Entrypoint?: string; calendar?: string; calendarFetch?: typeof fetch; travelPA?: string; travelPAFetch?: typeof fetch;
     xiaohongshu?: string; xiaohongshuFetch?: typeof fetch; dianping?: string; dianpingFetch?: typeof fetch; diningWeb?: string; diningMiniProgram?: string;
     tableCheck?: string; meituanDining?: string; tableCheckFetch?: typeof fetch; meituanDiningFetch?: typeof fetch;
@@ -175,6 +178,8 @@ export function createCapabilities(
     ...fliggyHotelFunctions(db, configuredFliggyHotel(connections.fliggyHotel, connections.fliggyHotelFetch)),
     ...travelFunctions(db, source, services, () => sources),
     ...didiRideWatchFunctions(db, source),
+    ...partnerRideFunctions(connections.partnerRides),
+    ...partnerRideLifecycleFunctions(db, getFunctions),
     ...petRideFunctions(db),
     ...calendarJourneyFunctions(db, getFunctions, amap, configuredJourneyCalendar(connections.calendar, connections.calendarFetch)),
     ...flightFunctions(db, getFunctions, configuredVariFlight(connections.variFlight, connections.variFlightFetch),

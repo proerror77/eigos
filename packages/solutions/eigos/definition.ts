@@ -54,6 +54,8 @@ import { fliggyHotelDefinition } from '../../ontology/fliggy-hotel.js';
 import { immediateRideState, immediateRideType, reconcileImmediateRideAction } from '../../ontology/didi-immediate-ride.js';
 import { amapObservationDefinition, amapTypeGroup } from '../../ontology/amap-observations.js';
 import { didiReadDefinitions } from '../../ontology/didi-reads.js';
+import { partnerRideDefinitions } from '../../ontology/partner-rides.js';
+import { partnerRideLifecycle, partnerRideTypes, syntheticPartnerRideProcesses } from '../../ontology/partner-ride-lifecycle.js';
 import { didiOrderDefinitions, travelDefinition as travel } from '../../ontology/travel.js';
 import { paymentsDefinition as payments } from '../../ontology/payments.js';
 import { diningEvidence, diningResearchFunctions } from '../../ontology/dining.js';
@@ -61,7 +63,7 @@ import { dianpingResearchFunctions } from '../../ontology/dianping.js';
 import { restaurantServices } from '../../ontology/restaurant-services.js';
 import { diningReservationMachinery, diningReservations, diningReservationType } from '../../ontology/dining-reservations.js';
 import { diningActivityInputSchema, jsonSchema, recommendScheduleSchema, scheduleRecommendationSchema, stageScheduleSchema } from '../../capabilities/scheduling/contracts.js';
-import { businessAgentProfiles } from '../../ontology/agent-profiles.js';
+import { businessAgentProfiles, sandboxAgentCapability } from '../../ontology/agent-profiles.js';
 
 const ride = JSON.parse(readFileSync(new URL('../../ontology/definitions/ride.json', import.meta.url), 'utf8')) as OntologyDocument;
 const scheduling = JSON.parse(readFileSync(new URL('../../ontology/definitions/scheduling.json', import.meta.url), 'utf8')) as OntologyDocument;
@@ -170,6 +172,7 @@ const standaloneFunctionsSlice: OntologySlice = {
     ...diningResearchFunctions,
     ...dianpingResearchFunctions,
     ...didiReadDefinitions,
+    ...partnerRideDefinitions,
   ],
 };
 
@@ -199,7 +202,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '58',
+    version: '59',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -254,6 +257,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     didiOrderDefinitions,
     didiInteractive.slice,
     rideWatchDefinition,
+    partnerRideLifecycle,
   ],
 );
 
@@ -326,6 +330,7 @@ objectByName('SchedulePlan').properties.state = {
 
 // Process logs and complete Machinery transition models.
 addProcessLogs(businessDefinition, [
+  ...[partnerRideTypes.trialQuote, partnerRideTypes.order, partnerRideTypes.payment].map(type => ({ type, property: 'state' })),
   { type: itineraryType, property: 'state' },
   { type: itineraryDecisionType, property: 'state' },
   { type: eventTripDecisionType, property: 'state' },
@@ -352,6 +357,30 @@ addProcessLogs(businessDefinition, [
   { type: localDeliveryCheckoutType, property: 'observation' },
   { type: localDeliveryOrderType, property: 'fulfillment' },
 ]);
+
+for (const name of Object.values(syntheticPartnerRideProcesses)) {
+  objectByName(name).typeClasses!.push(sandboxAgentCapability);
+}
+objectByName(syntheticPartnerRideProcesses.quote).machinery = {
+  states: [{ name: 'available' }, { name: 'expired', terminal: true }],
+  transitions: [
+    { from: null, to: 'available', action: 'CreateSyntheticPartnerRideQuote' },
+    { from: 'available', to: 'expired', action: 'ExpireSyntheticPartnerRideQuote' },
+  ],
+  subprocesses: [{ link: 'order', process: syntheticPartnerRideProcesses.order }],
+};
+objectByName(syntheticPartnerRideProcesses.order).machinery = {
+  states: [{ name: 'ordered' }, { name: 'canceled', terminal: true }],
+  transitions: [
+    { from: null, to: 'ordered', action: 'BookSyntheticPartnerRide' },
+    { from: 'ordered', to: 'canceled', action: 'CancelSyntheticPartnerRide' },
+  ],
+  subprocesses: [{ link: 'payment', process: syntheticPartnerRideProcesses.payment }],
+};
+objectByName(syntheticPartnerRideProcesses.payment).machinery = {
+  states: [{ name: 'paid', terminal: true }],
+  transitions: [{ from: null, to: 'paid', action: 'PaySyntheticPartnerRide' }],
+};
 
 objectByName('LuckinPickupOrderStateLog').machinery = {
   states: pickupState.options.map(name => ({ name, terminal: name === 'completed' || name === 'canceled' })),
@@ -867,7 +896,13 @@ businessDefinition.typeGroups = [
     apiName: 'Travel',
     displayName: '出行',
     description: 'Places, routes, immediate bookings, confirmations and source-backed price estimates',
-    objectTypes: [...ride.objectTypes.map(type => type.apiName), petRideType, immediateRideType, 'ActionConfirmation'],
+    objectTypes: [
+      ...ride.objectTypes.map(type => type.apiName),
+      ...partnerRideLifecycle.objectTypes.map(type => type.apiName),
+      petRideType,
+      immediateRideType,
+      'ActionConfirmation',
+    ],
   },
   structuredClone(amapTypeGroup),
   {
