@@ -541,8 +541,8 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
   const { f, graph, trip, booking, apply } = p;
   const automation = new Automation(f.db, f.metadata, f.capabilities.actions);
   const rule = {
-    name: 'Review cancelled booking dependencies', enabled: true,
-    process: { type: 'FliggyHotelBookingStateLog', to: 'cancelled' },
+    name: 'Review canceled booking dependencies', enabled: true,
+    process: { type: 'FliggyHotelBookingStateLog', to: 'canceled' },
     effect: { action: 'ReviewTripHotelDependency', input: {},
       related: { path: ['dependentTrips'], sourceParameter: 'booking', transitionParameter: 'transition', targetParameter: 'trip' } },
   };
@@ -608,7 +608,7 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     orders.quote = async (...args) => {
       const value = await quote(...args);
       lastReadReached = true;
-      await graph.edit(booking, hotel.revision, { state: 'cancelled' });
+      await graph.edit(booking, hotel.revision, { state: 'canceled' });
       return value;
     };
     await f.worker.runOne();
@@ -618,16 +618,16 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     assert.match(JSON.stringify(task.error), /requires trip review/);
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal(await new ExternalOperations(f.db).inspect(principal.owner, p.scheduleId), null);
-    assert.deepEqual(await graph.follow(p.p.plan, 'hotelDependencyReviews'), []);
+    assert.deepEqual(await graph.follow(booking, 'tripDependencyReviews'), []);
 
     assert.equal(await automation.scanOne(), true);
     const resumedIndexer = new Automation(f.db, f.metadata, f.capabilities.actions);
     for (let i = 0; i < 4; i++) assert.equal(await resumedIndexer.runOne(), true);
     assert.equal(await resumedIndexer.runOne(), false);
-    const results = await graph.follow(p.p.plan, 'hotelDependencyReviews');
+    const results = await graph.follow(booking, 'tripDependencyReviews');
     assert.equal(results.length, 4, JSON.stringify(await resumedIndexer.list(f.access, f.model, 'workflow_runs')));
     const outcomes = new Map<string, [unknown, unknown]>();
-    const transitions = (await graph.follow(booking, 'stateLogs')).filter(item => item.properties.newState === 'cancelled');
+    const transitions = (await graph.follow(booking, 'stateLogs')).filter(item => item.properties.newState === 'canceled');
     assert.equal(transitions.length, 1);
     for (const result of results) {
       const [target] = await graph.follow(result.ref, 'trip');
@@ -646,12 +646,12 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
     assert.equal((await graph.read(trip)).properties.permit, null);
     await assert.rejects(apply('AuthorizeEventTrip', {
       trip, permit: p.permit, revision: (await graph.read(trip)).revision,
-    }, 'reauthorize-cancelled-trip'), /requires trip review/);
+    }, 'reauthorize-canceled-trip'), /requires trip review/);
 
     await resumedIndexer.rule(f.access, f.model, { ...rule, id: saved.id, revision: saved.revision, replayFrom: '0' });
     assert.equal(await resumedIndexer.scanOne(), true);
     for (let i = 0; i < 4; i++) assert.equal(await resumedIndexer.runOne(), true);
-    assert.deepEqual((await graph.follow(p.p.plan, 'hotelDependencyReviews')).map(item => item.ref), results.map(item => item.ref));
+    assert.deepEqual((await graph.follow(booking, 'tripDependencyReviews')).map(item => item.ref), results.map(item => item.ref));
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal(f.provider.flags.orderQueries, 1);
     assert.equal(unavailableReadbacks, 1);

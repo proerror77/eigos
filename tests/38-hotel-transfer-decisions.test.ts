@@ -9,6 +9,8 @@ import {
   transferDecisionType, transferObservationFunction, transferObservationSource, transferObservationType,
   transferResultSchema,
 } from '../packages/ontology/hotel-transfer-decisions.js';
+import { fliggyHotelObservation } from '../packages/ontology/service-contracts.js';
+import type { ServiceResolver } from '../packages/capabilities/services/sources.js';
 import type { ObjectData, ObjectRef } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
@@ -136,6 +138,10 @@ test('a confirmed hotel transfer lesson changes the next approved departure and 
     assert.equal(decision.properties.reviewer, reviewer.owner);
     assert.deepEqual(decision.properties.judgment, { ...judgment, expectedBufferMinutes: 15 });
     assert.equal(decision.properties.result, undefined);
+    assert.deepEqual((await graph.follow(decision.ref, 'scenario')).map(item => item.ref),
+      [{ type: 'OntologyScenario', id: firstReview.id }]);
+    assert.deepEqual((await graph.follow({ type: 'OntologyScenario', id: firstReview.id }, 'transferDecisions')).map(item => item.ref),
+      [decision.ref]);
     await first.proposal.merge('CommitSchedulePlan', 'merge-first-itinerary', firstReview.revision, { plan: first.plan });
 
     const second = await propose(1);
@@ -276,6 +282,155 @@ test('a confirmed hotel transfer lesson changes the next approved departure and 
       const regular = new Objects(regularDb, f.model, await Access.load(regularDb, principal));
       await assert.rejects(regular.remove(first.plan, (await regular.read(first.plan)).revision), /inaccessible relationships/);
     } finally { await regularDb.close(); }
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await f.close();
+  }
+});
+
+test('hotel transfer decisions link polymorphically to FliggyHotelOffer and OntologyScenario', async () => {
+  const fliggyResolver: ServiceResolver = async (owner, provider) => {
+    if (owner !== principal.owner || provider !== 'Fliggy') throw new Error('Unexpected source ' + provider);
+    return {
+      provider: 'Fliggy',
+      bindingId: 'synthetic-Fliggy',
+      async assertCurrent() {},
+      async read(input) {
+        const items = [{
+          nativeId: 'fliggy-hotel-1',
+          name: 'Synthetic Fliggy hotel',
+          address: '上海',
+          checkIn: String(input.checkIn),
+          nights: Number(input.nights),
+          adults: Number(input.adults),
+          amount: 420,
+          currency: 'CNY',
+          priceKind: 'reference' as const,
+          priceDisplay: '¥420起',
+          occupancyVerified: false as const,
+        }];
+        const page = { items, complete: false, cursor: null };
+        const observedAt = new Date().toISOString();
+        return fliggyHotelObservation.parse({
+          provider: 'Fliggy',
+          bindingId: 'synthetic-Fliggy',
+          accessMode: 'trial',
+          ...page,
+          observedAt,
+          expiresAt: new Date(Date.parse(observedAt) + 240_000).toISOString(),
+          evidence: 'synthetic',
+          inputDigest: digest(input),
+          contentDigest: digest(page),
+        });
+      },
+    };
+  };
+  const f = await fixture(new PlanningFixtureAgent(), fliggyResolver, undefined, undefined, undefined, {}, { sandbox: true });
+  const reviewer = { ...principal, owner: 'fliggy-transfer-reviewer' };
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development',
+    EIGOS_AGENT_SANDBOX_ENABLED: 'true', EIGOS_DEV_TOKEN: 'synthetic-fliggy-transfer-'.repeat(3),
+  });
+  const { app } = createApp(config, f.db, f.source, async token => {
+    if (token === 'transfer-owner') return principal;
+    if (token === 'transfer-producer') return { ...principal, clientId: 'synthetic-arrival-feed' };
+    if (token === 'transfer-reviewer') return reviewer;
+    throw new Error('Unknown test identity');
+  });
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const baseUrl = 'http://127.0.0.1:' + address.port;
+    const ownerClient = new OntologyClient({ baseUrl, token: 'transfer-owner' });
+    const producerClient = new OntologyClient({ baseUrl, token: 'transfer-producer' });
+    const reviewerClient = new OntologyClient({ baseUrl, token: 'transfer-reviewer' });
+    const graph = new Objects(f.db, f.model, f.access);
+    const readGrants = businessGrants(f.model, true);
+    await setGrants(f.db, reviewer.owner, readGrants);
+    await setGrants(f.db, principal.owner, [...readGrants,
+      { resource: 'Eigos/datasource/' + transferObservationSource, permission: 'ingest_source' }]);
+
+    const start = new Date(Date.now() + 5 * 86_400_000);
+    start.setUTCHours(9, 0, 0, 0);
+    async function proposeFliggy(dayOffset: number) {
+      const from = minutesAfter(start.toISOString(), dayOffset * 1440);
+      const date = from.slice(0, 10);
+      const planning = { title: 'Synthetic Fliggy transfer ' + date, start: from, end: minutesAfter(from, 240),
+        timeZone: 'Asia/Shanghai', durationMinutes: 40 };
+      const task = await f.tasks.submit(principal, { requestId: 'fliggy-transfer-' + date, message: JSON.stringify({ planning }) });
+      assert.equal(await f.worker.runOne(), true);
+      const waiting = await f.tasks.get(principal, task.id);
+      const request = waiting.result as { requestId: string };
+      await ownerClient.request('tasks/' + task.id + '/pa-response',
+        { requestId: request.requestId, response: calendarAnswer(planning) });
+      assert.equal(await f.worker.runOne(), true);
+      const ready = await f.tasks.get(principal, task.id);
+      const { plan, scenarioId } = ready.result as { plan: { ref: ObjectRef }; scenarioId: string };
+      const search = await f.capabilities.actions.resolve(f.access, f.model, {
+        interface: { type: 'HotelSearch', implementation: 'FliggyHotelSearch', action: 'search' },
+        input: { place: '上海', checkIn: date, adults: 1, nights: 1, currency: 'CNY', limit: 3 },
+      });
+      const page = await f.capabilities.actions.apply(f.access, f.model, search.action, search.input, 'read-fliggy-' + date);
+      const offers = await graph.query({ type: 'HotelOffer', from: { object: page, link: 'results', as: 'ServiceSearchResult' } });
+      const offer = offers.items[0]!;
+      assert.equal(offer.ref.type, 'FliggyHotelOffer');
+      const proposal = ownerClient.scenario(scenarioId);
+      const prepared = await proposal.evaluate<PlanRead>('readSchedulePlan', { plan: plan.ref });
+      const [activity] = prepared.activities;
+      assert.ok(activity);
+      await proposal.apply({
+        action: 'StageScheduleRecommendation', requestId: 'fliggy-departure-' + date,
+        input: { plan: plan.ref, moves: [{ activity: activity.ref, revision: activity.revision,
+          start: minutesAfter(from, 80), end: minutesAfter(from, 120) }] },
+      });
+      const author = await Access.load(f.db, principal);
+      const view = await new Scenarios(f.db).view(author, f.model, scenarioId);
+      await f.capabilities.actions.apply(author, view, 'AttachPlanService',
+        { plan: plan.ref, service: offer.ref }, 'select-fliggy-' + date);
+      await proposal.inviteReviewers((await proposal.inspect()).revision, [reviewer.owner]);
+      return { date, plan: plan.ref, offer: offer.ref, proposal, review: reviewerClient.scenario(scenarioId) };
+    }
+
+    const first = await proposeFliggy(0);
+    const firstReview = await first.review.inspectReview<ScenarioDecisionMemory>();
+    assert.ok(firstReview.decisionMemory);
+    const judgment = {
+      reason: 'Choose later departure for Fliggy hotel stay.',
+      alternative: 'Leave earlier', rejectedBecause: 'Extra waiting',
+      assumption: 'Transfer takes 25 minutes.', expectedTravelMinutes: routeEstimateMinutes,
+    };
+    await first.review.approveReview(firstReview.revision, firstReview.snapshot, { decision: judgment });
+    const [decision] = await graph.follow(first.plan, 'transferDecisions');
+    assert.ok(decision);
+    assert.deepEqual((await graph.follow(decision.ref, 'fliggyOffer')).map(item => item.ref), [first.offer]);
+    assert.deepEqual((await graph.follow(first.offer, 'transferDecisions')).map(item => item.ref), [decision.ref]);
+    assert.deepEqual((await graph.follow(decision.ref, 'offer')), []);
+    assert.deepEqual((await graph.follow(decision.ref, 'scenario')).map(item => item.ref),
+      [{ type: 'OntologyScenario', id: firstReview.id }]);
+
+    const observation = { type: transferObservationType, id: 'fliggy-arrival-' + first.date };
+    await producerClient.service('submit_index', {
+      source: transferObservationSource, stream: 'synthetic-fliggy-arrivals', offset: 1, mode: 'stream',
+      observedAt: firstReview.decisionMemory.arriveBy, rows: [{
+        id: observation.id, decisionId: decision.ref.id, departedAt: firstReview.decisionMemory.departure,
+        arrivedAt: minutesAfter(firstReview.decisionMemory.departure, 35),
+        observedAt: firstReview.decisionMemory.arriveBy, evidence: 'synthetic',
+      }],
+    });
+    assert.equal(await new Indexing(f.db, f.metadata).runOne(), true);
+    await ownerClient.apply({
+      action: 'ReviewHotelTransferOutcome', requestId: 'confirm-fliggy-result',
+      input: { decision: decision.ref, revision: decision.revision, observation,
+        assessment: 'refuted', lesson: 'Add 10 minutes for Fliggy hotel transfer.', appliesWhen: 'Same hotel and hour' },
+    });
+
+    const second = await proposeFliggy(1);
+    const secondReview = await second.review.inspectReview<ScenarioDecisionMemory>();
+    assert.equal(secondReview.decisionMemory?.prior.length, 1);
+    assert.equal(secondReview.decisionMemory?.prior[0]?.actualTravelMinutes, 35);
+    assert.equal(secondReview.decisionMemory?.prior[0]?.lesson, 'Add 10 minutes for Fliggy hotel transfer.');
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await f.close();

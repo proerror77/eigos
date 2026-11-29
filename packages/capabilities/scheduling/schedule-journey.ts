@@ -35,9 +35,9 @@ export const scheduleJourneyFunctions = new Map<string, FunctionHandler>([
         return [];
       }
     };
-    const [activities, calendar, trips, continuities, hotelReviews, availability] = await Promise.all([
+    const [activities, calendar, trips, continuities, availability] = await Promise.all([
       follow(plan, 'activities'), follow(plan, 'calendarJourneys'), follow(plan, 'trips'),
-      follow(plan, 'itineraryContinuity'), follow(plan, 'hotelDependencyReviews'), follow(plan, 'availability'),
+      follow(plan, 'itineraryContinuity'), follow(plan, 'availability'),
     ]);
     let calendarAvailability = availability;
     if (availability.length) {
@@ -70,7 +70,15 @@ export const scheduleJourneyFunctions = new Map<string, FunctionHandler>([
         history: history.sort((a, b) => String(a.properties.timestamp ?? '').localeCompare(String(b.properties.timestamp ?? ''))),
       };
     }));
-    await Promise.all(trips.flatMap(item => ['order', 'registration', 'hotelBooking'].map(link => collect(item.ref, link))));
+    const hotelReviewsMap = new Map<string, ObjectData>();
+    await Promise.all([
+      ...trips.flatMap(item => ['order', 'registration', 'hotelBooking'].map(link => collect(item.ref, link))),
+      ...trips.map(async item => {
+        for (const review of await follow(item.ref, 'hotelDependencyReviews'))
+          hotelReviewsMap.set(JSON.stringify(review.ref), review);
+      }),
+    ]);
+    const hotelReviews = [...hotelReviewsMap.values()].sort((a, b) => JSON.stringify(a.ref).localeCompare(JSON.stringify(b.ref)));
     return {
       plan: { ref: original.ref, revision: original.revision, name: original.properties.name },
       activities, calendarAvailability: calendarAvailability.map(({ ref, properties }) => ({
@@ -85,7 +93,7 @@ export const scheduleJourneyFunctions = new Map<string, FunctionHandler>([
         ref: item.ref, name: item.properties.name, state: item.properties.state ?? item.properties.issuanceState ?? null,
         evidence: item.properties.evidence ?? null, independentRead: item.properties.independentRead ?? null,
         canceled: Boolean(item.properties.cancellationReceipt) ||
-          item.ref.type === 'FliggyHotelBooking' && item.properties.state === 'cancelled' && item.properties.independentRead === true,
+          item.ref.type === 'FliggyHotelBooking' && item.properties.state === 'canceled' && item.properties.independentRead === true,
       })),
       followups, hotelReviews, restricted: [...restricted].sort(),
     };

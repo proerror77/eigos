@@ -1,6 +1,16 @@
 import { z } from 'zod';
+import {
+  defineLink,
+  defineObject,
+  identityMap,
+  isoTimestamp,
+  jsonSchema,
+  nonNegativeInt,
+  positiveInt,
+  sha256Digest,
+} from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
-import { json, time } from './service-contracts.js';
+import { continuousObservationInterfaceName, nullableTimestamp } from './watch-contract.js';
 
 export const rideWatchType = 'DidiRideWatch';
 export const rideWatchState = z.enum([
@@ -17,8 +27,8 @@ export const rideDriver = z.strictObject({
 export const rideProgress = z.strictObject({
   orderId: z.string().min(1).max(500),
   statusCode: z.number().int().min(0).max(9999),
-  observedAt: time,
-  contentDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  observedAt: isoTimestamp,
+  contentDigest: sha256Digest,
   driver: rideDriver.nullable(),
   distanceKm: z.number().nonnegative().nullable(),
   etaMinutes: z.number().nonnegative().nullable(),
@@ -27,27 +37,27 @@ export const ridePosition = z.strictObject({
   longitude: z.number().min(-180).max(180),
   latitude: z.number().min(-90).max(90),
   coordinateSystem: z.literal('provider_unspecified'),
-  observedAt: time,
+  observedAt: isoTimestamp,
 });
-export const rideArrival = z.strictObject({ version: z.number().int().positive(), observedAt: time, validUntil: time });
+export const rideArrival = z.strictObject({ version: positiveInt, observedAt: isoTimestamp, validUntil: isoTimestamp });
 export const rideWatchStart = z.strictObject({
-  order: ref, expiresAt: time, notifyArrival: z.boolean().default(false),
+  order: ref, expiresAt: isoTimestamp, notifyArrival: z.boolean().default(false),
 });
 export const rideWatchRef = z.strictObject({ watch: ref });
 const observation = z.strictObject({
   state: rideWatchState,
   statusCode: rideProgress.shape.statusCode.nullable(),
-  observedAt: time.nullable(),
+  observedAt: nullableTimestamp,
   contentDigest: rideProgress.shape.contentDigest.nullable(),
   driver: rideDriver.nullable(),
   distanceKm: rideProgress.shape.distanceKm,
   etaMinutes: rideProgress.shape.etaMinutes,
   reason: z.enum(['awaiting_provider', 'provider_status', 'provider_terminal', 'source_retry',
     'source_unavailable', 'stopped', 'expired']),
-  expiresAt: time,
-  nextCheckAt: time.nullable(),
-  arrivalAt: time.nullable(),
-  arrivalVersion: z.number().int().nonnegative(),
+  expiresAt: isoTimestamp,
+  nextCheckAt: nullableTimestamp,
+  arrivalAt: nullableTimestamp,
+  arrivalVersion: nonNegativeInt,
   arrival: rideArrival.nullable(),
 });
 export const rideWatchFields = observation.extend({
@@ -56,7 +66,7 @@ export const rideWatchFields = observation.extend({
   notifyArrival: z.boolean(), failures: z.number().int().min(0).max(3),
 });
 export const rideWatchRead = observation.extend({
-  watch: ref, order: ref, revision: z.number().int().positive(),
+  watch: ref, order: ref, revision: positiveInt,
   settlement: z.literal('unverified'),
 });
 const functions = [
@@ -69,27 +79,32 @@ const functions = [
 
 export const rideWatchDefinition: OntologyDocument = {
   id: 'EigosRideWatch', version: '1', interfaceTypes: [], dataSources: [],
-  objectTypes: [{
+  objectTypes: [defineObject({
     apiName: rideWatchType, displayName: 'DiDi ride tracking',
     description: 'Bounded, read-only observations of an original DiDi order.',
-    primaryKey: 'id', titleProperty: 'name', interfaces: {},
-    properties: Object.fromEntries(Object.entries(rideWatchFields.shape).map(([name, schema]) =>
-      [name, { description: name, required: true, schema: json(schema) }])),
-  }],
-  linkTypes: [{
+    schema: rideWatchFields,
+    interfaces: {
+      [continuousObservationInterfaceName]: {
+        properties: identityMap(['name', 'state', 'scheduleId', 'nextCheckAt', 'observedAt']),
+        links: {},
+        actions: {},
+      },
+    },
+  })],
+  linkTypes: [defineLink({
     apiName: 'RideWatchOrder', description: 'The original verified provider order for this tracking process.',
     from: { type: rideWatchType, name: 'order', cardinality: 'one' },
     to: { type: 'DidiRideOrder', name: 'watches', cardinality: 'many' },
-  }],
+  })],
   functionTypes: functions.map(([apiName, input, description, edits, output, source]) => ({
-    apiName, description, parameters: json(input), returns: json(output), ...(edits ? { edits: true } : {}),
+    apiName, description, parameters: jsonSchema(input), returns: jsonSchema(output), ...(edits ? { edits: true } : {}),
     ...(source ? { source } : {}),
     dependencies: { objectTypes: [rideWatchType, 'DidiRideOrder', 'EventTrip'], linkTypes: ['RideWatchOrder', 'TripOrder'] },
   })),
   actionTypes: functions.filter(([, , , edits]) => edits).map(([name, input, description]) => {
     const objectParameters: Record<string, string> = name === 'startDidiRideWatch'
       ? { order: 'DidiRideOrder' } : { watch: rideWatchType };
-    return { apiName: name[0]!.toUpperCase() + name.slice(1), description, parameters: json(input),
+    return { apiName: name[0]!.toUpperCase() + name.slice(1), description, parameters: jsonSchema(input),
       function: name, objectParameters, submissionCriteria: [] };
   }),
 };

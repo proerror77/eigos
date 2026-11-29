@@ -248,7 +248,7 @@ export function travelFunctions(
       const booking = await graph.read(input.booking);
       if (trip.revision !== input.revision || trip.properties.state !== 'proposed' || !same(plan.ref, input.plan))
         throw new Conflict('Use the current proposed trip and its original plan');
-      if (booking.properties.independentRead !== true || !['confirmed', 'cancelled'].includes(String(booking.properties.state)))
+      if (booking.properties.independentRead !== true || !['confirmed', 'canceled'].includes(String(booking.properties.state)))
         throw new Conflict('Verify the original hotel booking before binding it to this trip');
       const { items: previous, complete } = await graph.readCompleteRelationship(trip.ref, 'hotelBooking');
       if (!complete)
@@ -474,8 +474,8 @@ export function travelFunctions(
       const log = await objects.read(input.transition);
       if (!same(booking.ref, input.booking) ||
           booking.ref.type !== hotelBookingType || log.ref.type !== hotelCancellationLog ||
-          booking.properties.state !== 'cancelled' || booking.properties.independentRead !== true ||
-          log.properties.processId !== booking.ref.id || log.properties.newState !== 'cancelled')
+          booking.properties.state !== 'canceled' || booking.properties.independentRead !== true ||
+          log.properties.processId !== booking.ref.id || log.properties.newState !== 'canceled')
         throw new Conflict('The original confirmed cancellation no longer applies to this trip');
       return log;
     };
@@ -508,7 +508,7 @@ export function travelFunctions(
       const [latest] = await readProcessTransitions(db, graph.model, graph.owner, target, graph.client, { latestFor: input.booking.id });
       if (latest?.sequence !== log.properties.sequence)
         throw new Conflict('The original confirmed cancellation no longer applies to this trip');
-      const plan = await one(graph, trip.ref, 'plan');
+      await one(graph, trip.ref, 'plan');
       const scheduleId = typeof trip.properties.scheduleId === 'string' ? trip.properties.scheduleId : undefined;
       const effect = scheduleId ? await effects.inspect(graph.owner, scheduleId, graph.client) : null;
       let [order] = await graph.follow(trip.ref, 'order');
@@ -552,11 +552,9 @@ export function travelFunctions(
         ...(suspendedScheduleId ? { suspendedScheduleId } : {}),
       });
       const links: LinkData[] = [
-        { type: 'TripHotelReviewPlan', from: ref, to: plan.ref },
         { type: 'TripHotelReviewTrip', from: ref, to: trip.ref },
         { type: 'TripHotelReviewBooking', from: ref, to: input.booking },
       ];
-      if (order) links.push({ type: 'TripHotelReviewOrder', from: ref, to: order.ref });
       await graph.linkBatch(links);
     });
   });

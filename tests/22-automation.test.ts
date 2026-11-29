@@ -1085,6 +1085,7 @@ test('a hotel workflow saved under v8 replays in v9 and the current release with
     !travelHandoffDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !hotelTransferDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !tripHotelDependencyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
+    type.apiName !== 'TripHotelReviewPlan' && type.apiName !== 'TripHotelReviewOrder' &&
     !itineraryDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !scheduleJourneyDefinition.linkTypes.some(link => link.apiName === type.apiName) &&
     !fliggyServicesDefinition.linkTypes.some(link => link.apiName === type.apiName) &&

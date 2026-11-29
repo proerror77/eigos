@@ -126,7 +126,7 @@ test('MCP looks up the supplier flight directly, and the original scheduled Acti
     code = 3;
     const stopped = await recheck();
     assert.equal(stopped.state, 'completed');
-    assert.equal(stopped.alert?.flight.status, 'cancelled');
+    assert.equal(stopped.alert?.flight.status, 'canceled');
     assert(stopped.alertVersion > changed.alertVersion);
     assert.equal(stopped.nextCheckAt, null);
     assert.equal(await worker.runOne(), false);
