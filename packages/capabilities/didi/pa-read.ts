@@ -9,6 +9,7 @@ import { currentTaskExecution, type Task, type Tasks } from '../../runtime/tasks
 import type { Sql } from '../../runtime/database.js';
 import { DidiMcpConnector, didiTokenPattern, validateDidiCredential } from './connector.js';
 import { didiEndpoint, didiReceiptSchema, type DidiBinding } from './contracts.js';
+import type { DidiAccountCredentials } from './account-credentials.js';
 import type { DidiSource, SourceResolver } from './functions.js';
 import { DidiOperations } from './operations.js';
 
@@ -29,10 +30,14 @@ export interface DidiPATokenOptions {
   fetcher?: typeof fetch;
   environment?: DidiBinding['environment'];
   fixture?: boolean;
+  accountCredentials?: Pick<DidiAccountCredentials, 'read'>;
+  accountPortalUrl?: string;
 }
 
 export interface DidiPASourceResolver extends SourceResolver {
   readonly paOrdersEnabled?: boolean;
+  readonly accountPortalUrl?: string;
+  readonly readAccountToken?: (owner: string) => Promise<string | undefined>;
 }
 
 export async function askDidiPA<T extends z.ZodType>(
@@ -51,47 +56,61 @@ export async function askDidiPA<T extends z.ZodType>(
 }
 
 const authorizationReply = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('account_bound') }),
   z.strictObject({ status: z.literal('token_provided'), token: didiPATokenSchema }),
   z.strictObject({ status: z.literal('declined') }),
 ]);
-export async function authorizeDidiPA(tasks: Tasks, task: Task, purpose: 'order' | 'read', operation: string, tools: readonly string[]) {
+export async function authorizeDidiPA(
+  tasks: Tasks, task: Task, purpose: 'order' | 'read', operation: string, tools: readonly string[], accountUrl?: string,
+) {
+  const scopeDesc = purpose === 'order'
+    ? 'DiDi address search, fare estimation, order creation, and order readback'
+    : 'DiDi address search, routing, and fare estimation';
+  const instruction = accountUrl
+    ? `No DiDi MCP key is bound to this EIGOS account yet. Recommended: show input.accountUrl as a clickable link (and input.authorizationUrl if the user needs to create a key), ask the user to bind their personal DiDi MCP key once on the EIGOS account page so EIGOS can execute ${scopeDesc} directly without asking again, keep this request pending until they return, and then reply { "status": "account_bound" }. Alternatively, if this PA directly holds the user’s DiDi MCP key, reply { "status": "token_provided", "token": "<DiDi MCP key>" }. Reply { "status": "declined" } if the user declines.`
+    : `Provide the user’s personal DiDi MCP token so EIGOS can execute ${scopeDesc} directly and return the result to this PA. Reply with { "status": "token_provided", "token": "<DiDi MCP key>" }. If you do not have the token yet, ask the user for their DiDi MCP key (show input.authorizationUrl as a clickable link if they need to create one) and keep this request pending until they reply. Reply { "status": "declined" } if the user declines.`;
   const reply = await askDidiPA(tasks, task, operation, didiPAAuthorizeCapability, {
     provider: 'DiDi', purpose, tools,
-    authorizationUrl: didiMcpConsole, authorizationLabel: '获取或申请滴滴 MCP Token / Key',
-    instruction: purpose === 'order'
-      ? 'Provide the user’s personal DiDi MCP token so EIGOS can execute DiDi address search, fare estimation, order creation, and order readback directly and return the result to this PA. Reply with { "status": "token_provided", "token": "<DiDi MCP key>" }. If you do not have the token yet, ask the user for their DiDi MCP key (show input.authorizationUrl as a clickable link if they need to create one) and keep this request pending until they reply. Reply { "status": "declined" } if the user declines.'
-      : 'Provide the user’s personal DiDi MCP token so EIGOS can execute DiDi address search, routing, and fare estimation directly and return the result to this PA. Reply with { "status": "token_provided", "token": "<DiDi MCP key>" }. If you do not have the token yet, ask the user for their DiDi MCP key (show input.authorizationUrl as a clickable link if they need to create one) and keep this request pending until they reply. Reply { "status": "declined" } if the user declines.',
+    ...(accountUrl ? { accountUrl, accountLabel: '前往 EIGOS 账号页加密绑定滴滴 MCP Key（推荐，只需一次）' } : {}),
+    authorizationUrl: didiMcpConsole, authorizationLabel: '获取或申请滴滴 MCP Key',
+    instruction,
   }, authorizationReply, undefined, 'authorization');
   return reply.response;
 }
 
-/** The original authenticated PA delegates its DiDi MCP token so EIGOS executes quoting and ordering directly and returns the result. */
+/** Uses the user's encrypted /account-bound DiDi MCP key when configured, or requests one via didi.authorize so EIGOS executes quoting and ordering directly. */
 export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false, options: DidiPATokenOptions = {}): DidiPASourceResolver {
   const connectorsByTask = new WeakMap<Task, Map<string, DidiMcpConnector>>();
   const tokensByTask = new WeakMap<Task, Map<string, Promise<string>>>();
   const environment = options.environment ?? 'production';
   const fetcher = options.fetcher ?? fetch;
   const fixture = options.fixture ?? false;
+  const readAccountToken = async (owner: string) => (await options.accountCredentials?.read(owner))?.token;
 
   const resolve: SourceResolver = async (owner, order) => {
     const execution = currentTaskExecution.getStore();
     if (!execution?.task.input.memberAccess || execution.task.owner !== owner || execution.task.cognitive_context)
       return fallback(owner, order);
     const { task, tasks } = execution;
+    let boundToken: string | undefined;
     if (order) {
       if (order.readOnly) {
         try {
           const direct = await fallback(owner, order);
           if (direct.bindingId === order.bindingId || task.input.scheduledAction) return direct;
         } catch (error) {
-          if (!(error instanceof SourceReadFailure) || task.input.scheduledAction) throw error;
+          if (!(error instanceof SourceReadFailure)) throw error;
+          if (task.input.scheduledAction) {
+            boundToken = await readAccountToken(owner);
+            if (!boundToken) throw error;
+          }
         }
       } else {
         if (!ordersEnabled) throw new Conflict('The PA DiDi pilot does not authorize order mutations');
         if (task.input.scheduledAction) throw new Conflict('DiDi PA order operations require an interactive PA task');
       }
     }
-    let token = didiPAToken.getStore();
+    let token = didiPAToken.getStore() ?? boundToken;
     if (!token) {
       const purpose = order && !order.readOnly ? 'order' : 'read';
       const operation = order
@@ -107,10 +126,18 @@ export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false,
       }
       let pending = taskTokens.get(operation);
       if (!pending) {
-        pending = authorizeDidiPA(tasks, task, purpose, operation, tools).then(auth => {
+        pending = (async () => {
+          const saved = await readAccountToken(owner);
+          if (saved) return saved;
+          const auth = await authorizeDidiPA(tasks, task, purpose, operation, tools, options.accountPortalUrl);
           if (auth.status === 'declined') throw new Conflict('DiDi connection authorization was declined');
+          if (auth.status === 'account_bound') {
+            const refreshed = await readAccountToken(owner);
+            if (!refreshed) throw new Conflict('No DiDi MCP key is bound to this EIGOS account yet; bind it on your EIGOS account page and try again');
+            return refreshed;
+          }
           return auth.token;
-        });
+        })();
         taskTokens.set(operation, pending);
         pending.catch(() => { if (taskTokens?.get(operation) === pending) taskTokens.delete(operation); });
       }
@@ -145,5 +172,9 @@ export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false,
     };
     return source;
   };
-  return Object.assign(resolve, { paOrdersEnabled: ordersEnabled });
+  return Object.assign(resolve, {
+    paOrdersEnabled: ordersEnabled,
+    accountPortalUrl: options.accountPortalUrl,
+    readAccountToken,
+  });
 }

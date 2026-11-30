@@ -31,6 +31,7 @@ import { configuredTravelNotifications } from './pa/travel-notifications.js';
 import { configuredAmap, configuredAmapRide } from './amap/client.js';
 import { amapRideFunctions } from './amap/ride.js';
 import { withDidiPAReads } from './didi/pa-read.js';
+import { DidiAccountCredentials } from './didi/account-credentials.js';
 import { amapFunctions } from './amap/functions.js';
 import { amapObservationFunctions } from './amap/observations.js';
 import { configuredWeather } from './weather/functions.js';
@@ -99,8 +100,13 @@ export function configuredCapabilities(db: Database, config: ConnectionConfig & 
   { marketplaceFetch, ...fetchers }: ProviderFetch = {}) {
   const eligible = (owner: string) => hasBetaReadAccess(db, owner);
   const trialUntil = config.EIGOS_BETA_FLYAI_TRIAL_UNTIL;
+  const credentialSecret = process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? process.env.EIGOS_PORTAL_SECRET;
+  const accountCredentials = credentialSecret && credentialSecret.length >= 32
+    ? new DidiAccountCredentials(db, credentialSecret)
+    : undefined;
+  const accountPortalUrl = config.PUBLIC_URL ? new URL('/account', config.PUBLIC_URL).href : undefined;
   const didi = config.EIGOS_DIDI_PA_READS_ENABLED === 'true'
-    ? withDidiPAReads(source, config.EIGOS_DIDI_PA_ORDERS_ENABLED === 'true') : source;
+    ? withDidiPAReads(source, config.EIGOS_DIDI_PA_ORDERS_ENABLED === 'true', { accountCredentials, accountPortalUrl }) : source;
   return createCapabilities(db, didi, extensions,
     configuredServices(config.EIGOS_SERVICE_CONNECTION_FILE, undefined, marketplaceFetch, config,
       trialUntil ? { eligible, trialUntil } : undefined),

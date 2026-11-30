@@ -6,6 +6,7 @@ import { amapRide, amapRideInput } from '../../packages/ontology/amap-ride.js';
 import { HotelWorkflows } from '../../packages/capabilities/services/hotel-workflows.js';
 import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.js';
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
+import { DidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
 import type { SourceResolver } from '../../packages/capabilities/didi/functions.js';
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
@@ -79,7 +80,7 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
   };
   const adapter: BusinessAdapter = {
     instructions(member, quoteOnly) {
-      const taskInstructions = member ? `The five shared Beta queries are ready without supplier setup. Discover authorized business Actions with describe_ontology. Keep the original task ID. When it is waiting for your PA, use respond_to_task with its exact request ID and response schema. For didi.authorize, provide the user's DiDi MCP token with { "status": "token_provided", "token": "<DiDi MCP key>" } so EIGOS executes the DiDi search, fare estimate, or ride order directly and returns the result. If you do not have the token yet, ask the user for their DiDi MCP key (present input.authorizationUrl as a clickable link if they need to create one) and keep the original request pending until they reply. For ride.confirm_immediate_order, get human confirmation of the exact current fare and vehicle before EIGOS places the order. ${paTravelInstructions}` : paTravelInstructions;
+      const taskInstructions = member ? `The five shared Beta queries are ready without supplier setup. Discover authorized business Actions with describe_ontology. Keep the original task ID. When it is waiting for your PA, use respond_to_task with its exact request ID and response schema. For didi.authorize, if input.accountUrl is provided, prefer directing the user to bind their DiDi MCP key once on input.accountUrl (and show input.authorizationUrl if they need to create a key), keep the request pending while they bind it, and reply { "status": "account_bound" } once they return. If this PA directly holds the user's DiDi MCP key, you may instead reply { "status": "token_provided", "token": "<DiDi MCP key>" }. EIGOS then executes the DiDi search, fare estimate, or ride order directly and returns the result. For ride.confirm_immediate_order, get human confirmation of the exact current fare and vehicle before EIGOS places the order. ${paTravelInstructions}` : paTravelInstructions;
       return [quoteOnly ? rideQuoteInstructions : '', taskInstructions, rideCardInstructions].filter(Boolean).join(' ');
     },
     card: eigosAgentCard(config.PUBLIC_URL, capabilities),
@@ -87,7 +88,13 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
       app.get(SHOPIFY_AGENT_PROFILE_PATH, (_req, res) => res.json(shopifyCatalogProfile()));
       mountA2AProtectedResourceMetadata(app, config);
     },
-    mountPortal: (app, members) => mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config)),
+    mountPortal: (app, members) => {
+      const credentialSecret = process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? config.EIGOS_PORTAL_SECRET;
+      const didiCredentials = credentialSecret && credentialSecret.length >= 32
+        ? new DidiAccountCredentials(db, credentialSecret)
+        : undefined;
+      return mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config), didiCredentials);
+    },
     mountWorkbench: app => mountWorkbench(app, config, verify),
     submitDescription: 'Submit a natural-language goal. To batch rapid messages, pass the same conversationId from your chat host and a distinct, stable requestId per message. Set learnHotelWorkflow when asked to learn and save a hotel itinerary, or replayHotelWorkflow with a saved ID and new date when asked to reuse one. Forward the goal without proposing tool steps. PA information requests resume on the original task.',
     validateQuote(model, selected) {

@@ -207,7 +207,8 @@ export function immediateDidiRideFunctions(
       })) return context.edit!(ride, async () => {});
       if (task.input.memberAccess) {
         context.objects.access.source(context.objects.model, 'Didi');
-        if ((resolve as DidiPASourceResolver).paOrdersEnabled === false)
+        const paResolver = resolve as DidiPASourceResolver;
+        if (paResolver.paOrdersEnabled === false)
           throw new Conflict('DiDi PA ordering is unavailable for this account');
         const pending = await savedDidiPAOrder(db, task.owner, task.id);
         if (pending) return finishPA(context, ride, pending);
@@ -219,11 +220,20 @@ export function immediateDidiRideFunctions(
           return save(context, ride, { state: 'unknown', pickup: null, destination: null,
             selectedFare: null, updatedEstimateMinor: null, sourceAuthority: null });
         }
-        const auth = await authorizeDidiPA(tasks, task, 'order', 'immediate-ride', didiPAOrderTools);
-        if (auth.status === 'declined') return save(context, ride, {
-          state: 'declined', pickup: null, destination: null, selectedFare: null, updatedEstimateMinor: null, sourceAuthority: null,
-        });
-        return didiPAToken.run(auth.token, async () => {
+        let token = await paResolver.readAccountToken?.(task.owner);
+        if (!token) {
+          const auth = await authorizeDidiPA(tasks, task, 'order', 'immediate-ride', didiPAOrderTools, paResolver.accountPortalUrl);
+          if (auth.status === 'declined') return save(context, ride, {
+            state: 'declined', pickup: null, destination: null, selectedFare: null, updatedEstimateMinor: null, sourceAuthority: null,
+          });
+          if (auth.status === 'account_bound') {
+            token = await paResolver.readAccountToken?.(task.owner);
+            if (!token) throw new Conflict('No DiDi MCP key is bound to this EIGOS account yet; bind it on your EIGOS account page and try again');
+          } else {
+            token = auth.token;
+          }
+        }
+        return didiPAToken.run(token, async () => {
           const source = await resolve(task.owner);
           if (!source.paOrdersEnabled || !source.orders)
             throw new Conflict('DiDi PA ordering is unavailable for this account');

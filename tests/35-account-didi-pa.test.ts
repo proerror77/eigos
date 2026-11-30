@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { Worker } from '../apps/worker/worker.js';
 import { createCapabilities } from '../packages/capabilities/index.js';
 import { didiMcpConsole, didiPAAuthorizeCapability, withDidiPAReads } from '../packages/capabilities/didi/pa-read.js';
+import { DidiAccountCredentials, sealAccountDidiToken, unsealAccountDidiToken } from '../packages/capabilities/didi/account-credentials.js';
 import { didiPAOrderAccountResources, didiPAAccountResources } from '../packages/ontology/didi-pa-access.js';
 import { reconcileImmediateRideAction } from '../packages/ontology/didi-immediate-ride.js';
 import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
@@ -393,6 +394,178 @@ test('the read-only pilot follows a privately routed original order across two t
       ['watching', 'driver_assigned', 'expired']);
     assert.deepEqual(statusReads, [sourceOrderId]);
     assert.equal(f.provider.flags.orderCreates, 0);
+  } finally {
+    await client.close();
+    await g.close();
+    await f.close();
+  }
+});
+
+test('account-bound encrypted DiDi MCP keys execute quoting and ordering without repeated prompts and support account_bound resume', async () => {
+  const secret = 's'.repeat(32);
+  const sampleToken = 'didi-account-bound-secret-key-9876';
+  const sealed = sealAccountDidiToken(secret, 'owner-a', sampleToken);
+  assert.equal(sealed.keyHint, '••••9876');
+  assert.equal(sealed.sealed.includes(sampleToken), false);
+  assert.equal(unsealAccountDidiToken(secret, 'owner-a', sealed.sealed, sealed.keySha256), sampleToken);
+  assert.equal(unsealAccountDidiToken(secret, 'owner-b', sealed.sealed, sealed.keySha256), undefined, 'AAD binds ciphertext to owner');
+  assert.equal(unsealAccountDidiToken('t'.repeat(32), 'owner-a', sealed.sealed, sealed.keySha256), undefined);
+
+  const f = await fixture(), g = await accountGateway(f, { signup: 'invite' });
+  const client = new Client({ name: 'grok-bound-didi', version: '1' });
+  const credentials = new DidiAccountCredentials(f.db, g.config.EIGOS_PORTAL_SECRET!);
+  const didiToken = 'didi-portal-bound-mcp-key-xy7890';
+  const orderId = 'synthetic-account-bound-order';
+  let sent = 0, checked = 0;
+  const seenKeys: string[] = [];
+  const delegatedFetcher: typeof fetch = async (target, init) => {
+    const key = new URL(String(target)).searchParams.get('key');
+    assert.equal(key, didiToken);
+    seenKeys.push(key);
+    if (init?.method === 'POST') {
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === 'tools/list') {
+        const base = Object.entries(didiToolInputs).map(([name, schema]) => ({ name, inputSchema: z.toJSONSchema(schema, { io: 'input' }) }));
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [...base, ...extraOrderTools] } }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+      if (rpc.method === 'tools/call' && rpc.params?.name === 'taxi_create_order') {
+        sent++;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: { orderId, status: '匹配中' } } }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+      if (rpc.method === 'tools/call' && rpc.params?.name === 'taxi_query_order') {
+        checked++;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: { orderId, status: '司机已接单' } } }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+    }
+    return f.provider.fetcher(target, init);
+  };
+  const accountPortalUrl = new URL('/account', g.config.PUBLIC_URL).href;
+  const source = withDidiPAReads(
+    async () => { throw new SourceReadFailure('No operator DiDi binding', { unavailable: true }); },
+    true,
+    { fetcher: delegatedFetcher, accountCredentials: credentials, accountPortalUrl },
+  );
+  const worker = new Worker(f.tasks, new OntologyAgent(f.db, f.metadata, f.tasks, createCapabilities(f.db, source), {
+    model: 'selected-action', async run() { throw new Error('The selected Action must resume without model selection'); },
+  }));
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const value = await client.callTool({ name, arguments: args });
+    assert(!value.isError, JSON.stringify(value.content));
+    return JSON.parse((value.content[0] as { text: string }).text);
+  };
+  try {
+    f.provider.flags.related = false;
+    await syncAccountGrants(f.db, f.model);
+    const grants = businessGrants(f.model).filter(grant => didiPAOrderAccountResources.has(grant.resource));
+    const user = 'bound-didi', email = 'bound-didi@example.test', owner = g.owner(user);
+    await setGrants(f.db, 'account-actions:' + owner, grants);
+    const { cookie } = await g.login(user, email);
+    assert(await g.accounts.approveApplication(owner, email));
+    const pageBefore = await g.page(cookie);
+    assert.match(pageBefore, /个人滴滴 MCP 连接/);
+    assert.match(pageBefore, /action="\/account\/didi-key"/);
+
+    const token = await g.token(user, { issuedAt: Math.ceil(Date.now() / 1000) });
+    await client.connect(new StreamableHTTPClientTransport(new URL('/mcp', g.url),
+      { requestInit: { headers: { Authorization: 'Bearer ' + token } } }));
+
+    // 1. Before binding on /account, EstimateRide pauses with didi.authorize pointing to /account.
+    const quoteArgs = {
+      requestId: randomUUID(),
+      action: { interface: { type: 'RideInquiry', action: 'estimate', implementation: 'RideRequest' }, input: route },
+      read: { function: 'readRideEstimates', resultParameter: 'request' },
+    };
+    const firstQuote = await call('complete_with_action', quoteArgs);
+    assert(await worker.runOne('interactive'));
+    const pendingAuth = await call('get_task', { taskId: firstQuote.id });
+    assert.equal(pendingAuth.state, 'input-required');
+    assert.equal(pendingAuth.result.capability, didiPAAuthorizeCapability);
+    assert.equal(pendingAuth.result.input.accountUrl, accountPortalUrl);
+    assert.equal(pendingAuth.result.input.authorizationUrl, didiMcpConsole);
+
+    // Invalid key rejected on portal POST; cross-origin rejected with 403.
+    const badOrigin = await g.form('didi-key', cookie, new URLSearchParams({ token: didiToken }), 'https://evil.invalid');
+    assert.equal(badOrigin.status, 403);
+    const invalidRes = await g.form('didi-key', cookie, new URLSearchParams({ token: 'bad' }));
+    assert.equal(invalidRes.status, 303);
+    assert.equal(invalidRes.headers.get('location'), '/account?status=didi_invalid');
+
+    // User binds their personal DiDi MCP key via /account.
+    const bindRes = await g.form('didi-key', cookie, new URLSearchParams({ token: didiToken }));
+    assert.equal(bindRes.status, 303);
+    assert.equal(bindRes.headers.get('location'), '/account?status=didi_saved');
+    const pageBound = await g.page(cookie);
+    assert.match(pageBound, /••••7890/);
+    assert.equal(pageBound.includes(didiToken), false, 'raw DiDi key must never be echoed in portal HTML');
+
+    // PA replies { status: 'account_bound' } and EIGOS resumes and completes the quote.
+    await call('respond_to_task', { taskId: firstQuote.id, requestId: pendingAuth.result.requestId, response: { status: 'account_bound' } });
+    assert(await worker.runOne('interactive'));
+    const completedFirst = await call('get_task', { taskId: firstQuote.id });
+    assert.equal(completedFirst.state, 'completed', JSON.stringify(completedFirst));
+    assert.equal(completedFirst.result.accepted, true);
+    assert.deepEqual(completedFirst.result.evidence, ['live_readonly']);
+    assert.equal(completedFirst.result.estimates.length, 2);
+    assert.equal(JSON.stringify(completedFirst).includes(didiToken), false);
+
+    // 2. Subsequent EstimateRide runs directly with ZERO didi.authorize prompts!
+    const secondQuote = await call('complete_with_action', { ...quoteArgs, requestId: randomUUID() });
+    assert(await worker.runOne('interactive'));
+    const completedSecond = await call('get_task', { taskId: secondQuote.id });
+    assert.equal(completedSecond.state, 'completed', JSON.stringify(completedSecond));
+    assert.equal(completedSecond.result.accepted, true);
+    assert.equal(
+      (await f.db.query(`SELECT 1 FROM ${f.schema}.pa_requests WHERE task_id=$1`, [secondQuote.id])).rowCount,
+      0,
+      'bound account must not prompt PA for DiDi authorization again',
+    );
+
+    // 3. Immediate ride booking skips didi.authorize and only pauses for user fare confirmation.
+    const bookTask = await call('complete_with_action', {
+      requestId: randomUUID(),
+      action: { interface: { type: 'ImmediateRideBooking', action: 'book', implementation: 'DidiImmediateRide' }, input: route },
+      read: { function: 'readDidiImmediateRide', resultParameter: 'ride' },
+    });
+    assert(await worker.runOne('interactive'));
+    const confirmReq = await call('get_task', { taskId: bookTask.id });
+    assert.equal(confirmReq.state, 'input-required');
+    assert.equal(confirmReq.result.capability, 'ride.confirm_immediate_order');
+    const fare = confirmReq.result.input.fares[0];
+    await call('respond_to_task', {
+      taskId: bookTask.id,
+      requestId: confirmReq.result.requestId,
+      response: {
+        decision: 'confirm',
+        quoteDigest: confirmReq.result.input.quoteDigest,
+        category: fare.category,
+        amountMinor: fare.amountMinor,
+        currency: fare.currency,
+        acceptVariableFinalFare: true,
+      },
+    });
+    assert(await worker.runOne('interactive'));
+    const booked = await call('get_task', { taskId: bookTask.id });
+    assert.equal(booked.state, 'completed', JSON.stringify(booked));
+    assert.equal(booked.result.state, 'ordered');
+    assert.equal(booked.result.order.orderId, orderId);
+    assert.equal(booked.result.order.evidence, 'live');
+    assert.equal(booked.result.order.independentRead, true);
+    assert.equal(JSON.stringify(booked).includes(didiToken), false);
+    assert.deepEqual([sent, checked], [1, 1]);
+    assert(seenKeys.length > 0 && seenKeys.every(k => k === didiToken));
+
+    // 4. Unbinding on /account removes the key and subsequent tasks prompt didi.authorize again.
+    const unbindRes = await g.form('didi-key/delete', cookie);
+    assert.equal(unbindRes.status, 303);
+    assert.equal(unbindRes.headers.get('location'), '/account?status=didi_removed');
+    const afterUnbind = await call('complete_with_action', { ...quoteArgs, requestId: randomUUID() });
+    assert(await worker.runOne('interactive'));
+    const promptAgain = await call('get_task', { taskId: afterUnbind.id });
+    assert.equal(promptAgain.state, 'input-required');
+    assert.equal(promptAgain.result.capability, didiPAAuthorizeCapability);
   } finally {
     await client.close();
     await g.close();
