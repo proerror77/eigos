@@ -448,3 +448,67 @@ test('the DiDi cancel adapter requires acknowledgement and reads the original or
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('DiDi operations tolerate omitted optional command properties and surface official JSON-RPC error hints', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'eigos-didi-ops-errors-'));
+  try {
+    const key = 'synthetic-didi-ops-error-key', keyFile = join(dir, 'key');
+    await writeFile(keyFile, key, { mode: 0o600 });
+    let errorCode: number | undefined;
+    const provider: typeof fetch = async (_url, init) => {
+      if (init?.method === 'GET') return new Response(null, { status: 405 });
+      if (init?.method === 'DELETE') return new Response(null, { status: 200 });
+      const rpc = JSON.parse(String(init?.body));
+      if (rpc.method.startsWith('notifications/')) return new Response(null, { status: 202 });
+      if (rpc.method === 'initialize') {
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+          protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' },
+        } });
+      }
+      if (rpc.method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+          tools: [
+            { name: 'taxi_cancel_order', inputSchema: {
+              type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'],
+            } },
+            { name: 'taxi_create_order', inputSchema: {
+              type: 'object', properties: { product_category: { type: 'string' }, estimate_trace_id: { type: 'string' } },
+              required: ['product_category', 'estimate_trace_id'],
+            } },
+            { name: 'taxi_query_order', inputSchema: {
+              type: 'object', properties: { order_id: { type: 'string' } },
+            } },
+          ],
+        } });
+      }
+      if (errorCode !== undefined) {
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, error: { code: errorCode, message: 'didi rpc error' } });
+      }
+      return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+        structuredContent: rpc.params.name === 'taxi_cancel_order'
+          ? { success: true }
+          : { orderId: 'original-order', statusText: '订单已取消' },
+      } });
+    };
+    const client = new DidiOperations({
+      bindingId: 'adapter', environment: 'production', keyFile,
+      keySha256: createHash('sha256').update(key).digest('hex'),
+    }, true, provider, undefined, true);
+    // Cancel without optional reason succeeds even when upstream omits optional reason from tools/list.
+    const canceled = await client.cancel('original-order', undefined, AbortSignal.timeout(5000), async () => {});
+    assert.equal(canceled.order.status, '订单已取消');
+    // Official error codes surface structured hints.
+    errorCode = -32041;
+    await assert.rejects(
+      client.cancel('original-order', undefined, AbortSignal.timeout(5000), async () => {}),
+      /order cannot be canceled in current state \(-32041\)/,
+    );
+    errorCode = -32021;
+    await assert.rejects(
+      client.create({ traceId: 'expired-trace', category: '1' }, AbortSignal.timeout(5000), async () => {}),
+      /estimate expired \(-32021\)/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

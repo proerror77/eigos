@@ -139,15 +139,30 @@ test('the PA confirms the exact vehicle and fare on the original MCP task before
     assert.deepEqual((await graph.follow(result.order!.ref, 'stateLogs')).map(log => log.properties.newState), ['reported']);
     assert.equal((await tool('submit_task', request)).id, task.id);
 
-    // The same order can be canceled through the existing RideOrder capability.
+    // The same order can be refreshed directly through RideOrder.refresh and canceled through CancelableRideOrder.cancel.
     const ops = f.provider.source.orders!, query = ops.query.bind(ops);
+    const order = result.order!.ref;
+    ops.query = async (orderId, signal) => ({
+      ...await query(orderId, signal),
+      status: '司机已接单',
+    });
+    const refreshed = await tool('complete_with_action', {
+      requestId: 'refresh-the-immediate-ride',
+      action: { interface: { type: 'RideOrder', object: order, action: 'refresh' }, input: { order } },
+      read: { function: 'readDidiRideOrder', resultParameter: 'order' },
+    });
+    assert.equal(refreshed.orderId, 'synthetic-original-order');
+    assert.equal(refreshed.status, '司机已接单');
+    assert.equal(refreshed.independentRead, true);
+    assert.equal(refreshed.cancellation, 'unrequested');
+    ops.query = query;
+
     let cancelCalls = 0;
     ops.cancel = async (orderId, _reason, signal, guard) => {
       await guard();
       cancelCalls++;
       return { order: { ...await query(orderId, signal), status: '订单已取消' }, acknowledgementDigest: digest('fixture-cancel') };
     };
-    const order = result.order!.ref;
     const canceled = await tool('complete_with_action', {
       requestId: 'cancel-the-immediate-ride',
       action: { interface: { type: 'CancelableRideOrder', object: order, action: 'cancel' }, input: { order, confirmCancellation: true } },
@@ -155,6 +170,14 @@ test('the PA confirms the exact vehicle and fare on the original MCP task before
     });
     assert.equal(canceled.cancellation, 'confirmed');
     assert.equal(cancelCalls, 1);
+    // Refreshing an already canceled order preserves its recorded cancellationReceipt.
+    const postCancelRefresh = await tool('complete_with_action', {
+      requestId: 'refresh-after-cancel',
+      action: { interface: { type: 'RideOrder', object: order, action: 'refresh' }, input: { order } },
+      read: { function: 'readDidiRideOrder', resultParameter: 'order' },
+    });
+    assert.equal(postCancelRefresh.cancellation, 'confirmed');
+    assert.equal(postCancelRefresh.cancellationReceipt.receiptDigest, digest('fixture-cancel'));
     assert.equal(f.provider.flags.orderCreates, 1);
   } finally {
     await client.close().catch(() => {});

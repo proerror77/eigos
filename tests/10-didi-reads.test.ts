@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { DidiMcpConnector, DidiReadError } from '../packages/capabilities/didi/connector.js';
 import { mapDidiResult } from '../packages/capabilities/didi/mapping.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal, route } from './fixture.js';
@@ -23,6 +28,15 @@ test('DiDi App handoff accepts the original quote and returns only vetted short 
     assert.equal(f.provider.inputs.at(-1)?.product_category, 'fast');
     await generate({ request });
     assert(!Object.hasOwn(f.provider.inputs.at(-1)!, 'product_category'));
+    const premium = estimates.find(item => item.properties.productCategory === 'premium')!.ref;
+    await generate({ request, estimates: [estimate, premium, estimate] });
+    assert.equal(f.provider.inputs.at(-1)?.product_category, 'fast,premium');
+    await assert.rejects(generate({ request, estimate, estimates: [premium] }), /not both/);
+    await f.capabilities.functions.invoke(f.model, 'searchDidiPlaces', {
+      city: route.city, query: route.origin,
+      near: { longitude: 121.5, latitude: 31.2, coordinateSystem: 'provider_unspecified' },
+    }, context);
+    assert.equal(f.provider.inputs.at(-1)?.location, '121.5,31.2');
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.throws(() => mapDidiResult('taxi_generate_ride_app_link', {
       structuredContent: { appLink: 'https://untrusted.example/123' },
@@ -92,5 +106,83 @@ test('DiDi map reads keep supported modes, coordinate evidence and source receip
     }), /same coordinate system/);
   } finally {
     await f.close();
+  }
+});
+
+test('DiDi MCP connector accepts doc-aligned schemas without need_geo and maps official JSON-RPC error codes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'eigos-didi-connector-'));
+  try {
+    const secret = 'synthetic-didi-connector-key', keyFile = join(dir, 'key');
+    await writeFile(keyFile, secret, { mode: 0o600 });
+    const sentArgs: Record<string, unknown>[] = [];
+    let rpcErrorCode: number | undefined;
+    const providerFetch: typeof fetch = async (_url, init) => {
+      if (init?.method === 'GET') return new Response(null, { status: 405 });
+      if (init?.method === 'DELETE') return new Response(null, { status: 200 });
+      const rpc = JSON.parse(String(init?.body));
+      if (rpc.method.startsWith('notifications/')) return new Response(null, { status: 202 });
+      if (rpc.method === 'initialize') {
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+          protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'didi-doc-spec', version: '1.1.4' },
+        } });
+      }
+      if (rpc.method === 'tools/list') {
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+          tools: [
+            { name: 'maps_textsearch', inputSchema: {
+              type: 'object',
+              properties: { keywords: { type: 'string' }, city: { type: 'string' }, location: { type: 'string' } },
+              required: ['keywords', 'city'],
+            } },
+            { name: 'taxi_estimate', inputSchema: {
+              type: 'object',
+              properties: {
+                from_lng: { type: 'string' }, from_lat: { type: 'string' }, from_name: { type: 'string' },
+                to_lng: { type: 'string' }, to_lat: { type: 'string' }, to_name: { type: 'string' },
+              },
+              required: ['from_lng', 'from_lat', 'from_name', 'to_lng', 'to_lat', 'to_name'],
+            } },
+            { name: 'maps_direction_driving', inputSchema: {
+              type: 'object',
+              properties: { origin: { type: 'string' }, destination: { type: 'string' } },
+              required: ['origin', 'destination'],
+            } },
+          ],
+        } });
+      }
+      if (rpc.method === 'tools/call') {
+        sentArgs.push(rpc.params.arguments);
+        if (rpcErrorCode !== undefined) {
+          return Response.json({ jsonrpc: '2.0', id: rpc.id, error: { code: rpcErrorCode, message: 'provider error' } });
+        }
+        return Response.json({ jsonrpc: '2.0', id: rpc.id, result: {
+          content: [{ type: 'text', text: JSON.stringify({ status: 'success', duration: { value: 600 }, distance: { value: 4200 } }) }],
+        } });
+      }
+      throw new Error('Unexpected RPC method');
+    };
+    const connector = new DidiMcpConnector({
+      bindingId: 'doc-spec', environment: 'production', keyFile,
+      keySha256: createHash('sha256').update(secret).digest('hex'),
+    }, providerFetch, true);
+    const callCtx = { requestId: 'doc-spec-1', requestRevision: 1 };
+    const driving = await connector.invoke(
+      callCtx, 'maps_direction_driving',
+      { origin: '121.5,31.2', destination: '121.48,31.21', need_geo: false },
+      AbortSignal.timeout(5000),
+    );
+    assert.deepEqual(sentArgs[0], { origin: '121.5,31.2', destination: '121.48,31.21' });
+    assert.equal(driving.data.kind, 'driving');
+    assert.equal(driving.data.durationSeconds, 600);
+
+    for (const [code, expectedCode] of [[-32002, 'AUTH_REJECTED'], [-32010, 'INVALID_TOOL_INPUT'], [-32050, 'SOURCE_UNAVAILABLE']] as const) {
+      rpcErrorCode = code;
+      await assert.rejects(
+        connector.invoke(callCtx, 'maps_direction_driving', { origin: '121.5,31.2', destination: '121.48,31.21' }, AbortSignal.timeout(5000)),
+        (err: unknown) => err instanceof DidiReadError && err.code === expectedCode,
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

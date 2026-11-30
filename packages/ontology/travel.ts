@@ -25,6 +25,8 @@ export const tripInput = z.strictObject({
 });
 export const tripRef = z.strictObject({ trip: ref });
 export const didiOrderRef = z.strictObject({ order: ref });
+export const refreshDidiRideOrderStatusAction = 'RefreshDidiRideOrderStatus';
+export const refreshDidiRideOrderStatusFunction = 'refreshDidiRideOrderStatus';
 export const didiOrderEvidence = evidenceOf(['live', 'provider_mock', 'synthetic', 'pa_reported']);
 export const cancelRideInput = didiOrderRef.extend({
   confirmCancellation: z.literal(true),
@@ -267,7 +269,13 @@ export const travelDefinition: OntologyDocument = {
       }),
       optionalProperties: [],
       links: {},
-      actions: {},
+      actions: {
+        refresh: {
+          parameters: json(didiOrderRef),
+          objectParameters: { order: 'RideOrder' },
+          required: false,
+        },
+      },
     },
   ],
   linkTypes: [
@@ -348,6 +356,7 @@ didiRideOrder.interfaces.CancelableRideOrder = {
     cancel: { action: 'CancelDidiRideOrder', parameters: {
       order: 'order', confirmCancellation: 'confirmCancellation', reason: 'reason',
     } },
+    refresh: { action: refreshDidiRideOrderStatusAction, parameters: { order: 'order' } },
   },
 };
 
@@ -358,6 +367,15 @@ const cancelDidiRideOrder = {
   apiName: 'cancelDidiRideOrder',
   description: 'Cancel the exact linked DiDi order after explicit PA confirmation. Recover the original attempt if its outcome is uncertain.',
   parameters: json(cancelRideInput),
+  returns: json(ref),
+  edits: true,
+  source: 'Didi',
+  dependencies: originalDidiOrderDependencies,
+};
+const refreshDidiRideOrderStatus = {
+  apiName: refreshDidiRideOrderStatusFunction,
+  description: 'Independently read the latest DiDi status of an existing linked DidiRideOrder (timed trip or immediate ride). No unscoped account-order query.',
+  parameters: json(didiOrderRef),
   returns: json(ref),
   edits: true,
   source: 'Didi',
@@ -377,6 +395,7 @@ export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'fu
   }],
   functionTypes: [
     cancelDidiRideOrder,
+    refreshDidiRideOrderStatus,
     {
       apiName: 'readDidiRideOrder',
       description: 'Read the linked original order and the verified or unresolved cancellation outcome.',
@@ -392,5 +411,13 @@ export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'fu
     objectParameters: { order: 'DidiRideOrder' },
     submissionCriteria: [],
     function: cancelDidiRideOrder.apiName,
+  }, {
+    apiName: refreshDidiRideOrderStatusAction,
+    description: refreshDidiRideOrderStatus.description,
+    parameters: refreshDidiRideOrderStatus.parameters,
+    objectParameters: { order: 'DidiRideOrder' },
+    submissionCriteria: [],
+    typeClasses: [{ kind: 'observation', name: 'readback' }],
+    function: refreshDidiRideOrderStatus.apiName,
   }],
 };

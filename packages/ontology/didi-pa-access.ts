@@ -1,4 +1,5 @@
 import { reconcileImmediateRideAction, reconcileImmediateRideFunction } from './didi-immediate-ride.js';
+import { refreshDidiRideOrderStatusAction, refreshDidiRideOrderStatusFunction } from './travel.js';
 
 /** Explicit DiDi pilot grants. PA quotation and tracking are read-only at the supplier. */
 export const didiPAAccountResources = new Set([
@@ -9,10 +10,13 @@ export const didiPAAccountResources = new Set([
   ...['searchPlaces', 'locationsReady', 'resolveRideLocations', 'estimateLocations', 'prepareRideInquiry',
     'readRideEstimates', 'resolveRidePickup', 'resolveTaskLocation', 'prepareRideInquiryWithPlaceClues',
     'prepareRideInquiryWithEndpoints', 'readInteractiveRideEstimate', 'savePersonalPlace', 'readDidiRideOrder',
-    'startDidiRideWatch', 'checkDidiRideWatch', 'stopDidiRideWatch', 'readDidiRideWatch', 'readDidiDriverPosition']
+    refreshDidiRideOrderStatusFunction, 'startDidiRideWatch', 'checkDidiRideWatch', 'stopDidiRideWatch',
+    'readDidiRideWatch', 'readDidiDriverPosition', 'generateDidiRideAppLink', 'reverseGeocodeDidi',
+    'searchDidiPlaces', 'searchDidiNearbyPlaces', 'estimateDidiMapRoute']
     .map(name => 'Eigos/function/' + name),
   ...['EstimateRide', 'EstimateRideWithPlaceClues', 'EstimateRideWithEndpoints', 'SavePersonalPlace',
-    'StartDidiRideWatch', 'CheckDidiRideWatch', 'StopDidiRideWatch'].map(name => 'Eigos/action/' + name),
+    refreshDidiRideOrderStatusAction, 'StartDidiRideWatch', 'CheckDidiRideWatch', 'StopDidiRideWatch']
+    .map(name => 'Eigos/action/' + name),
 ]);
 
 export const didiPAOrderAccountResources = new Set([
@@ -24,6 +28,8 @@ export const didiPAOrderAccountResources = new Set([
   'Eigos/function/bookDidiImmediateRide',
   'Eigos/function/bookDidiRideWithEndpoints',
   'Eigos/function/readDidiImmediateRide',
+  'Eigos/function/cancelDidiRideOrder',
   'Eigos/action/BookDidiImmediateRide',
   'Eigos/action/BookDidiRideWithEndpoints',
+  'Eigos/action/CancelDidiRideOrder',
 ]);

@@ -3,7 +3,11 @@ import { isoTimestamp as time, jsonSchema as json } from './primitives.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
 import { coordinates } from './location.js';
 
-export const didiAppLinkInput = z.strictObject({ request: ref, estimate: ref.optional() });
+export const didiAppLinkInput = z.strictObject({
+  request: ref,
+  estimate: ref.optional(),
+  estimates: z.array(ref).min(1).max(20).optional(),
+});
 const coordinateLimits = new Map([
   ['slat', 90], ['dlat', 90], ['fromlat', 90], ['tolat', 90],
   ['slng', 180], ['dlng', 180], ['fromlng', 180], ['tolng', 180],
@@ -57,6 +61,11 @@ export const didiAddress = z.strictObject({
 export const didiNearbyInput = z.strictObject({
   point, query: z.string().trim().min(1).max(200), radiusMeters: z.number().int().min(100).max(5000),
 });
+export const didiPlaceSearchInput = z.strictObject({
+  city: z.string().trim().min(1).max(200),
+  query: z.string().trim().min(1).max(200),
+  near: point.optional(),
+});
 export const didiMapRouteInput = z.discriminatedUnion('mode', [
   z.strictObject({ origin: point, destination: point, mode: z.enum(['walking', 'bicycling']) }),
   z.strictObject({ origin: point, destination: point, mode: z.literal('transit'), city: z.string().trim().min(1).max(200) }),
@@ -79,7 +88,7 @@ const place = z.strictObject({
 export const didiReadDefinitions: OntologyDocument['functionTypes'] = [
   {
     apiName: 'generateDidiRideAppLink',
-    description: 'Generate DiDi App, mini-program and browser links from a resolved ride inquiry. Supply a quote reference only for a vehicle the user selected. The user completes the order on DiDi.',
+    description: 'Generate DiDi App, mini-program and browser links from a resolved ride inquiry. Supply estimate (single) or estimates (multiple) only for vehicles the user selected. The user completes the order on DiDi.',
     parameters: json(didiAppLinkInput), returns: json(didiAppLinks.extend(receipt)), source: 'Didi',
     dependencies: {
       objectTypes: ['RideRequest', 'Route', 'Place', 'RideEstimate', 'SourceReceipt'],
@@ -91,6 +100,12 @@ export const didiReadDefinitions: OntologyDocument['functionTypes'] = [
     apiName: 'reverseGeocodeDidi',
     description: 'Read the address for a DiDi-native or GCJ-02 coordinate. Preserve the input coordinate system.',
     parameters: json(didiReverseInput), returns: json(didiAddress.extend({ ...receipt, point })), source: 'Didi', dependencies: {},
+  },
+  {
+    apiName: 'searchDidiPlaces',
+    description: 'Read up to 50 DiDi places matching keywords in a full city name, optionally ranked near a reference coordinate.',
+    parameters: json(didiPlaceSearchInput), returns: json(z.strictObject({ ...receipt, places: z.array(place).max(50) })),
+    source: 'Didi', dependencies: {},
   },
   {
     apiName: 'searchDidiNearbyPlaces',
