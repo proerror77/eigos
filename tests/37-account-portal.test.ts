@@ -295,6 +295,7 @@ test('the login attempt travels in a sealed five-minute cookie, and authorize re
       state: 'state-1', nonce: 'nonce-1', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(fixed.verifier).digest('base64url') };
     const params = (options: Parameters<typeof login.start>[1]) => Object.fromEntries(login.start(fixed, options).searchParams);
     assert.deepEqual(params({ signup: false }), base);
+    assert.deepEqual(params({ signup: false, reauth: true }), { ...base, prompt: 'login' });
     assert.deepEqual(params({ signup: true }), { ...base, screen_hint: 'signup', prompt: 'login' });
     assert.deepEqual(params({ signup: false, connection: 'google-oauth2', linking: true }), { ...base, connection: 'google-oauth2', prompt: 'login' });
     assert.deepEqual(params({ signup: true, connection: 'google-oauth2', linking: true }), { ...base, connection: 'google-oauth2', prompt: 'login' },
@@ -426,7 +427,12 @@ test('the account page shows where each account stands', async () => {
     await setGrants(f.db, open.owner('olivia'), [{ resource: 'Eigos', permission: 'view_definition' }]);
     const olivia = await invite.login('olivia', 'olivia@example.test');
     assert.equal(olivia.location, '/account?status=operator');
-    assert.match(await closed.page(olivia.cookie), /这是运营者账号，不需要开通，请继续使用原来的客户端。/);
+    const operatorHtml = await closed.page(olivia.cookie);
+    assert.match(operatorHtml, /这是运营者账号，不需要开通，请继续使用原来的客户端。/);
+    assert.match(operatorHtml, /href="\/account\/login\?switch=1"/);
+    const switched = await fetch(closed.url + '/account/login?switch=1', { redirect: 'manual' });
+    assert.equal(switched.status, 303);
+    assert.equal(new URL(switched.headers.get('location')!).searchParams.get('prompt'), 'login');
     const spelled = await (await fetch(closed.url + '/account?status=closed', { headers: { Cookie: carol.cookie } })).text();
     assert.equal(spelled.split('目前暂停注册新账号。').length - 1, 1, 'a status the page already says is not repeated');
 
@@ -438,6 +444,13 @@ test('the account page shows where each account stands', async () => {
     assert.equal(out.status, 303);
     assert.equal(out.headers.get('location'), '/account');
     assert.ok(out.headers.getSetCookie().some(value => value.startsWith('__Host-eigos-account=;')));
+    const reauthSet = out.headers.getSetCookie().find(value => value.startsWith('__Host-eigos-account-reauth=1;'));
+    assert.ok(reauthSet, 'logging out marks the browser for fresh Auth0 login so it does not silently re-authenticate the old account');
+    const relogin = await fetch(open.url + '/account/login', {
+      redirect: 'manual', headers: { Cookie: reauthSet.split(';')[0]! },
+    });
+    assert.equal(relogin.status, 303);
+    assert.equal(new URL(relogin.headers.get('location')!).searchParams.get('prompt'), 'login');
     assert.doesNotMatch(await open.page(erin.cookie), /退出登录/, 'logging out ends the session on the server');
   } finally { await open.close(); await invite.close(); await closed.close(); await f.close(); }
 });
