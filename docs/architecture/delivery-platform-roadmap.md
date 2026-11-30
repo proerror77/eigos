@@ -48,10 +48,10 @@
 
 | 仓库 / 角色 | 拥有职责 | 不负责什么 | 首个验收问题 |
 | --- | --- | --- | --- |
-| **MDN Foundry（通用平台）** | 来源登记与输入版本、声明式/Wasm 转换构建（DataFusion 算子）、Data Expectations 与行级隔离、字段级血缘与影响分析、Candidate Bundle 联合门禁、Apollo Fleet Registry 与 Release Channel | 客户行业词汇、特定业务身份裁决、LLM 对话编排 | 工程师仅通过 API / CLI，能否完成新来源接入、定位 3 条坏行、修复重跑并证明既有 `user_wins` 人工编辑未被覆盖？ |
+| **MDN Foundry（通用平台）** | 来源登记与输入版本、声明式/Wasm 转换构建（DataFusion 算子）、Data Expectations 与行级隔离、字段级血缘与影响分析、Candidate Bundle 联合门禁与 D4a Solution Installer | 客户行业词汇、特定业务身份裁决、LLM 对话编排、跨客户发布控制面 | 工程师仅通过 API / CLI，能否完成新来源接入、定位 3 条坏行、修复重跑并证明既有 `user_wins` 人工编辑未被覆盖？ |
 | **MandoForge / AIP（Agent 平台）** | AI FDE 交互与受限工具范围、模型与 Harness 调度、管线/映射/本体提案生成、版本化 Eval 套件、Agent Run 与 Foundry `execution_trace` 跨系统关联 | 直接绕过分支写生产数据、自行保存第二份 Ontology 状态 | 将脱敏样本与业务目标交给 Agent（不提供原同步脚本），它能否提出可运行管线与映射、标出歧义交人确认，并用保留样本验证？ |
 | **客户 Solution（如 EIGOS / MDNCompany / 客户 B）** | 领域对象/Interface/Action 定义、业务身份规则、来源参数与凭据绑定、SOP、可复用界面配置、领域回归评测集 | 通用管线执行器、跨客户部署调度 | 能否清晰界定该客户的“客户”“订单”“完成”语义，并用可复现样本独立验收？ |
-| **Apollo 控制面（部署控制器 + Fleet Registry）** | 消费 Candidate Bundle 与联合验收回执、管理多客户环境清单、Release Channels、期望/实际版本漂移、健康观察、暂停晋级与恢复核验 | 数据库内部业务对账、外部供应商资金/订单补偿 | 两个客户运行不同版本时，能否一眼看清各自所处版本、阻断原因，且仅升级其中一个而不影响另一个？ |
+| **MDN Apollo（独立控制面仓库 `proerror77/MDN-Apollo`）** | 消费标准 `release.json`、`mdn-fleet-report-v1` 与 Adapter 契约，管理多客户环境清单、Release Channels、Recall 阻断、兼容与迁移校验、健康自动暂停、金丝雀波次规划、站点推进与恢复核验 | Foundry 运行时源码、数据库内部业务对账、外部供应商资金/订单补偿 | 两个客户运行不同版本时，能否一眼看清各自所处版本、阻断原因，且仅升级其中一个而不影响另一个？ |
 
 ## 四、四阶段演进路线（D1–D4）与 Palantir 对标依据
 
