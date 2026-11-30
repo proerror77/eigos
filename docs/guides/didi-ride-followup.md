@@ -59,21 +59,19 @@ PA 拿到滴滴报价后调用 `show_didi_ride`，传原任务的 `taskId`，或
 
 ## 原 PA 的滴滴连接
 
-受邀账号用原对话提交询价。PA 可通过通用 Action 选择发布的 RideInquiry.estimate 与 readRideEstimates，随后用同一个任务 ID 轮询。需要来源数据时，Worker 返回 didi.read 请求，包含明确的只读方法、参数、参数摘要及响应结构。
+受邀账号用原对话提交询价。PA 可通过通用 Action 选择发布的 `RideInquiry.estimate` 与 `readRideEstimates`，随后用同一个任务 ID 轮询。需要访问滴滴 MCP 时，Worker 先发出 `didi.authorize` 请求，向原 PA 索取该用户的滴滴 MCP Token。
 
-原 PA 用自己的授权向滴滴官方 MCP 发起该次读取。PA 在原会话调用 respond_to_task，回传请求 ID、标准化数据和本次调用的来源回执。如果没有授权就回传 authorization_required，完成供应商配置后再重新询价。滴滴 Key 和发单所需的原始 traceId 留在 PA。PA 可以使用本机只读辅助命令构建回执。先运行 npm run build，再设置 EIGOS_PA_DIDI_KEY_FILE 指向只在 PA 可读的密钥文件，运行 node scripts/didi-pa-observe.mjs TOOL ARGUMENTS_JSON INPUT_DIGEST。命令使用 PA 官方连接，只输出 EIGOS 要求的安全响应。 [滴滴 MCP API](https://mcp.didichuxing.com/api)
-
-Worker 校验调用者、原任务、方法、输入摘要、结果摘要、类型和时间窗口，复用地点解析、报价 Action 和 SourceReceipt 投影。结果标为 pa_reported，完整 PA 回执留在原任务的 PA 请求记录。直接由 EIGOS 验证的 live_readonly 报价仍保留原有 accepted 标志。 [Function 支持的 Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
+原 PA 在原会话调用 `respond_to_task`，回传请求 ID 与 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }`（若用户未开通，可先展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)并保留原请求；拒绝时回传 `{ "status": "declined" }`）。随后由 EIGOS 服务端使用该 Token 直接调用滴滴官方 MCP（`maps_textsearch`、`taxi_estimate`、`maps_direction_driving` 等），完成地点解析、报价投影和 `SourceReceipt` 写入，再把完整报价结果回传给原 PA。EIGOS 不将裸 Token 写入本体对象或任务结果，并拦截供应商响应中的凭据回显。 [滴滴 MCP API](https://mcp.didichuxing.com/api) · [Function 支持的 Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
 
 部署时使用 `EIGOS_SIGNUP=invite`。Gateway 和 Worker 设置 `EIGOS_DIDI_PA_READS_ENABLED=true`，再用管理角色运行 `npm run account -- grant-didi-pa` 开通受邀账号的询价权限。跨任务跟单仍依赖已验证的 EIGOS 原单和同 owner 的供应商绑定。
 
 ### 受邀用户用自己的滴滴连接叫车
 
-1. 用户明确要求即时叫车时，原 PA 调用 `ImmediateRideBooking.book` 或 `bookWithEndpoints`。任务先发出 `didi.authorize` 请求。PA 已接通个人滴滴 MCP 时，确认所需工具并回传该连接的随机引用。缺连接时，PA 展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)，保留原请求。用户在滴滴开通 Key 并存在 PA 私有配置里，回到原对话后由 PA 通过 `respond_to_task` 继续。
-2. 同一个连接用于解析地址和询价。PA 展示起终点、车型、价格和有效期，用户确认一项后才应答 `ride.confirm_immediate_order`。
-3. Worker 记录唯一发单请求后发出带 `dispatchProtocol: "server-claim-v1"` 的 `didi.place_order`。PA 用原连接重新验价。车型和价格仍匹配时，PA 在调用滴滴前通过 `claim_task_dispatch` 或 `POST /tasks/:id/pa-dispatch-claim` 领取派发权。EIGOS 复核原任务、发布版本、原 PA 身份、当前权限和报价有效期，只向一个执行器返回 `dispatchToken`。PA 在私有目录持久化原单回执及回传凭据。领取后出现断线或结果不明时，只核对原操作。
-4. 持有派发权的 PA 通过 `respond_to_task` 返回下单回执、单独查询到的原订单状态及外层 `dispatchToken`。EIGOS 将准确订单号、状态和证据 `pa_reported` 写入原任务和本体。收到确认号但是原单读回未完成时，结果显示 `submitted`。
+1. 用户明确要求即时叫车时，原 PA 调用 `ImmediateRideBooking.book` 或 `bookWithEndpoints`。任务先发出 `didi.authorize`（`purpose: "order"`）请求，向原 PA 索取用户的滴滴 MCP Token。缺 Token 时，PA 展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)，保留原请求。用户提供 Key 后，原 PA 通过 `respond_to_task` 回传 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }` 继续。
+2. EIGOS 服务端直接使用该 Token 调滴滴 MCP 完成起终点解析和询价，并在 `ride.confirm_immediate_order` 请求中把起终点、车型、预估价和有效期返回给原 PA。用户确认具体车型与预估价后，原 PA 通过 `respond_to_task` 回传确认。
+3. 收到用户确认后，EIGOS 服务端使用同一 Token 向滴滴重新验价，确认价格未变且未过期后记录唯一外部操作并发出 `taxi_create_order`，随后用 `taxi_query_order` 独立回查原单状态。
+4. EIGOS 将准确订单号、状态和证据写入原任务与本体（`DidiImmediateRide`、`DidiRideOrder`），并把下单结果回传给原 PA。收到确认号但原单读回暂未完成时，结果显示 `submitted`；后续可通过原 PA 调用 `ReconcileDidiImmediateRide` 核对原单。
 
-生产开通需要 Gateway 和 Worker 同时设置 `EIGOS_DIDI_PA_ORDERS_ENABLED=true`。对单个已开通账号运行 `npm run account -- grant-didi-pa-orders <owner|email>`，为其安装滴滴交易授权。原 PA 使用该用户自己的滴滴连接和发单权限。已有全组授权命令适用于获准的整个测试批次。原任务之外的主动跟单、取消和付款使用各自的授权。
+生产开通需要 Gateway 和 Worker 同时设置 `EIGOS_DIDI_PA_ORDERS_ENABLED=true`。对单个已开通账号运行 `npm run account -- grant-didi-pa-orders <owner|email>`，为其安装滴滴交易授权。已有全组授权命令适用于获准的整个测试批次。原任务之外的主动跟单、取消和付款使用各自的授权。
 
-PA 主机可以接入 `DidiPA` SDK，复用发起任务时的 EIGOS 客户端。对支持 HTTP 的 PA，构建后可运行 `node dist/scripts/didi-pa.js <taskId>`。用 PA 主机的私有配置提供 `EIGOS_PA_URL`、原 EIGOS 客户端的 `EIGOS_PA_TOKEN`、个人滴滴 Key 文件路径 `EIGOS_PA_DIDI_KEY_FILE`、稳定私有目录 `EIGOS_PA_DIDI_DIRECTORY` 和 64 位十六进制本地连接标识 `EIGOS_PA_DIDI_CONNECTION`。原 PA 自己处理用户确认。只对收到用户确认后生成的 `didi.place_order` 请求使用 `--dispatch-approved-order`。PA 在升级前后的同一安装内继续复用私有目录，以便恢复已保存的回执。切换发布版本前先处理旧的在途任务。新 SDK 对旧派发待办只恢复已保存的回执。带 `server-claim-v1` 的待办需要新版 SDK。
+PA 主机也可以接入 `DidiPA` SDK，复用发起任务时的 EIGOS 客户端响应 `didi.authorize`（传入 `token`）以及兼容恢复升级前在途的旧派发待办。对支持 HTTP 的 PA，构建后可运行 `node dist/scripts/didi-pa.js <taskId>`，通过 `EIGOS_PA_URL`、`EIGOS_PA_TOKEN`、`EIGOS_PA_DIDI_KEY_FILE`、`EIGOS_PA_DIDI_DIRECTORY` 和 `EIGOS_PA_DIDI_CONNECTION` 运行。原 PA 自己处理 `ride.confirm_immediate_order` 用户确认。

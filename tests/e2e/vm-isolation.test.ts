@@ -4,9 +4,11 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import pg from 'pg';
@@ -16,7 +18,6 @@ import { Database } from '../../packages/runtime/database.js';
 import { businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
 import { didiPAAccountResources } from '../../packages/ontology/didi-pa-access.js';
-import { didiPAReadTool } from '../../packages/capabilities/didi/pa-read.js';
 import { digest } from '../../packages/core/identity.js';
 import { provider, route } from '../fixture.js';
 
@@ -63,9 +64,43 @@ test('two separately installed EIGOS environments isolate saved homes, trip esti
     clients: Client[] = [];
   const supplier = await provider();
   supplier.flags.related = false;
+  const seenDidiKeys: string[] = [];
+  const didiServer = createHttpServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const key = reqUrl.searchParams.get('key');
+    if (key) seenDidiKeys.push(key);
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = chunks.length ? Buffer.concat(chunks).toString('utf8') : undefined;
+    const response = await supplier.fetcher('https://mcp.didichuxing.com' + reqUrl.pathname + reqUrl.search, {
+      method: req.method,
+      headers: req.headers as Record<string, string>,
+      ...(body !== undefined ? { body } : {}),
+    });
+    res.statusCode = response.status;
+    response.headers.forEach((value, header) => res.setHeader(header, value));
+    res.end(Buffer.from(await response.arrayBuffer()));
+  }).listen(0, '127.0.0.1');
+  await once(didiServer, 'listening');
+  const didiAddr = didiServer.address();
+  assert(didiAddr && typeof didiAddr !== 'string');
+  const didiStubPath = join(root, 'didi-fetch-stub.mjs');
+  await writeFile(didiStubPath, [
+    `const targetOrigin = 'http://127.0.0.1:${didiAddr.port}';`,
+    `const originalFetch = globalThis.fetch.bind(globalThis);`,
+    `globalThis.fetch = (input, init) => {`,
+    `  const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;`,
+    `  const parsed = new URL(raw);`,
+    `  if (parsed.origin === 'https://mcp.didichuxing.com') {`,
+    `    return originalFetch(targetOrigin + parsed.pathname + parsed.search, init);`,
+    `  }`,
+    `  return originalFetch(input, init);`,
+    `};`,
+  ].join('\n'));
   t.after(async () => {
     await Promise.all(clients.map((client) => client.close()));
     await Promise.all(children.map(stop));
+    await new Promise<void>((resolve) => didiServer.close(() => resolve()));
     await Promise.all(databases.map((db) => db.close()));
     for (const { name, roles } of resources) {
       await admin.query('DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)');
@@ -184,7 +219,11 @@ test('two separately installed EIGOS environments isolate saved homes, trip esti
     const start = (cmd: string) => {
       const child = spawn(process.execPath, ['apps/eigos-vm.js', cmd], {
         cwd: dir,
-        env: { ...env, DATABASE_URL: runtimeURL.href },
+        env: {
+          ...env,
+          DATABASE_URL: runtimeURL.href,
+          ...(cmd === 'worker' ? { NODE_OPTIONS: `--import=${pathToFileURL(didiStubPath).href}` } : {}),
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       child.stderr.on('data', (bytes) => {
@@ -340,63 +379,26 @@ test('two separately installed EIGOS environments isolate saved homes, trip esti
     assert.equal((await here.rpc('GetTask', { id }, other.token)).status, 401);
     for (const method of ['GetTask', 'CancelTask']) assert((await here.rpc(method, { id })).body.error);
   }
-  const observe = async (
-    x: typeof a,
-    id: string,
-    result: {
-      requestId: string;
-      input: { tool: string; arguments: Record<string, unknown>; connectionRef?: string };
-    },
-  ) => {
-    const { data, receipt } = await supplier.source.connector.invoke(
-      { requestId: result.requestId, requestRevision: 1 },
-      didiPAReadTool.parse(result.input.tool),
-      result.input.arguments,
-      AbortSignal.timeout(10000),
-    );
-    const { bindingId: _, environment: __, ...proof } = receipt;
-    await x.send(
-      x.answer(id, result.requestId, {
-        status: 'observed',
-        data,
-        receipt: proof,
-        ...(result.input.connectionRef ? { connectionRef: result.input.connectionRef } : {}),
-      }),
-    );
-  };
-  const authorize = async (x: typeof a, id: string) => {
-    let previous: string | undefined;
-    for (let i = 0; i < 2; i++) {
-      const { result } = await x.poll(id, 'input-required', 'didi.read', previous);
-      assert.equal(result.input.tool, 'maps_textsearch');
-      await observe(x, id, result);
-      previous = result.requestId;
-    }
-    const read = await x.poll(id, 'input-required', 'didi.read', previous);
-    assert.equal(read.result.input.tool, 'taxi_estimate');
-    await x.send(x.answer(id, read.result.requestId, { status: 'authorization_required' }));
-    return (await x.poll(id, 'input-required', 'didi.authorize', read.result.requestId)).result;
-  };
-  const aa = await authorize(a, qa.id),
-    ab = await authorize(b, qb.id);
+  const aa = (await a.poll(qa.id, 'input-required', 'didi.authorize')).result,
+    ab = (await b.poll(qb.id, 'input-required', 'didi.authorize')).result;
   assert.notEqual(aa.requestId, ab.requestId);
   assert.equal(ab.input.purpose, 'read');
-  const reference = digest('beta synthetic PA connection'),
-    connected = { status: 'connected', connectionRef: reference };
-  assert((await b.rpc('SendMessage', b.answer(qb.id, aa.requestId, connected))).body.error);
-  assert((await a.rpc('SendMessage', a.answer(qa.id, ab.requestId, connected))).body.error);
-  await b.pa.respond(qb,randomUUID(),ab.requestId,connected);
+  assert.equal(seenDidiKeys.length, 0);
+  const betaDidiToken = 'synthetic-beta-didi-mcp-token-isolation-01',
+    delegated = { status: 'token_provided', token: betaDidiToken };
+  assert((await b.rpc('SendMessage', b.answer(qb.id, aa.requestId, delegated))).body.error);
+  assert((await a.rpc('SendMessage', a.answer(qa.id, ab.requestId, delegated))).body.error);
+  await b.pa.respond(qb, randomUUID(), ab.requestId, delegated);
   assert.equal((await a.poll(qa.id, 'input-required', 'didi.authorize')).result.requestId, aa.requestId);
   await a.send(a.answer(qa.id, aa.requestId, { status: 'declined' }));
   await a.poll(qa.id, 'failed');
-  const authorizedRead = await b.poll(qb.id, 'input-required', 'didi.read', ab.requestId);
-  assert.equal(authorizedRead.result.input.connectionRef, reference);
-  await observe(b, qb.id, authorizedRead.result);
   const completed = await b.poll(qb.id, 'completed');
-  assert.equal((await b.pa.get(qb.id)).id,qb.id);
-  assert.equal(completed.result.accepted, false);
+  assert.equal((await b.pa.get(qb.id)).id, qb.id);
+  assert.equal(completed.result.accepted, true);
   assert.equal(completed.result.estimates.length, 2);
-  assert.deepEqual(completed.result.evidence, ['pa_reported']);
+  assert.deepEqual(completed.result.evidence, ['live_readonly']);
+  assert.equal(JSON.stringify(completed).includes(betaDidiToken), false);
+  assert(seenDidiKeys.length > 0 && seenDidiKeys.every((key) => key === betaDidiToken));
   assert.equal(supplier.flags.orderCreates, 0);
   await a.accounts.revoke(owner);
   assert.equal((await a.rpc('GetTask', { id: qa.id })).status, 401);

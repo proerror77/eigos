@@ -10,7 +10,7 @@ import type { DidiOperations, RideOrder } from '../capabilities/didi/operations.
 import { didiPAOrderCapability, didiPAOrderInput, didiPAOrderObservation, didiPAOrderReply, didiPAReconcileCapability, didiPAReconcileInput,
   type DidiPAOrderInput } from '../capabilities/didi/pa-order.js';
 import { didiMcpConsole, didiPAAuthorizeCapability, didiPAConnectionRef, didiPAReadCapability,
-  didiPAReadTool, didiPAReceipt } from '../capabilities/didi/pa-read.js';
+  didiPAReadTool, didiPAReceipt, didiPATokenSchema } from '../capabilities/didi/pa-read.js';
 import type { OntologyClient } from './client.js';
 
 const requestSchema = z.object({
@@ -34,6 +34,7 @@ const observation = ({ orderId, status, observedAt, contentDigest }: RideOrder) 
 export interface DidiPAOptions {
   ontology: Pick<OntologyClient, 'request'>;
   privateDirectory: string;
+  token?: string;
   connection?: {
     reference: string;
     reads: Pick<DidiMcpConnector, 'discover' | 'invoke'>;
@@ -45,6 +46,7 @@ export interface DidiPAOptions {
 export class DidiPA {
   constructor(private readonly options: DidiPAOptions) {
     if (!isAbsolute(options.privateDirectory)) throw new Conflict('Configure an absolute private DiDi PA directory');
+    if (options.token !== undefined) didiPATokenSchema.parse(options.token);
     if (options.connection) didiPAConnectionRef.parse(options.connection.reference);
   }
 
@@ -66,17 +68,19 @@ export class DidiPA {
   }
 
   private async respond(request: Request, signal: AbortSignal) {
-    const { connection } = this.options;
+    const { connection, token } = this.options;
     if (request.capability === didiPAAuthorizeCapability) {
-      if (!connection) return;
-      const { purpose, tools } = z.object({ purpose: z.enum(['read', 'order']), tools: z.array(z.string()) }).parse(request.input);
-      try {
-        const available = new Set((await connection.reads.discover(signal)).enabledTools.map(tool => tool.name));
-        if (purpose === 'order') await connection.orders.checkOrderConnection(signal);
-        if (tools.some(tool => !tool.startsWith('taxi_') && !available.has(tool))) return;
-        if (purpose === 'read' && tools.some(tool => !available.has(tool))) return;
-        return { status: 'connected', connectionRef: connection.reference };
-      } catch { signal.throwIfAborted(); return; }
+      if (!token) return;
+      if (connection) {
+        const { purpose, tools } = z.object({ purpose: z.enum(['read', 'order']), tools: z.array(z.string()) }).parse(request.input);
+        try {
+          const available = new Set((await connection.reads.discover(signal)).enabledTools.map(tool => tool.name));
+          if (purpose === 'order') await connection.orders.checkOrderConnection(signal);
+          if (tools.some(tool => !tool.startsWith('taxi_') && !available.has(tool))) return;
+          if (purpose === 'read' && tools.some(tool => !available.has(tool))) return;
+        } catch { signal.throwIfAborted(); return; }
+      }
+      return { status: 'token_provided', token };
     }
     if (request.capability === didiPAReadCapability) {
       const method = didiPAReadTool.parse(request.input.tool), args = didiToolInputs[method].parse(request.input.arguments);

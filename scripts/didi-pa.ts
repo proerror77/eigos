@@ -20,10 +20,12 @@ const url = new URL(config.EIGOS_PA_URL);
 if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/')
   throw new Error('Use the HTTPS origin of the original EIGOS connection');
 const keyFile = config.EIGOS_PA_DIDI_KEY_FILE;
+let token: string | undefined;
 let connection: DidiPAOptions['connection'];
 if (keyFile) {
   const secret = await readPrivateSourceFile(keyFile).then(value => value.trim()).catch(() => undefined);
   if (secret) {
+    token = secret;
     const keySha256 = createHash('sha256').update(secret).digest('hex');
     const reference = digest([config.EIGOS_PA_DIDI_CONNECTION, keySha256]);
     const binding = { bindingId: reference, keyFile, keySha256, environment: 'production' as const };
@@ -33,6 +35,6 @@ if (keyFile) {
 const pa = new DidiPA({
   ontology: new OntologyClient({ baseUrl: url.origin, token: config.EIGOS_PA_TOKEN,
     fetch: (target, init) => fetch(target, { ...init, redirect: 'error' }) }),
-  privateDirectory: config.EIGOS_PA_DIDI_DIRECTORY, connection,
+  privateDirectory: config.EIGOS_PA_DIDI_DIRECTORY, token, connection,
 });
 console.log(JSON.stringify(await pa.answer(taskId, AbortSignal.timeout(110000), permitDispatch)));

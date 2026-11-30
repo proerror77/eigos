@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { z } from 'zod';
 import { Worker } from '../apps/worker/worker.js';
 import { createCapabilities } from '../packages/capabilities/index.js';
-import { didiPAReadCapability, didiPAReadTool, didiMcpConsole, didiPAAuthorizeCapability, withDidiPAReads } from '../packages/capabilities/didi/pa-read.js';
+import { didiMcpConsole, didiPAAuthorizeCapability, withDidiPAReads } from '../packages/capabilities/didi/pa-read.js';
 import { didiPAOrderAccountResources, didiPAAccountResources } from '../packages/ontology/didi-pa-access.js';
 import { reconcileImmediateRideAction } from '../packages/ontology/didi-immediate-ride.js';
-import { didiPAOrderCapability, didiPAReconcileCapability } from '../packages/capabilities/didi/pa-order.js';
-import { didiEndpoint } from '../packages/capabilities/didi/contracts.js';
+import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
 import { DidiPA } from '../packages/sdk/didi-pa.js';
 import { Access, businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { accountActionsGroup } from '../packages/runtime/accounts.js';
@@ -20,26 +20,64 @@ import { PARequests } from '../packages/runtime/pa.js';
 import { accountGateway } from './account-harness.js';
 import { internalClassification } from '../packages/ontology/classification.js';
 import { privateLocation } from '../packages/ontology/personal-places.js';
-import { digest } from '../packages/core/identity.js';
+import { digest, SourceReadFailure } from '../packages/core/identity.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ScheduledActions, ScheduledActionRunner } from '../packages/runtime/scheduled-actions.js';
 import { fixture, route } from './fixture.js';
 
-test('two personal PA instances can claim only one authorized DiDi order from the original A2A task', async () => {
+const extraOrderTools = [
+  { name: 'taxi_create_order', inputSchema: z.toJSONSchema(z.strictObject({ product_category: z.string(), estimate_trace_id: z.string() }), { io: 'input' }) },
+  { name: 'taxi_query_order', inputSchema: z.toJSONSchema(z.strictObject({ order_id: z.string() }), { io: 'input' }) },
+  { name: 'taxi_cancel_order', inputSchema: z.toJSONSchema(z.strictObject({ order_id: z.string(), reason: z.string().optional() }), { io: 'input' }) },
+  { name: 'taxi_get_driver_location', inputSchema: z.toJSONSchema(z.strictObject({ order_id: z.string() }), { io: 'input' }) },
+];
+
+test('EIGOS requests the DiDi MCP token from the user PA, executes quoting and ordering directly, and returns results to the PA', async () => {
   const f = await fixture(), g = await accountGateway(f, { signup: 'invite' });
   const client = new Client({ name: 'private-didi-pa', version: '1' });
   const directory = await mkdtemp(join(tmpdir(), 'eigos-didi-pa-fixture-'));
-  const secondDirectory = await mkdtemp(join(tmpdir(), 'eigos-didi-pa-second-executor-'));
-  const source = withDidiPAReads(async () => { throw new Error('The member must use their own PA'); }, true);
+  const didiToken = 'synthetic-user-didi-mcp-token-order-1234';
+  const orderId = 'synthetic-eigos-server-didi-order';
+  let sent = 0, checked = 0, readbackAvailable = false;
+  const seenKeys: string[] = [];
+  const delegatedFetcher: typeof fetch = async (target, init) => {
+    const url = new URL(String(target));
+    const key = url.searchParams.get('key');
+    assert.equal(key, didiToken, 'EIGOS must call DiDi MCP with the PA-delegated token');
+    seenKeys.push(key);
+    if (init?.method === 'POST') {
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === 'tools/list') {
+        const base = Object.entries(didiToolInputs).map(([name, schema]) => ({ name, inputSchema: z.toJSONSchema(schema, { io: 'input' }) }));
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [...base, ...extraOrderTools] } }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+      if (rpc.method === 'tools/call' && rpc.params?.name === 'taxi_create_order') {
+        assert.equal(rpc.params.arguments.estimate_trace_id, 'PRIVATE_ORDER_TOKEN');
+        sent++;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: { orderId, status: '匹配中' } } }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+      if (rpc.method === 'tools/call' && rpc.params?.name === 'taxi_query_order') {
+        assert.equal(rpc.params.arguments.order_id, orderId);
+        checked++;
+        const result = readbackAvailable
+          ? { structuredContent: { orderId, status: '司机已接单' } }
+          : { isError: true, content: [{ type: 'text', text: 'temporary readback unavailable' }] };
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }),
+          { headers: { 'content-type': 'application/json' } });
+      }
+    }
+    return f.provider.fetcher(target, init);
+  };
+  const source = withDidiPAReads(
+    async () => { throw new SourceReadFailure('The member must use their PA-delegated DiDi token', { unavailable: true }); },
+    true,
+    { fetcher: delegatedFetcher },
+  );
   const worker = new Worker(f.tasks, new OntologyAgent(f.db, f.metadata, f.tasks, createCapabilities(f.db, source), {
     model: 'selected-action', async run() { throw new Error('The selected Action must resume without model selection'); },
   }));
-  const reference = digest('the customer PA connection');
-  const orderId = 'synthetic-private-pa-order';
-  let sent = 0, checked = 0, loseReply = false, readbackAvailable = false;
-  let quoted = 0, grantCount = 0;
-  let releaseQuotes!: () => void;
-  const bothQuoted = new Promise<void>(resolve => { releaseQuotes = resolve; });
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await client.callTool({ name, arguments: args });
     assert(!result.isError, JSON.stringify(result.content));
@@ -47,45 +85,9 @@ test('two personal PA instances can claim only one authorized DiDi order from th
   };
   const adapter = { async request<T>(path: string, body?: unknown): Promise<T> {
     const taskId = path.split('/')[1];
-    if (path.endsWith('/pa-dispatch-claim')) {
-      const result = await call('claim_task_dispatch', { taskId, ...body as object });
-      grantCount++;
-      return result;
-    }
-    if (body && loseReply) { loseReply = false; throw new Error('PA lost its response to EIGOS'); }
     return body ? call('respond_to_task', { taskId, ...body as object }) : call('get_task', { taskId });
   } };
-  const order = () => ({ orderId, status: '匹配中', observedAt: new Date().toISOString(), contentDigest: digest(orderId), evidence: 'live' as const });
-  const makePA = (privateDirectory: string) => new DidiPA({ ontology: adapter, privateDirectory, connection: {
-    reference,
-    reads: {
-      async discover() { return { endpoint: didiEndpoint('production'), environment: 'production', bindingId: reference,
-        enabledTools: [{ name: 'maps_textsearch', inputSchema: {} }], evidenceKind: 'live_readonly' }; },
-      invoke: (...args) => f.provider.source.connector.invoke(...args),
-    },
-    orders: {
-      async checkOrderConnection() {},
-      async quote(args, category) {
-        assert(args.from_name && args.to_name);
-        if (++quoted === 2) releaseQuotes();
-        await bothQuoted;
-        return { traceId: 'private-estimate-trace', category, amountMinor: '7305', currency: 'CNY' };
-      },
-      async create(quote, _signal, beforeDispatch) {
-        assert.equal(quote.traceId, 'private-estimate-trace');
-        await beforeDispatch();
-        sent++;
-        return { ...order(), state: 'created', independentRead: false };
-      },
-      async query(id) {
-        assert.equal(id, orderId);
-        checked++;
-        if (!readbackAvailable) throw new Error('Synthetic order readback unavailable');
-        return { ...order(), state: 'reported', independentRead: true };
-      },
-    },
-  } });
-  const pa = makePA(directory), secondPA = makePA(secondDirectory);
+  const pa = new DidiPA({ ontology: adapter, privateDirectory: directory, token: didiToken });
   const finishResponse = async (taskId: string, expected: string) => {
     assert(await worker.runOne('interactive'));
     const pending = await call('get_task', { taskId });
@@ -133,63 +135,39 @@ test('two personal PA instances can claim only one authorized DiDi order from th
     assert.deepEqual(await noDidi.answer(task.id, signal),
       { state: 'authorization_required', taskId: task.id, requestId: auth.requestId, authorizationUrl: didiMcpConsole });
     assert.equal(auth.input.authorizationUrl, didiMcpConsole);
+    assert.equal(auth.input.purpose, 'order');
     assert.equal((await call('get_task', { taskId: task.id })).result.requestId, auth.requestId);
+    // PA supplies the user's DiDi MCP token; EIGOS executes place search & estimate directly (no didi.read round-trips).
     await pa.answer(task.id, signal);
-    for (let index = 0; index < 3; index++) {
-      const read = await finishResponse(task.id, didiPAReadCapability);
-      assert.equal(read.input.connectionRef, reference);
-      await pa.answer(task.id, signal);
-    }
     const approval = await finishResponse(task.id, 'ride.confirm_immediate_order');
     assert.equal(sent, 0);
+    assert.deepEqual(f.provider.calls, ['maps_textsearch', 'maps_textsearch', 'taxi_estimate']);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.external_operations WHERE task_id=$1`, [task.id])).rowCount, 0);
     const fare = approval.input.fares[0];
     await call('respond_to_task', { taskId: task.id, requestId: approval.requestId,
       response: { decision: 'confirm', quoteDigest: approval.input.quoteDigest, category: fare.category,
         amountMinor: fare.amountMinor, currency: fare.currency, acceptVariableFinalFare: true } });
-    const dispatch = await finishResponse(task.id, didiPAOrderCapability);
-    await assert.rejects(pa.answer(task.id, signal), /user already approved/);
-    assert.equal(dispatch.input.quoteDigest, approval.input.quoteDigest);
-    assert.equal(dispatch.input.dispatchProtocol, 'server-claim-v1');
-    assert.equal(JSON.stringify(dispatch).includes('private-estimate-trace'), false);
-    assert.equal(sent, 0);
-    const terms = { reference: dispatch.input.reference, quoteDigest: dispatch.input.quoteDigest, connectionRef: reference };
-    await assert.rejects(call('respond_to_task', { taskId: task.id, requestId: dispatch.requestId,
-      response: { ...terms, status: 'unknown' },
-    }), /requires the original dispatch claim/);
-    loseReply = true;
-    const attempts = await Promise.allSettled([pa.answer(task.id, signal, true), secondPA.answer(task.id, signal, true)]);
-    assert.equal(attempts.filter(attempt => attempt.status === 'rejected').length, 2);
-    const lostReply = attempts.findIndex(attempt => attempt.status === 'rejected' &&
-      /PA lost its response/.test(String(attempt.reason)));
-    assert(lostReply >= 0, JSON.stringify(attempts.map(attempt => attempt.status === 'rejected' ? String(attempt.reason) : attempt.value)));
-    const rejected = attempts[1 - lostReply]!;
-    assert(rejected.status === 'rejected');
-    assert.match(String(rejected.reason), /already been claimed/);
-    assert.deepEqual([grantCount, sent, checked], [1, 1, 1]);
-    assert.equal((await call('get_task', { taskId: task.id })).result.requestId, dispatch.requestId);
-    await assert.rejects(call('respond_to_task', { taskId: task.id, requestId: dispatch.requestId,
-      response: { ...terms, status: 'expired' },
-    }), /requires the original dispatch claim/);
-    await [pa, secondPA][lostReply]!.answer(task.id, signal, true);
+    // After user confirmation, EIGOS re-quotes, places the order, and queries back directly (no didi.place_order round-trip).
     assert(await worker.runOne('interactive'));
     const done = await call('get_task', { taskId: task.id });
     assert.equal(done.state, 'completed', done.error ?? JSON.stringify(done.result));
     assert.equal(done.result.state, 'submitted');
     assert.equal(done.result.sourceTaskId, task.id);
     assert.equal(done.result.order.orderId, orderId);
-    assert.equal(done.result.order.evidence, 'pa_reported');
+    assert.equal(done.result.order.evidence, 'live');
     assert.equal(done.result.order.independentRead, false);
+    assert.equal(JSON.stringify(done).includes(didiToken), false, 'raw DiDi token must never leak into task results');
     assert.equal((await a2a('SendMessage', { message })).task.id, task.id);
     assert.equal((await a2a('GetTask', { id: task.id })).artifacts[0].parts[0].data.order.orderId, orderId);
     assert.equal(await worker.runOne('interactive'), false);
     assert.deepEqual([sent, checked], [1, 1]);
+    assert(seenKeys.length > 0);
+    // Reconcile the submitted order interactively via the same PA-delegated DiDi token.
     const recovery = await call('apply_ontology_action', { requestId: 'reconcile-original',
       action: reconcileImmediateRideAction, input: { originalTaskId: task.id },
     });
-    const readback = await finishResponse(recovery.id, didiPAReconcileCapability);
-    assert.equal(readback.input.originalTaskId, task.id);
-    assert.equal(readback.input.acknowledgement.created.orderId, orderId);
+    const reconcileAuth = await finishResponse(recovery.id, didiPAAuthorizeCapability);
+    assert.equal(reconcileAuth.input.purpose, 'read');
     readbackAvailable = true;
     await pa.answer(recovery.id, signal);
     assert(await worker.runOne('interactive'));
@@ -200,24 +178,41 @@ test('two personal PA instances can claim only one authorized DiDi order from th
     const [reconciledRide] = (await call('query_ontology', { query: { type: ride.type } })).items;
     assert.deepEqual(reconciledRide.ref, ride);
     assert.equal(reconciledRide.properties.state, 'ordered');
+    assert.equal(JSON.stringify(reconciledRide).includes(didiToken), false);
     const [original] = (await call('query_ontology', {
       query: { type: 'DidiRideOrder', from: { object: ride, link: 'order' } },
     })).items;
     assert.equal(original.properties.orderId, orderId);
     assert.equal(original.properties.independentRead, true);
+    assert.equal(original.properties.evidence, 'live');
+    assert.equal(JSON.stringify(original).includes(didiToken), false);
     assert.deepEqual([sent, checked], [1, 2]);
-    const recorded = await f.db.query(`SELECT state FROM ${f.schema}.external_operations WHERE task_id=$1`, [task.id]);
-    assert.deepEqual(recorded.rows, [{ state: 'confirmed' }]);
+    const recorded = await f.db.query(`SELECT state, result FROM ${f.schema}.external_operations WHERE task_id=$1`, [task.id]);
+    assert.equal(recorded.rows.length, 1);
+    assert.equal(recorded.rows[0]!.state, 'confirmed');
+    assert.equal(JSON.stringify(recorded.rows[0]!.result).includes(didiToken), false);
   } finally {
     await client.close(); await g.close(); await f.close();
-    await Promise.all([directory, secondDirectory].map(path => rm(path, { recursive: true, force: true })));
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
-test('the original invited PA directly reads DiDi and completes the same Action task', async () => {
+test('EIGOS requests the DiDi MCP token from the invited PA, runs the fare quote directly, and returns estimates', async () => {
   const f = await fixture(), g = await accountGateway(f, { signup: 'invite' });
   const client = new Client({ name: 'invited-pa', version: '1' });
-  const source = withDidiPAReads(async () => { throw new Error('EIGOS has no individual provider binding'); });
+  const didiToken = 'synthetic-user-didi-mcp-token-quote-5678';
+  const seenKeys: string[] = [];
+  const delegatedFetcher: typeof fetch = async (target, init) => {
+    const key = new URL(String(target)).searchParams.get('key');
+    assert.equal(key, didiToken);
+    seenKeys.push(key);
+    return f.provider.fetcher(target, init);
+  };
+  const source = withDidiPAReads(
+    async () => { throw new SourceReadFailure('EIGOS has no individual provider binding', { unavailable: true }); },
+    false,
+    { fetcher: delegatedFetcher },
+  );
   const worker = new Worker(f.tasks, new OntologyAgent(f.db, f.metadata, f.tasks, createCapabilities(f.db, source, {}), {
     model: 'selected-action',
     async run() { throw new Error('The selected Action should not need model selection'); },
@@ -234,7 +229,7 @@ test('the original invited PA directly reads DiDi and completes the same Action 
     await syncAccountGrants(f.db, f.model);
     const email = 'pa-ride@example.test', owner = g.owner('pa-ride');
     const { cookie } = await g.login('pa-ride', email);
-    await g.form('apply', cookie, new URLSearchParams({ email, purpose: 'Direct DiDi PA read pilot' }));
+    await g.form('apply', cookie, new URLSearchParams({ email, purpose: 'Direct DiDi PA token quote pilot' }));
     assert.equal((await g.form('activate', cookie, new URLSearchParams({ code: await g.accounts.invite(email, 1) }))).headers.get('location'), '/account');
     await g.form('approve', cookie);
     const token = await g.token('pa-ride', { issuedAt: Math.ceil(Date.now() / 1000) });
@@ -252,49 +247,51 @@ test('the original invited PA directly reads DiDi and completes the same Action 
     const submitted = await call('complete_with_action', args);
     assert.equal(submitted.state, 'submitted');
     assert.equal((await call('complete_with_action', args)).id, submitted.id);
-    const pendingRequests = new Set<string>();
-    for (let index = 0; index < 3; index++) {
-      assert(await worker.runOne('interactive'));
-      const task = await call('get_task', { taskId: submitted.id });
-      assert.equal(task.id, submitted.id);
-      assert.equal(task.state, 'input-required', JSON.stringify(task));
-      assert.equal(task.result.capability, didiPAReadCapability);
-      assert.equal(task.result.taskId, submitted.id);
-      const requestId = task.result.requestId, input = task.result.input;
-      assert(!pendingRequests.has(requestId));
-      pendingRequests.add(requestId);
-      assert.equal(f.provider.calls.length, index, 'only the original PA called the provider');
-      const method = didiPAReadTool.parse(input.tool);
-      assert.equal(method, index < 2 ? 'maps_textsearch' : 'taxi_estimate');
-      const { data, receipt } = await f.provider.source.connector.invoke(
-        { requestId, requestRevision: 1 }, method, input.arguments, AbortSignal.timeout(5_000),
-      );
-      const { bindingId: _bindingId, environment: _environment, ...proof } = receipt;
-      const response = { status: 'observed', data, receipt: proof };
-      const handoff = { taskId: submitted.id, requestId, response };
-      if (index === 0) {
-        await assert.rejects(new PARequests(f.tasks).respond({
-          owner, clientId: 'another-pa-client', memberAccess: true, scopes: ['tasks:read', 'tasks:write'],
-        }, submitted.id, { requestId, response }), /belongs to the original client/);
-        const mismatched = await client.callTool({ name: 'respond_to_task', arguments: {
-          ...handoff, response: { ...response, receipt: { ...proof, inputDigest: '0'.repeat(64) } },
-        } });
-        assert(mismatched.isError);
-      }
-      await call('respond_to_task', handoff);
-      await call('respond_to_task', handoff);
-    }
+    assert(await worker.runOne('interactive'));
+    const pending = await call('get_task', { taskId: submitted.id });
+    assert.equal(pending.id, submitted.id);
+    assert.equal(pending.state, 'input-required', JSON.stringify(pending));
+    assert.equal(pending.result.capability, didiPAAuthorizeCapability);
+    assert.equal(pending.result.taskId, submitted.id);
+    assert.equal(pending.result.input.purpose, 'read');
+    assert.equal(pending.result.input.authorizationUrl, didiMcpConsole);
+    assert.equal(f.provider.calls.length, 0, 'DiDi MCP must not be called before PA supplies the token');
+    const requestId = pending.result.requestId;
+    const response = { status: 'token_provided', token: didiToken };
+    const handoff = { taskId: submitted.id, requestId, response };
+    await assert.rejects(new PARequests(f.tasks).respond({
+      owner, clientId: 'another-pa-client', memberAccess: true, scopes: ['tasks:read', 'tasks:write'],
+    }, submitted.id, { requestId, response }), /belongs to the original client/);
+    const malformed = await client.callTool({ name: 'respond_to_task', arguments: {
+      taskId: submitted.id, requestId, response: { status: 'token_provided', token: 'bad' },
+    } });
+    assert(malformed.isError);
+    await call('respond_to_task', handoff);
+    await call('respond_to_task', handoff);
     assert(await worker.runOne('interactive'));
     const complete = await call('get_task', { taskId: submitted.id });
     assert.equal(complete.id, submitted.id);
     assert.equal(complete.state, 'completed', JSON.stringify(complete));
-    assert.deepEqual(complete.result.evidence, ['pa_reported']);
-    assert.equal(complete.result.accepted, false);
+    assert.deepEqual(complete.result.evidence, ['live_readonly']);
+    assert.equal(complete.result.accepted, true);
     assert.equal(complete.result.estimates.length, 2);
+    assert.equal(JSON.stringify(complete).includes(didiToken), false, 'raw DiDi token must never leak into estimate results');
     assert.deepEqual(f.provider.calls, ['maps_textsearch', 'maps_textsearch', 'taxi_estimate']);
+    assert(seenKeys.length > 0);
     assert.equal(f.provider.flags.orderCreates, 0);
     assert.equal((await f.db.query('SELECT 1 FROM ' + f.schema + '.external_operations')).rowCount, 0);
-    assert.equal((await f.db.query('SELECT 1 FROM ' + f.schema + '.pa_requests WHERE response IS NOT NULL')).rowCount, 3);
+    assert.equal((await f.db.query('SELECT 1 FROM ' + f.schema + '.pa_requests WHERE response IS NOT NULL')).rowCount, 1);
+    // Declining token authorization fails the task cleanly without calling DiDi MCP.
+    const declinedTask = await call('complete_with_action', { ...args, requestId: randomUUID() });
+    assert(await worker.runOne('interactive'));
+    const declinedAuth = await call('get_task', { taskId: declinedTask.id });
+    assert.equal(declinedAuth.state, 'input-required');
+    assert.equal(declinedAuth.result.capability, didiPAAuthorizeCapability);
+    await call('respond_to_task', { taskId: declinedTask.id, requestId: declinedAuth.result.requestId, response: { status: 'declined' } });
+    assert(await worker.runOne('interactive'));
+    const failed = await call('get_task', { taskId: declinedTask.id });
+    assert.equal(failed.state, 'failed');
+    assert.deepEqual(f.provider.calls, ['maps_textsearch', 'maps_textsearch', 'taxi_estimate']);
   } finally {
     await client.close();
     await g.close();
