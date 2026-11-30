@@ -148,6 +148,11 @@ test('EIGOS on Foundry 0.10.0: cross-layer analyzeImpact, D2 CandidateBundle act
     'ontology_record_bundle_evaluation',
     'ontology_record_trace_correlation',
     'ontology_execution_trace',
+    'ontology_list_pipelines',
+    'ontology_configure_pipeline_sync_schedule',
+    'ontology_list_candidate_bundles',
+    'ontology_install_solution_package',
+    'ontology_list_solution_installations',
   ]) {
     assert.ok(toolNames.has(requiredTool), `EIGOS MCP must expose ${requiredTool}`);
   }
@@ -225,6 +230,7 @@ test('grantVmRuntime grants least-privilege Foundry 0.10.0 D1/D2/D4a DML under r
     for (const table of [
       'data_connections',
       'quarantined_rows',
+      'pipeline_sync_schedules',
       'candidate_bundles',
       'bundle_evaluation_policy',
       'solution_installations',
