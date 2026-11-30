@@ -45,6 +45,7 @@ const tokenSchema = z.strictObject({ owner: z.string().min(1), token: z.string()
 const ttl = 300_000;
 const verifyTtl = 600_000;
 const tokenTtl = 60_000;
+const reauthTtl = 3_600_000;
 const resumeSeconds = 300;
 const sessionAge = 8 * 60 * 60 * 1000;
 const sessionCookie = '__Host-eigos-account';
@@ -52,7 +53,8 @@ const loginCookie = '__Host-eigos-account-login';
 const linkCookie = '__Host-eigos-account-link';
 const verifyCookie = '__Host-eigos-account-verify';
 const tokenCookie = '__Host-eigos-account-token';
-const sessionShape = /^[A-Za-z0-9_-]{43}$/, sealedShape = /^[A-Za-z0-9_-]{1,4096}$/;
+const reauthCookie = '__Host-eigos-account-reauth';
+const sessionShape = /^[A-Za-z0-9_-]{43}$/, sealedShape = /^[A-Za-z0-9_-]{1,4096}$/, reauthShape = /^1$/;
 const cookieOptions = { httpOnly: true, secure: true, sameSite: 'lax' as const, path: '/' };
 const portalPolicy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const statuses = {
@@ -297,14 +299,14 @@ export function auth0AccountLogin(config: Config, exchange: typeof fetch = fetch
   const redirectUri = config.PUBLIC_URL + '/account/callback';
   return {
     /** `signup` opens Auth0's sign-up screen. `linking` asks for a fresh login, never a sign-up, and `connection` pins the login method. */
-    start(attempt: LoginAttempt, options: { signup: boolean; connection?: string; linking?: boolean }) {
+    start(attempt: LoginAttempt, options: { signup: boolean; connection?: string; linking?: boolean; reauth?: boolean }) {
       const url = new URL('authorize', issuer);
       url.search = new URLSearchParams({
         client_id: clientId, response_type: 'code', redirect_uri: redirectUri, scope: 'openid email',
         state: attempt.state, nonce: attempt.nonce, code_challenge_method: 'S256',
         code_challenge: createHash('sha256').update(attempt.verifier).digest('base64url'),
         ...(options.connection ? { connection: options.connection } : {}),
-        ...(options.linking ? { prompt: 'login' } : options.signup ? { screen_hint: 'signup', prompt: 'login' } : {}),
+        ...(options.linking || options.reauth ? { prompt: 'login' } : options.signup ? { screen_hint: 'signup', prompt: 'login' } : {}),
       }).toString();
       return url;
     },
@@ -388,7 +390,11 @@ export function mountAccountPortal(app: express.Express, config: Config, account
         }
       } else content = '<p><a href="/account/login?signup=1">注册</a> · <a href="/account/login">登录</a></p>';
     } else if (!account) {
-      if (await accounts.isOperator(session.owner)) { explains = 'operator'; content = `<p>${statuses.operator}</p>`; }
+      if (await accounts.isOperator(session.owner)) {
+        explains = 'operator';
+        content = `<p>${statuses.operator}</p>
+          <p class="actions"><a class="button primary" href="/account/login?switch=1">切换其他账号登录 <span aria-hidden="true">↗</span></a></p>`;
+      }
       else if (config.EIGOS_SIGNUP === 'invite') {
         const application = await accounts.applicationStatus(session);
         const activation = `<form class="beta-form" method="post" action="/account/activate">
@@ -436,8 +442,9 @@ export function mountAccountPortal(app: express.Express, config: Config, account
   app.get('/account/login', flowLimit, (req, res) => {
     // The attempt travels in a sealed cookie, so any Gateway replica can finish the login.
     const attempt: LoginAttempt = { state: newAccountSecret(), nonce: newAccountSecret(), verifier: newAccountSecret() };
+    const reauth = req.query.switch === '1' || cookie(req, reauthCookie, reauthShape) === '1';
     res.cookie(loginCookie, seal(secret, 'login', attempt, ttl), { ...cookieOptions, maxAge: ttl });
-    res.redirect(303, login.start(attempt, { signup: req.query.signup === '1' }).href);
+    res.redirect(303, login.start(attempt, { signup: req.query.signup === '1', reauth }).href);
   });
   // Auth0 pauses a login whose verified email already belongs to an older account and sends the browser here. The page keeps
   // that context in a sealed cookie and asks for a second login with the original method. The address carries a token, so the
@@ -525,6 +532,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     }
     const session = await accounts.startSession(result.owner, result.email, previous);
     res.cookie(sessionCookie, session, { ...cookieOptions, maxAge: sessionAge });
+    res.clearCookie(reauthCookie, cookieOptions);
     // Return to the page with the waitlist state or active account controls.
     redirect(res, opened === 'signup_closed' ? 'closed' : opened === 'operator_account' ? 'operator' : undefined);
   });
@@ -593,6 +601,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     await accounts.endSession(token);
     res.clearCookie(sessionCookie, cookieOptions);
     res.clearCookie(tokenCookie, cookieOptions);
+    res.cookie(reauthCookie, '1', { ...cookieOptions, maxAge: reauthTtl });
     redirect(res);
   });
   // The portal used to live at /members.
