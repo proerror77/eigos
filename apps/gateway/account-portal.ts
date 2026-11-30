@@ -4,6 +4,8 @@ import { createRemoteJWKSet, errors, jwtVerify, SignJWT, type JWTVerifyGetKey } 
 import { z } from 'zod';
 import type { Config } from '../../packages/core/config.js';
 import { digest } from '../../packages/core/identity.js';
+import type { DidiAccountCredentials, DidiAccountCredentialStatus } from '../../packages/capabilities/didi/account-credentials.js';
+import { didiMcpConsole, didiPATokenSchema } from '../../packages/capabilities/didi/pa-read.js';
 import { Accounts, emailDigest, newAccountSecret, type Account } from '../../packages/runtime/accounts.js';
 import type { Auth0Management } from './auth0-management.js';
 import { betaAccountPage, portalInterstitialPage, type BetaStep } from './beta-account-page.js';
@@ -66,6 +68,9 @@ const statuses = {
   resent: '验证邮件已重新发送，请查收后重新登录。',
   revoked: '已撤销 Agent 接入，现有永久令牌与 OAuth 授权均已失效。',
   approved: '已重新启用 Agent 接入。',
+  didi_saved: '个人滴滴 MCP Key 已加密绑定，现在可以直接在 AI 助手中查询滴滴报价或叫车。',
+  didi_removed: '已解绑个人滴滴 MCP Key。',
+  didi_invalid: '滴滴 MCP Key 格式无效，请从滴滴 MCP 平台复制完整 Key 后重试。',
 } as const;
 
 /**
@@ -171,7 +176,29 @@ function copyableField(id: string, label: string, value: string, multiline = fal
     <span class="copy-status" aria-live="polite"></span></div></div>`;
 }
 
-function renderConnectedContent(config: Config, account: Account, issuedToken?: string) {
+function renderDidiSection(didiStatus?: DidiAccountCredentialStatus) {
+  if (!didiStatus) return '';
+  if (didiStatus.configured) {
+    return `<section id="didi-connection"><h3>个人滴滴 MCP 连接</h3>
+      <p>已绑定个人滴滴 MCP Key（尾号 <code>${attribute(didiStatus.keyHint ?? '••••')}</code>）。在 Grok 或其他 AI 助手中查价、叫车时，EIGOS 将直接使用该 Key 执行，无需在聊天中重复提供。</p>
+      <form class="beta-form" method="post" action="/account/didi-key">
+        <label for="didi-mcp-token">更换滴滴 MCP Key <input id="didi-mcp-token" name="token" type="password" autocomplete="off" placeholder="粘贴新的滴滴 MCP Key" maxlength="1024" required></label>
+        <button>更新绑定</button>
+      </form>
+      <form method="post" action="/account/didi-key/delete"><button>解绑滴滴 MCP Key</button></form>
+    </section>`;
+  }
+  return `<section id="didi-connection"><h3>个人滴滴 MCP 连接</h3>
+    <p>绑定你自己的滴滴 MCP Key 后，在 Grok 或其他 AI 助手中查价、叫车时，EIGOS 将直接调用滴滴完成询价与下单，无需在聊天里粘贴密钥。还没有 Key？可前往 <a href="${didiMcpConsole}" target="_blank" rel="noopener noreferrer">滴滴 MCP 平台 ↗</a> 获取。</p>
+    <form class="beta-form" method="post" action="/account/didi-key">
+      <label for="didi-mcp-token">个人滴滴 MCP Key <input id="didi-mcp-token" name="token" type="password" autocomplete="off" placeholder="粘贴你的滴滴 MCP Key" maxlength="1024" required></label>
+      <button class="primary">加密绑定滴滴 Key</button>
+    </form>
+    <p>Key 按账号使用 AES-256-GCM 独立加密保存，不写入聊天记录或本体对象，可随时更换或解绑。</p>
+  </section>`;
+}
+
+function renderConnectedContent(config: Config, account: Account, issuedToken?: string, didiStatus?: DidiAccountCredentialStatus) {
   const mcpUrl = new URL('/mcp', config.PUBLIC_URL).href;
   const a2aUrl = new URL('/a2a', config.PUBLIC_URL).href;
   const agentCardUrl = new URL('/.well-known/agent-card.json', config.PUBLIC_URL).href;
@@ -225,6 +252,7 @@ function renderConnectedContent(config: Config, account: Account, issuedToken?: 
       <form method="post" action="/account/revoke"><button>确认撤销 Agent 接入</button></form></details>` : '';
   return `${lead}${tokenPanel}<div class="connections">
     ${direct}
+    ${renderDidiSection(didiStatus)}
     <details${account.revoked_at ? ' open' : ''}><summary>OAuth 连接（支持 MCP OAuth / Grok）</summary>${oauthBody}</details>
     ${revoke}</div>`;
 }
@@ -304,7 +332,7 @@ export function auth0AccountLogin(config: Config, exchange: typeof fetch = fetch
 }
 
 export function mountAccountPortal(app: express.Express, config: Config, accounts: Accounts, login = auth0AccountLogin(config),
-  management?: Auth0Management) {
+  management?: Auth0Management, didiCredentials?: Pick<DidiAccountCredentials, 'status' | 'save' | 'remove'>) {
   const secret = config.EIGOS_PORTAL_SECRET!;
   // The Action and this portal share this secret to sign tokens. The cookies use the portal secret, which Auth0 never sees.
   const linkKey = new TextEncoder().encode(config.EIGOS_ACCOUNT_LINK_SECRET!);
@@ -385,7 +413,8 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     else {
       step = 3;
       heading = '连接你的 AI 助手';
-      content = renderConnectedContent(config, account, issuedToken);
+      const didiStatus = didiCredentials ? await didiCredentials.status(session.owner) : undefined;
+      content = renderConnectedContent(config, account, issuedToken, didiStatus);
     }
     // A status the page body already spells out is not repeated as a banner.
     const banner = status && status !== explains ? `<p role="status">${statuses[status]}</p>` : '';
@@ -513,9 +542,24 @@ export function mountAccountPortal(app: express.Express, config: Config, account
       redirect(res, 'resent');
     });
   }
-  app.post(['/account/apply', '/account/activate', '/account/agent-token', '/account/approve', '/account/revoke', '/account/logout'], postLimit, sameOrigin, async (req, res) => {
+  app.post(['/account/apply', '/account/activate', '/account/agent-token', '/account/approve', '/account/revoke', '/account/didi-key', '/account/didi-key/delete', '/account/logout'], postLimit, sameOrigin, async (req, res) => {
     const token = cookie(req, sessionCookie, sessionShape), session = await accounts.session(token);
     if (!session) { res.sendStatus(401); return; }
+    if (req.path === '/account/didi-key' || req.path === '/account/didi-key/delete') {
+      if (!didiCredentials) { res.sendStatus(404); return; }
+      const account = await accounts.account(session.owner);
+      if (!account || account.status !== 'active') { res.sendStatus(403); return; }
+      if (req.path === '/account/didi-key') {
+        const parsed = didiPATokenSchema.safeParse(req.body?.token);
+        if (!parsed.success) { redirect(res, 'didi_invalid'); return; }
+        await didiCredentials.save(session.owner, parsed.data);
+        redirect(res, 'didi_saved');
+        return;
+      }
+      await didiCredentials.remove(session.owner);
+      redirect(res, 'didi_removed');
+      return;
+    }
     if (req.path === '/account/apply') {
       const application = z.object({ email: z.string().trim().max(254).pipe(z.email()), purpose: z.string().trim().min(1).max(300) }).safeParse(req.body);
       const submitted = application.success && await accounts.apply(session, application.data.email, application.data.purpose);

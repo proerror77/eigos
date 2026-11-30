@@ -59,17 +59,18 @@ PA 拿到滴滴报价后调用 `show_didi_ride`，传原任务的 `taskId`，或
 
 ## 原 PA 的滴滴连接
 
-受邀账号用原对话提交询价。PA 可通过通用 Action 选择发布的 `RideInquiry.estimate` 与 `readRideEstimates`，随后用同一个任务 ID 轮询。需要访问滴滴 MCP 时，Worker 先发出 `didi.authorize` 请求，向原 PA 索取该用户的滴滴 MCP Token。
+受邀账号可在 EIGOS 账号页（`/account`）加密绑定自己的个人滴滴 MCP Key（使用 AES-256-GCM 按 `owner` 独立加密保存，不进入聊天记录或本体对象，可随时更新或解绑）。
 
-原 PA 在原会话调用 `respond_to_task`，回传请求 ID 与 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }`（若用户未开通，可先展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)并保留原请求；拒绝时回传 `{ "status": "declined" }`）。随后由 EIGOS 服务端使用该 Token 直接调用滴滴官方 MCP（`maps_textsearch`、`taxi_estimate`、`maps_direction_driving` 等），完成地点解析、报价投影和 `SourceReceipt` 写入，再把完整报价结果回传给原 PA。EIGOS 不将裸 Token 写入本体对象或任务结果，并拦截供应商响应中的凭据回显。 [滴滴 MCP API](https://mcp.didichuxing.com/api) · [Function 支持的 Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
+- **已绑定个人滴滴 Key 的账号**：PA（如 Grok）发起 `RideInquiry.estimate` 与 `readRideEstimates` 询价时，EIGOS 服务端直接读取该账号加密保存的 Key 调用滴滴官方 MCP（`maps_textsearch`、`taxi_estimate`、`maps_direction_driving` 等），完成地点解析、报价投影和 `SourceReceipt` 写入，无需再次向 PA 索取 Token，直接返回完整报价（`evidence: ["live_readonly"]`, `accepted: true`）。
+- **尚未绑定的账号**：Worker 发出 `didi.authorize` 请求，附带 EIGOS 账号页链接（`input.accountUrl`）和[滴滴官方申请入口](https://mcp.didichuxing.com/)（`input.authorizationUrl`）。推荐由 PA 引导用户在 `/account` 绑定一次后回复 `{ "status": "account_bound" }` 续接原任务；若 PA 自身直接持有用户的滴滴 MCP Key，也可通过 `respond_to_task` 回传 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }`（拒绝时回传 `{ "status": "declined" }`）。 [滴滴 MCP API](https://mcp.didichuxing.com/api) · [Function 支持的 Action](https://www.palantir.com/docs/foundry/action-types/function-actions-overview)
 
-部署时使用 `EIGOS_SIGNUP=invite`。Gateway 和 Worker 设置 `EIGOS_DIDI_PA_READS_ENABLED=true`，再用管理角色运行 `npm run account -- grant-didi-pa` 开通受邀账号的询价权限。跨任务跟单仍依赖已验证的 EIGOS 原单和同 owner 的供应商绑定。
+部署时使用 `EIGOS_SIGNUP=invite`。Gateway 和 Worker 设置 `EIGOS_DIDI_PA_READS_ENABLED=true`，再用管理角色运行 `npm run account -- grant-didi-pa` 开通受邀账号的询价权限。服务端凭据加密默认派生自 `EIGOS_ACCOUNT_CREDENTIALS_SECRET`（未单独设置时使用 `EIGOS_PORTAL_SECRET` 经 HKDF 域隔离派生）。
 
 ### 受邀用户用自己的滴滴连接叫车
 
-1. 用户明确要求即时叫车时，原 PA 调用 `ImmediateRideBooking.book` 或 `bookWithEndpoints`。任务先发出 `didi.authorize`（`purpose: "order"`）请求，向原 PA 索取用户的滴滴 MCP Token。缺 Token 时，PA 展示请求中的[滴滴官方申请入口](https://mcp.didichuxing.com/)，保留原请求。用户提供 Key 后，原 PA 通过 `respond_to_task` 回传 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }` 继续。
-2. EIGOS 服务端直接使用该 Token 调滴滴 MCP 完成起终点解析和询价，并在 `ride.confirm_immediate_order` 请求中把起终点、车型、预估价和有效期返回给原 PA。用户确认具体车型与预估价后，原 PA 通过 `respond_to_task` 回传确认。
-3. 收到用户确认后，EIGOS 服务端使用同一 Token 向滴滴重新验价，确认价格未变且未过期后记录唯一外部操作并发出 `taxi_create_order`，随后用 `taxi_query_order` 独立回查原单状态。
+1. 用户明确要求即时叫车时，原 PA 调用 `ImmediateRideBooking.book` 或 `bookWithEndpoints`。若账号已在 `/account` 绑定个人滴滴 MCP Key，EIGOS 直接使用该 Key 进入步骤 2；否则先发出 `didi.authorize`（`purpose: "order"`）引导用户在 `/account` 绑定后回复 `{ "status": "account_bound" }`，或由持钥 PA 回传 `{ "status": "token_provided", "token": "<滴滴 MCP Key>" }` 继续。
+2. EIGOS 服务端直接使用该 Key 调滴滴 MCP 完成起终点解析和询价，并在 `ride.confirm_immediate_order` 请求中把起终点、车型、预估价和有效期返回给原 PA。用户确认具体车型与预估价后，原 PA 通过 `respond_to_task` 回传确认。
+3. 收到用户确认后，EIGOS 服务端使用同一 Key 向滴滴重新验价，确认价格未变且未过期后记录唯一外部操作并发出 `taxi_create_order`，随后用 `taxi_query_order` 独立回查原单状态。
 4. EIGOS 将准确订单号、状态和证据写入原任务与本体（`DidiImmediateRide`、`DidiRideOrder`），并把下单结果回传给原 PA。收到确认号但原单读回暂未完成时，结果显示 `submitted`；后续可通过原 PA 调用 `ReconcileDidiImmediateRide` 核对原单。
 
 生产开通需要 Gateway 和 Worker 同时设置 `EIGOS_DIDI_PA_ORDERS_ENABLED=true`。对单个已开通账号运行 `npm run account -- grant-didi-pa-orders <owner|email>`，为其安装滴滴交易授权。已有全组授权命令适用于获准的整个测试批次。原任务之外的主动跟单、取消和付款使用各自的授权。
