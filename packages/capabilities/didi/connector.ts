@@ -114,7 +114,12 @@ export class DidiMcpConnector implements DidiConnector {
     catch (error) {
       if (guardFailure) throw guardFailure.error;
       if (error instanceof SourceReadFailure || error instanceof PermissionDenied || error instanceof Conflict) throw error;
-      if (error && typeof error === 'object' && 'code' in error && error.code === -32001) throw new DidiReadError('RATE_LIMITED');
+      if (error && typeof error === 'object' && 'code' in error) {
+        if (error.code === -32001) throw new DidiReadError('RATE_LIMITED');
+        if (error.code === -32002) throw new DidiReadError('AUTH_REJECTED');
+        if (error.code === -32010) throw new DidiReadError('INVALID_TOOL_INPUT');
+        if (error.code === -32050) throw new DidiReadError('SOURCE_UNAVAILABLE');
+      }
       throw new DidiReadError(bounded.aborted ? 'ABORTED' : 'MCP_REJECTED');
     }
     finally { bounded.removeEventListener('abort', abort); await client.close().catch(() => {}); await transport.close().catch(() => {}); }
@@ -131,12 +136,21 @@ export class DidiMcpConnector implements DidiConnector {
         const schema = tool.inputSchema;
         const required = [...(schema.required ?? [])].sort();
         const mandatory = [...(expected.required ?? [])].sort();
-        if (schema.type !== 'object' || digest(required) !== digest(mandatory) || Object.keys(expected.properties).some(k => (schema.properties?.[k] as { type?: unknown } | undefined)?.type !== expected.properties[k]!.type)) {
+        const mandatorySet = new Set(mandatory);
+        const typeMismatch = Object.keys(expected.properties).some(k => {
+          const upstream = schema.properties?.[k] as { type?: unknown } | undefined;
+          if (upstream === undefined) return mandatorySet.has(k);
+          return upstream.type !== expected.properties[k]!.type;
+        });
+        if (schema.type !== 'object' || digest(required) !== digest(mandatory) || typeMismatch) {
           if (!DIDI_REQUIRED_TOOLS.some(name => name === tool.name)) continue;
           throw new DidiReadError('TOOL_SCHEMA_CHANGED');
         }
         // Do not send upstream descriptions, annotations or instructions to models.
-        found.set(tool.name, { name: tool.name, inputSchema: { type: 'object', properties: Object.fromEntries(Object.entries(expected.properties).map(([k,v]) => [k, { type: v.type }])), required } });
+        const supportedProperties = Object.entries(expected.properties)
+          .filter(([k]) => schema.properties?.[k] !== undefined)
+          .map(([k, v]) => [k, { type: v.type }]);
+        found.set(tool.name, { name: tool.name, inputSchema: { type: 'object', properties: Object.fromEntries(supportedProperties), required } });
       }
       cursor = result.nextCursor;
       if (!cursor) break;
@@ -172,9 +186,18 @@ export class DidiMcpConnector implements DidiConnector {
       const directory = await this.readDirectory(client, signal, context), startedAt = new Date().toISOString();
       const descriptor = directory.find(t => t.name === tool);
       if (!descriptor) throw new DidiReadError('READ_TOOLS_UNAVAILABLE');
+      const supported = new Set(Object.keys((descriptor.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}));
+      const wireArgs: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed.data)) {
+        if (supported.has(k)) {
+          wireArgs[k] = v;
+        } else if (k !== 'need_geo') {
+          throw new DidiReadError('INVALID_TOOL_INPUT');
+        }
+      }
       signal.throwIfAborted();
       const raw = await timeOperation('didi_rpc',
-        () => client.callTool({ name: tool, arguments: parsed.data }, { signal, timeout: 20000 }), tool);
+        () => client.callTool({ name: tool, arguments: wireArgs }, { signal, timeout: 20000 }), tool);
       await this.verifyCredential();
       const receivedAt = new Date().toISOString(), serialized = JSON.stringify(raw);
       if (serialized.includes(secret)) throw new DidiReadError('CREDENTIAL_ECHO_BLOCKED');

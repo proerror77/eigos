@@ -144,6 +144,11 @@ test('Eigos ontology passes Palantir governance checks and real Interface inheri
   assert.doesNotThrow(() => assertOntologyGovernance(document, model));
   assert.equal(model.implements('DidiRideOrder', 'CancelableRideOrder'), true);
   assert.equal(model.implements('DidiRideOrder', 'RideOrder'), true);
+  const didiOrder = { type: 'DidiRideOrder', id: 'order-1' };
+  assert.deepEqual(
+    model.resolveAction(didiOrder, 'RideOrder', 'refresh', { order: didiOrder }),
+    { action: 'RefreshDidiRideOrderStatus', input: { order: didiOrder } },
+  );
   assert.equal(model.implements('TaobaoProductOffer', 'MarketplaceProductOffer'), true);
   assert.equal(model.implements('TaobaoProductOffer', 'ProductOffer'), true);
   assert.equal(model.implements('TaobaoProductOffer', 'ServiceOffering'), true);

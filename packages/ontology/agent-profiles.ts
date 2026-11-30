@@ -63,7 +63,7 @@ export const businessAgentProfiles: AgentProfile[] = [
     actions: ['EstimateRide', 'EstimateRideWithPlaceClues', estimateWithEndpoints],
     functions: ['readRideEstimates', 'readInteractiveRideEstimate', 'generateDidiRideAppLink'],
     instructions: [
-      { function: 'generateDidiRideAppLink', text: 'When asked for an App or mini-program link, use complete_with_action with the ride estimate Interface Action and generateDidiRideAppLink as the result Function (resultParameter: request). Pass serviceClass only for a vehicle the user selected. For an existing quote, pass its RideRequest reference and, when applicable, the selected RideEstimate. The user completes the booking on DiDi.' },
+      { function: 'generateDidiRideAppLink', text: 'When asked for an App or mini-program link, use complete_with_action with the ride estimate Interface Action and generateDidiRideAppLink as the result Function (resultParameter: request). Pass serviceClass only for a vehicle the user selected. For an existing quote, pass its RideRequest reference and, when applicable, the selected RideEstimate (estimate) or multiple RideEstimate references (estimates). The user completes the booking on DiDi.' },
       { action: 'EstimateRide', function: 'readRideEstimates', text: 'When the user provides the city, pickup and destination for a DiDi or provider-unspecified fare inquiry, use complete_with_action with RideInquiry.estimate on RideRequest and readRideEstimates (resultParameter: request). Include serviceClass only for a specified vehicle class.' },
       { action: estimateWithEndpoints, function: 'readInteractiveRideEstimate',
         text: 'For a saved endpoint such as home or work, query PersonalPlace by role with select [id, name, role]. Use RideInquiryWithPlaceClues.estimateWithEndpoints and pass originPersonalPlace or destinationPersonalPlace as {place: reference, revision}. Omit origin for the original PA’s current device pickup when that is the requested origin. Keep the exact confirmed endpoint and use readInteractiveRideEstimate (resultParameter: request). Ask for an exact endpoint if the personal place is unavailable or permission is missing.' },
@@ -105,11 +105,13 @@ export const businessAgentProfiles: AgentProfile[] = [
     terms: ['取消滴滴', '取消订单', '取消打车', '取消叫车', '滴滴订单', '滴滴司机', 'cancel ride', 'cancel taxi', 'didi order'],
     objects: ['DidiRideOrder', 'DidiRideWatch', 'EventTrip', immediateRideType],
     interfaces: ['RideOrder', 'CancelableRideOrder'],
-    actions: [reconcileImmediateRideAction, 'CancelDidiRideOrder', 'RefreshDidiRideOrder', 'StartDidiRideWatch', 'StopDidiRideWatch'],
-    functions: ['readDidiImmediateRide', 'readDidiRideOrder', 'readDidiRideWatch', 'readDidiDriverPosition'],
+    actions: [reconcileImmediateRideAction, 'RefreshDidiRideOrderStatus', 'CancelDidiRideOrder', 'RefreshDidiRideOrder', 'StartDidiRideWatch', 'StopDidiRideWatch'],
+    functions: ['readDidiImmediateRide', 'readDidiRideOrder', 'readDidiRideWatch', 'readDidiDriverPosition', 'reverseGeocodeDidi'],
     instructions: [
       { action: reconcileImmediateRideAction, function: 'readDidiImmediateRide',
         text: 'For an immediate booking marked submitted or unknown, read the original ride and apply ReconcileDidiImmediateRide with that ride reference, then readDidiImmediateRide (resultParameter: ride). Report unknown if the original order cannot be identified.' },
+      { action: 'RefreshDidiRideOrderStatus', function: 'readDidiRideOrder',
+        text: 'For a one-shot status refresh on any existing linked DidiRideOrder (immediate ride or timed trip), use RideOrder.refresh (RefreshDidiRideOrderStatus) with that order reference and readDidiRideOrder (resultParameter: order).' },
       { function: 'readDidiRideWatch', text: 'For pickup and journey progress follow the original DidiRideOrder.watches link and read the matching watch. Report its observedAt and reason. Stopped or expired tracking does not establish ride completion or settlement.' },
       { action: 'CancelDidiRideOrder', function: 'readDidiRideOrder', text: 'Identify the exact linked original DiDi order. Cancellation is submitted directly by the authenticated PA through CancelableRideOrder.cancel with confirmCancellation=true after user approval. Read the original cancellation outcome before reporting success. An unresolved attempt permits readback only.' },
     ],
@@ -117,7 +119,7 @@ export const businessAgentProfiles: AgentProfile[] = [
   {
     apiName: 'DidiMaps',
     terms: ['滴滴地图', '滴滴路线', '滴滴周边', '滴滴地址', '滴滴公交', '滴滴步行', '滴滴骑行', 'didi maps'],
-    functions: ['reverseGeocodeDidi', 'searchDidiNearbyPlaces', 'estimateDidiMapRoute'],
+    functions: ['searchDidiPlaces', 'reverseGeocodeDidi', 'searchDidiNearbyPlaces', 'estimateDidiMapRoute'],
   },
   {
     apiName: 'PetRideTrial',

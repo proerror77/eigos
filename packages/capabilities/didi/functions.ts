@@ -8,7 +8,7 @@ import type { DidiConnector, DidiCallContext, DidiReadResult } from './connector
 import { didiDataSchema, didiEvidence, didiReceiptSchema } from './contracts.js';
 import type { RideOrders } from './operations.js';
 import type { DidiTool } from './contracts.js';
-import { didiAppLinkInput, didiMapRouteInput, didiNearbyInput, didiReverseInput } from '../../ontology/didi-reads.js';
+import { didiAppLinkInput, didiMapRouteInput, didiNearbyInput, didiPlaceSearchInput, didiReverseInput } from '../../ontology/didi-reads.js';
 
 export interface DidiSource { bindingId: string; authorityId?:string; connector: DidiConnector; orders?:RideOrders; paOrdersEnabled?: true; assertCurrent(): Promise<void> }
 export type SourceResolver = (owner: string, order?: { bindingId: string; orderId: string; readOnly?: true }) => Promise<DidiSource>;
@@ -96,7 +96,8 @@ export function rideFunctions(resolveSource: SourceResolver) {
   } as const;
   return new Map<string, FunctionHandler>([
     ['generateDidiRideAppLink', async (input, context) => {
-      const { request, estimate } = didiAppLinkInput.parse(input);
+      const { request, estimate, estimates } = didiAppLinkInput.parse(input);
+      if (estimate && estimates) throw new Conflict('Specify either estimate or estimates, not both');
       if (request.type !== 'RideRequest') throw new Conflict('Use the resolved ride inquiry');
       const requestRow = await context.objects.read(request);
       const routes = await context.objects.follow(request, 'route');
@@ -111,22 +112,36 @@ export function rideFunctions(resolveSource: SourceResolver) {
         from_lng: String(from!.lng), from_lat: String(from!.lat), to_lng: String(to!.lng), to_lat: String(to!.lat),
       };
       const serviceClass = requestRow.properties.serviceClass;
-      if (estimate || serviceClass) {
-        if (estimate && estimate.type !== 'RideEstimate') throw new Conflict('Use the selected quote from this ride');
+      const selectedRefs = estimates ?? (estimate ? [estimate] : undefined);
+      if (selectedRefs || serviceClass) {
         const rows = await context.objects.follow(request, 'estimates');
-        const matches = rows.filter(row => estimate ? row.ref.id === estimate.id && row.ref.type === estimate.type
-          : row.properties.name === serviceClass);
-        if (matches.length !== 1) throw new Conflict('Use a current quote from this ride');
-        const selected = matches[0]!;
-        if (serviceClass && selected.properties.name !== serviceClass) throw new Conflict('The quote differs from the requested vehicle');
-        const category = selected?.properties.productCategory;
-        if (typeof category !== 'string' || !category ||
-            !isCurrentDidiObservation(selected?.properties.observedAt) || Date.parse(String(selected?.properties.expiresAt)) <= Date.now())
-          throw new Conflict('Use a current quote from this ride');
-        const receipts = await context.objects.follow(selected.ref, 'source', 'PriceEstimate');
-        if (receipts.length !== 1 || receipts[0]!.properties.bindingId !== source.bindingId)
-          throw new Conflict('Selected quote source does not match the DiDi connection');
-        args.product_category = category;
+        const chosen: ObjectData[] = [];
+        if (selectedRefs) {
+          for (const item of selectedRefs) {
+            if (item.type !== 'RideEstimate') throw new Conflict('Use the selected quote from this ride');
+            const matches = rows.filter(row => row.ref.id === item.id && row.ref.type === item.type);
+            if (matches.length !== 1) throw new Conflict('Use a current quote from this ride');
+            chosen.push(matches[0]!);
+          }
+        } else {
+          const matches = rows.filter(row => row.properties.name === serviceClass);
+          if (matches.length !== 1) throw new Conflict('Use a current quote from this ride');
+          chosen.push(matches[0]!);
+        }
+        const categories: string[] = [];
+        for (const selected of chosen) {
+          if (serviceClass && chosen.length === 1 && selected.properties.name !== serviceClass)
+            throw new Conflict('The quote differs from the requested vehicle');
+          const category = selected.properties.productCategory;
+          if (typeof category !== 'string' || !category ||
+              !isCurrentDidiObservation(selected.properties.observedAt) || Date.parse(String(selected.properties.expiresAt)) <= Date.now())
+            throw new Conflict('Use a current quote from this ride');
+          const receipts = await context.objects.follow(selected.ref, 'source', 'PriceEstimate');
+          if (receipts.length !== 1 || receipts[0]!.properties.bindingId !== source.bindingId)
+            throw new Conflict('Selected quote source does not match the DiDi connection');
+          if (!categories.includes(category)) categories.push(category);
+        }
+        args.product_category = categories.join(',');
       }
       const result = await verifiedDidiRead(source, context, 'taxi_generate_ride_app_link', args);
       if (result.data.kind !== 'app_links') throw new Conflict('DiDi ride link evidence is unavailable');
@@ -138,6 +153,18 @@ export function rideFunctions(resolveSource: SourceResolver) {
       const result = await verifiedDidiRead(source, context, 'maps_regeocode', { location: coordinatePair(point) });
       if (result.data.kind !== 'address') throw new Conflict('DiDi address evidence is unavailable');
       return { ...stamp(result), ...result.data.address, point };
+    }],
+    ['searchDidiPlaces', async (input, context) => {
+      const { city, query, near } = didiPlaceSearchInput.parse(input);
+      const source = await resolveSource(context.principal.owner);
+      const result = await verifiedDidiRead(source, context, 'maps_textsearch', {
+        city, keywords: query, ...(near ? { location: coordinatePair(near) } : {}),
+      });
+      if (result.data.kind !== 'places') throw new Conflict('DiDi place evidence is unavailable');
+      return { ...stamp(result), places: result.data.places.map(place => ({
+        name: place.name, address: place.addressAll || place.address, city: place.city,
+        point: { latitude: place.lat, longitude: place.lng, coordinateSystem: place.coordinateSystem },
+      })) };
     }],
     ['searchDidiNearbyPlaces', async (input, context) => {
       const { point, query, radiusMeters } = didiNearbyInput.parse(input);

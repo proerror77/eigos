@@ -9,6 +9,19 @@ import { ridePosition, rideProgress } from '../../ontology/ride-watch.js';
 import { didiOrderEvidence } from '../../ontology/travel.js';
 
 const text = z.string().min(1).max(500);
+const didiErrorHints: Readonly<Record<number, string>> = {
+  [-32001]: 'rate limited (-32001)',
+  [-32002]: 'authentication rejected (-32002)',
+  [-32010]: 'parameter validation failed (-32010)',
+  [-32011]: 'order not found (-32011)',
+  [-32021]: 'estimate expired (-32021)',
+  [-32030]: 'unsupported order type (-32030)',
+  [-32031]: 'unpaid order pending (-32031)',
+  [-32040]: 'order already canceled (-32040)',
+  [-32041]: 'order cannot be canceled in current state (-32041)',
+  [-32050]: 'provider internal error (-32050)',
+  [-32060]: 'payment failed (-32060)',
+};
 const commandSchemas = {
   taxi_create_order: z.strictObject({ product_category: text, estimate_trace_id: text }),
   taxi_query_order: z.strictObject({ order_id: text }),
@@ -165,11 +178,15 @@ export class DidiOperations implements RideOrders {
           if (tools.includes(item.name as Command)) {
             if (found.has(item.name)) throw new Error('Duplicate DiDi command');
             found.add(item.name);
-            const fields = Object.keys(commandSchemas[item.name as Command].shape);
+            const shape = commandSchemas[item.name as Command].shape as Record<string, z.ZodType>;
+            const fields = Object.keys(shape);
+            const requiredLocal = fields.filter(k => !shape[k]!.isOptional());
+            const sentFields = command && command.tool === item.name ? Object.keys(command.args) : [];
             if (
               item.inputSchema.type !== 'object' ||
               (item.inputSchema.required ?? []).some((k) => !fields.includes(k)) ||
-              fields.some((k) => (item.inputSchema.properties?.[k] as { type?: string })?.type !== 'string')
+              [...new Set([...requiredLocal, ...sentFields])].some((k) => (item.inputSchema.properties?.[k] as { type?: string })?.type !== 'string') ||
+              fields.some((k) => item.inputSchema.properties?.[k] !== undefined && (item.inputSchema.properties?.[k] as { type?: string })?.type !== 'string')
             )
               throw new Error('DiDi command schema changed');
           }
@@ -183,8 +200,10 @@ export class DidiOperations implements RideOrders {
       if (JSON.stringify(raw).includes(secret)) throw new Error('Credential echo blocked');
       if (raw.isError) throw new Error('DiDi rejected the operation');
       return raw;
-    } catch {
-      throw new Error(`DiDi ${command?.tool ?? 'tool discovery'} request failed; inspect the original operation before retrying`);
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'number' ? error.code : undefined;
+      const hint = code !== undefined ? didiErrorHints[code] : undefined;
+      throw new Error(`DiDi ${command?.tool ?? 'tool discovery'} request failed${hint ? ` (${hint})` : ''}; inspect the original operation before retrying`);
     } finally {
       await client.close().catch(() => {});
       await transport.close().catch(() => {});

@@ -14,9 +14,9 @@ export type DidiBinding = z.infer<typeof didiBindingSchema>;
 const coordinate = (limit: number) => z.string().regex(/^-?\d+(?:\.\d+)?$/).refine(v => Number.isFinite(Number(v)) && Math.abs(Number(v)) <= limit);
 const pointPair = z.string().regex(/^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/);
 const route = z.strictObject({ origin: pointPair, destination: pointPair });
-const routeWithGeometry = route.extend({ need_geo: z.literal(false).default(false) });
+const routeWithGeometry = route.extend({ need_geo: z.literal(false).optional() });
 export const didiToolInputs = {
-  maps_textsearch: z.strictObject({ keywords: text, city: text }),
+  maps_textsearch: z.strictObject({ keywords: text, city: text, location: pointPair.optional() }),
   maps_place_around: z.strictObject({
     keywords: text,
     location: pointPair,

@@ -6,6 +6,7 @@ import {
   driveInput,
   cancelRideInput,
   didiOrderRef,
+  refreshDidiRideOrderStatusFunction,
   rideCancellationReceipt,
   tripInput,
   tripRef,
@@ -461,6 +462,53 @@ export function travelFunctions(
     const { order, source } = await readRideOrder(context, await context.objects.read(ref));
     return context.edit(ref, async graph => {
       await projectOrder(graph, ref, order, source.bindingId);
+    });
+  });
+  handlers.set(refreshDidiRideOrderStatusFunction, async (raw, context) => {
+    const { order: ref } = didiOrderRef.parse(raw);
+    if (!context.edit || context.objects.model.scenario)
+      throw new Conflict('Refresh the original DiDi order through a live Action');
+    if (ref.type !== 'DidiRideOrder') throw new Conflict('Use the original DiDi order');
+    const existing = await context.objects.read(ref);
+    const { orderId, bindingId } = existing.properties;
+    if (typeof orderId !== 'string' || !orderId || typeof bindingId !== 'string' || !bindingId)
+      throw new Conflict('Original DiDi order identity is unavailable');
+    const authorityId = await originalDidiOrderAuthority(context.objects, existing);
+    const source = await resolve(context.principal.owner, { bindingId, orderId, readOnly: true });
+    await source.assertCurrent();
+    if (!source.orders || source.bindingId !== bindingId || authorityId !== (source.authorityId ?? digest(bindingId)))
+      throw new Conflict('Original ride source authority is unavailable');
+    const queried = rideOrderSchema.parse(await source.orders.query(orderId, context.signal));
+    await source.assertCurrent();
+    if (
+      queried.orderId !== orderId ||
+      !queried.independentRead ||
+      queried.state !== 'reported' ||
+      (source.orders.environment === 'production' && queried.evidence !== 'live')
+    )
+      throw new Conflict('Independent original-order readback is required');
+    return context.edit(ref, async graph => {
+      const current = await graph.read(ref);
+      const currentAuthority = await originalDidiOrderAuthority(graph, current);
+      if (
+        current.properties.orderId !== orderId ||
+        current.properties.bindingId !== bindingId ||
+        currentAuthority !== authorityId
+      )
+        throw new Conflict('Original ride authority changed');
+      if (ms(current.properties.observedAt) <= ms(queried.observedAt)) {
+        await graph.ingestBatch([{
+          ref,
+          properties: {
+            id: ref.id,
+            name: current.properties.name,
+            ...queried,
+            bindingId,
+            ...(current.properties.sourceAuthority ? { sourceAuthority: current.properties.sourceAuthority } : {}),
+            ...(current.properties.cancellationReceipt ? { cancellationReceipt: current.properties.cancellationReceipt } : {}),
+          },
+        }], 'DidiRideOrders', queried.observedAt);
+      }
     });
   });
   handlers.set('reviewTripHotelDependency', async (raw, context) => {
