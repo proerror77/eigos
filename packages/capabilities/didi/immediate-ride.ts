@@ -22,7 +22,7 @@ import type { Sources } from '../../runtime/sources.js';
 import type { DidiSource, SourceResolver, SourceResult } from './functions.js';
 import { prepareRideInquiry } from './inquiry.js';
 import { rideOrderSchema, type RideOrder } from './operations.js';
-import { authorizeDidiPA, didiPAConnection } from './pa-read.js';
+import { authorizeDidiPA, didiPAConnection, didiPAToken, type DidiPASourceResolver } from './pa-read.js';
 import { completeDidiPAOrder, didiPAOrderInput, didiPAOrderInstruction, didiPAOrderTools, reconcileDidiPAOrder, savedDidiPAOrder, type DidiPAOrderInput } from './pa-order.js';
 
 const offerLifetime = 300_000;
@@ -172,7 +172,7 @@ export function immediateDidiRideFunctions(
       const receipt = await operations.run<DispatchReceipt>(task.owner, key, ride, async client => {
         await context.assertDispatch!(client);
         await guard(new Objects(db, context.objects.model, context.objects.access, client));
-        if (context.objects.model.actions.has(reconcileImmediateRideAction)) {
+        if (!task.input.memberAccess && context.objects.model.actions.has(reconcileImmediateRideAction)) {
           let allowed = true;
           try { context.objects.access.action(context.objects.model, reconcileImmediateRideAction); }
           catch (error) { if (!(error instanceof PermissionDenied)) throw error; allowed = false; }
@@ -207,15 +207,29 @@ export function immediateDidiRideFunctions(
       })) return context.edit!(ride, async () => {});
       if (task.input.memberAccess) {
         context.objects.access.source(context.objects.model, 'Didi');
-        if (!(await resolve(task.owner)).paOrdersEnabled)
+        if ((resolve as DidiPASourceResolver).paOrdersEnabled === false)
           throw new Conflict('DiDi PA ordering is unavailable for this account');
         const pending = await savedDidiPAOrder(db, task.owner, task.id);
         if (pending) return finishPA(context, ride, pending);
-        const connected = await authorizeDidiPA(tasks, task, 'order', 'immediate-ride', didiPAOrderTools);
-        if (connected.status === 'declined') return save(context, ride, {
+        let receipt;
+        try {
+          receipt = await operations.recover<DispatchReceipt>(task.owner, immediateOperation(task.id), ride, context.objects);
+        } catch (error) {
+          if (!(error instanceof UnknownExternalOperation)) throw error;
+          return save(context, ride, { state: 'unknown', pickup: null, destination: null,
+            selectedFare: null, updatedEstimateMinor: null, sourceAuthority: null });
+        }
+        const auth = await authorizeDidiPA(tasks, task, 'order', 'immediate-ride', didiPAOrderTools);
+        if (auth.status === 'declined') return save(context, ride, {
           state: 'declined', pickup: null, destination: null, selectedFare: null, updatedEstimateMinor: null, sourceAuthority: null,
         });
-        return didiPAConnection.run(connected.connectionRef, () => resolved(input, context));
+        return didiPAToken.run(auth.token, async () => {
+          const source = await resolve(task.owner);
+          if (!source.paOrdersEnabled || !source.orders)
+            throw new Conflict('DiDi PA ordering is unavailable for this account');
+          if (receipt) return recordOrder(context, ride, dispatchReceipt.parse(receipt), source);
+          return resolved(input, context);
+        });
       }
       let receipt;
       try {
@@ -246,7 +260,7 @@ export function immediateDidiRideFunctions(
         return context.edit!(ride, async graph => { if (mayRetry) await pending(graph); });
       };
       if (booking && booking.state !== 'submitted' && booking.state !== 'unknown') return unchanged();
-      if (context.principal.memberAccess) {
+      if (context.principal.memberAccess && await savedDidiPAOrder(db, context.principal.owner, taskId)) {
         const recovered = await reconcileDidiPAOrder(db, context, taskId, immediateOperation(taskId));
         if (!recovered) return unchanged();
         const { input: terms, value, state, bindingId, requestId } = recovered;

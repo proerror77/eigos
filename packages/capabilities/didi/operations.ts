@@ -66,18 +66,20 @@ export class DidiOperations implements RideOrders {
     private readonly fetcher: typeof fetch = fetch,
     private readonly sandboxOrderId?: string,
     private readonly cancellationsEnabled = enabled,
+    private readonly readCredential?: () => Promise<string>,
   ) {
     this.environment = binding.environment;
     if (sandboxOrderId !== undefined && (this.environment !== 'mock' || enabled || cancellationsEnabled))
       throw new Error('A sandbox watch must use a read-only sandbox connection');
   }
+  private key() { return this.readCredential ? this.readCredential() : readDidiCredential(this.binding); }
   async assertAvailable() {
     if (!this.enabled) throw new Error('DIDI_ORDER_EXECUTION_DISABLED');
-    await readDidiCredential(this.binding);
+    await this.key();
   }
   async assertCancellationAvailable() {
     if (!this.cancellationsEnabled) throw new Error('DIDI_ORDER_CANCELLATION_DISABLED');
-    await readDidiCredential(this.binding);
+    await this.key();
   }
   private async call(
     tool: Command,
@@ -99,7 +101,7 @@ export class DidiOperations implements RideOrders {
   }
   private async request(tools: readonly Command[], signal: AbortSignal,
     command?: { tool: Command; args: Record<string, unknown>; beforeDispatch?: () => Promise<void> }) {
-    const secret = await readDidiCredential(this.binding),
+    const secret = await this.key(),
       url = new URL(didiEndpoint(this.binding.environment));
     url.searchParams.set('key', secret);
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
@@ -124,7 +126,7 @@ export class DidiOperations implements RideOrders {
           if (!command || ++calls !== 1 || rpc.params?.name !== command.tool || digest(rpc.params.arguments) !== digest(command.args))
             throw new Error('DiDi command changed');
           await command.beforeDispatch?.();
-          await readDidiCredential(this.binding);
+          await this.key();
         }
       } else if (!['GET', 'DELETE'].includes(init.method ?? 'GET')) throw new Error('Unexpected method');
       const response = await this.fetcher(target, { ...init, redirect: 'error', signal: bounded });

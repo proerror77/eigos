@@ -13,7 +13,9 @@ export class DidiReadError extends SourceReadFailure {
   constructor(readonly code: string) {
     super(code === 'RATE_LIMITED'
       ? 'DiDi read quota is exhausted (RATE_LIMITED); wait for the provider window to reset before a new read. No business operation was sent.'
-      : `DiDi read failed (${code}); check the private connection or choose a new read. No business operation was sent.`, {
+      : code === 'AUTH_REJECTED'
+        ? 'DiDi rejected the MCP token (AUTH_REJECTED); check or regenerate the DiDi MCP key and try again. No business operation was sent.'
+        : `DiDi read failed (${code}); check the private connection or choose a new read. No business operation was sent.`, {
       unavailable: ['RATE_LIMITED', 'SOURCE_UNAVAILABLE', 'PRIVATE_CREDENTIAL_UNAVAILABLE', 'ABORTED'].includes(code),
     });
   }
@@ -27,16 +29,22 @@ export interface DidiConnector {
   invoke(context: DidiCallContext, tool: DidiTool, input: Record<string, unknown>, signal: AbortSignal, beforeCall?: (phase?: 'prepare'|'dispatch') => void | Promise<void>): Promise<DidiReadResult>;
 }
 
+export const didiTokenPattern = /^[A-Za-z0-9._~+/=-]{8,1024}$/;
+
+export function validateDidiCredential(raw: string, expectedSha256: string): string {
+  const key = raw.trim();
+  if (!didiTokenPattern.test(key)) throw new DidiReadError('PRIVATE_CREDENTIAL_UNAVAILABLE');
+  if (createHash('sha256').update(key).digest('hex') !== expectedSha256) throw new DidiReadError('PRIVATE_CREDENTIAL_UNAVAILABLE');
+  return key;
+}
+
 export async function readDidiCredential(binding: DidiBinding): Promise<string> {
     let file;
     try {
       file = await open(binding.keyFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const s = await file.stat();
       if (!s.isFile() || s.nlink !== 1 || s.size > 2048 || s.mode & 0o077 || process.getuid && s.uid !== process.getuid()) throw new Error();
-      const key = (await file.readFile('utf8')).trim();
-      if (!/^[A-Za-z0-9._~-]{8,1024}$/.test(key)) throw new Error();
-      if (createHash('sha256').update(key).digest('hex') !== binding.keySha256) throw new Error();
-      return key;
+      return validateDidiCredential(await file.readFile('utf8'), binding.keySha256);
     } catch { throw new DidiReadError('PRIVATE_CREDENTIAL_UNAVAILABLE'); }
     finally { await file?.close(); }
   }
@@ -48,12 +56,17 @@ export class DidiMcpConnector implements DidiConnector {
   readonly binding: DidiBinding;
   private directoryCache?: { expiresAt: number; tools: DidiDirectory };
   private directoryReads = new Map<string, Promise<DidiDirectory>>();
-  constructor(binding: DidiBinding, private fetcher: typeof fetch = fetch, fixture = false) {
+  constructor(
+    binding: DidiBinding,
+    private fetcher: typeof fetch = fetch,
+    fixture = false,
+    private readonly readCredential?: () => Promise<string>,
+  ) {
     this.binding = didiBindingSchema.parse(binding);
-    if (!isAbsolute(binding.keyFile) || binding.auditDirectory && !isAbsolute(binding.auditDirectory)) throw new DidiReadError('PRIVATE_ABSOLUTE_PATH_REQUIRED');
+    if (!readCredential && !isAbsolute(binding.keyFile) || binding.auditDirectory && !isAbsolute(binding.auditDirectory)) throw new DidiReadError('PRIVATE_ABSOLUTE_PATH_REQUIRED');
     this.evidenceKind = fixture ? 'fixture' : binding.environment === 'mock' ? 'provider_mock' : 'live_readonly';
   }
-  private key() { return readDidiCredential(this.binding); }
+  private key() { return this.readCredential ? this.readCredential() : readDidiCredential(this.binding); }
   async verifyCredential(): Promise<void> { await this.key(); }
   private async session<T>(signal: AbortSignal, run: (client: Client, secret: string) => Promise<T>, beforeCall?: (phase?: 'prepare'|'dispatch') => void | Promise<void>): Promise<T> {
     const allowed = didiToolInputs;
