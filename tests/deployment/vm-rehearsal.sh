@@ -8,6 +8,7 @@ candidate=$(sha256sum "$archive" | cut -d' ' -f1)
 cd "$(dirname "$archive")"
 sha256sum --check "$(basename "$archive").sha256"
 cd "$GITHUB_WORKSPACE"
+node scripts/materialize-apollo.mjs dist/apollo
 work=$(mktemp -d)
 units=(eigos@gateway eigos@worker eigos@indexer)
 on_failure() { sudo journalctl --no-pager -n 35 -u eigos@gateway -u eigos@worker -u eigos@indexer >&2; }
@@ -22,7 +23,7 @@ baseline=$(sha256sum "$work/baseline.tgz" | cut -d' ' -f1)
 [[ $candidate != "$baseline" ]]
 sudo useradd --system --user-group --no-create-home eigos
 sudo install -d -m 0700 /etc/eigos /var/lib/vm-rehearsal-backup
-sudo install dist/engine/deployment/eigos-rollout /usr/local/sbin/eigos-rollout
+sudo install dist/apollo/adapters/vm/mdn-rollout /usr/local/sbin/eigos-rollout
 sudo install -m 0644 dist/vm/eigos@.service /etc/systemd/system/eigos@.service
 if [[ $(realpath /usr/bin/node 2>/dev/null || true) != "$(realpath "$(command -v node)")" ]]; then
   sudo ln -sfn "$(command -v node)" /usr/bin/node
@@ -105,11 +106,26 @@ fi
 ADAPTER
 chmod +x "$work/adapter"
 export VM_REHEARSAL_LOSE_REPLY="$work/lost-reply"
-jq -n --arg db "$work/controller.sqlite" --arg adapter "$work/adapter" \
-  '{solution:"eigos",database:$db,adapter:$adapter,targets:{dev:"rehearsal",staging:"unused-stage",production:"unused-prod"}}' >"$work/config.json"
-controller() { node dist/engine/deployment/deploy.mjs "$1" "$work/config.json" "${@:2}"; }
+fleet_db="$work/fleet.sqlite"
+openssl genpkey -algorithm ED25519 -out "$work/spoke.priv.pem" >/dev/null 2>&1
+openssl pkey -in "$work/spoke.priv.pem" -pubout -out "$work/spoke.pub.pem" >/dev/null 2>&1
+chmod 0600 "$work/spoke.priv.pem"
+solution_version=$(jq -er .solutionVersion dist/vm/release.json)
+foundry_version=$(jq -er .foundry.version dist/vm/release.json)
+apollo_version=$(jq -er .version vendor/mdn-apollo/manifest.json)
+fleet() { node dist/apollo/fleet.mjs "$1" "$fleet_db" "${@:2}"; }
+fleet register-release --solution=eigos --version="$solution_version" --digest="$baseline" --channel=dev --foundry-version="$foundry_version" >/dev/null
+fleet register-release --solution=eigos --version="$solution_version" --digest="$candidate" --channel=dev --foundry-version="$foundry_version" --release-manifest=dist/vm/release.json >/dev/null
+fleet register-installation --installation-id=rehearsal --customer=ci-rehearsal --stage=dev --channel=dev --solution=eigos --desired-version="$solution_version" --desired-digest="$candidate" --public-key="$work/spoke.pub.pem" >/dev/null
+jq -n --arg db "$work/controller.sqlite" --arg adapter "$work/adapter" --arg fleet "$fleet_db" \
+  '{solution:"eigos",database:$db,adapter:$adapter,targets:{dev:"rehearsal",staging:"unused-stage",production:"unused-prod"},fleet:{database:$fleet,installations:{dev:"rehearsal"}}}' >"$work/config.json"
+controller() { node dist/apollo/deploy.mjs "$1" "$work/config.json" "${@:2}"; }
 plan() { controller plan dev "$1" "$2" | jq -er .id; }
 must_fail() { if "$@"; then echo "Unexpected success: $1 $2" >&2; exit 1; fi; }
+# Verify Apollo D2 recall gate blocks planning until cleared.
+fleet recall-release --digest="$candidate" --reason=rehearsal_recall_gate_check >/dev/null
+must_fail controller plan dev "$archive" "$candidate"
+fleet clear-recall --digest="$candidate" >/dev/null
 old=$(plan "$work/baseline.tgz" "$baseline")
 controller apply "$old" >"$work/old.json"
 task=$(node tests/deployment/vm-pa.mjs seed "$work/pa.json")
@@ -147,13 +163,23 @@ diff -u "$work/candidate.json" "$work/live.json"
 [[ $(node tests/deployment/vm-pa.mjs read "$work/pa.json") == "$task" ]]
 controller events "$failed" | jq -e 'map(.state)==["planned","applying","uncertain","verifying","recovered"]'
 controller events "$retry" | jq -e 'map(.state)==["planned","applying","uncertain","verifying","verified"]'
+# Emit a signed mdn-fleet-report-v1 snapshot and confirm Hub Fleet Registry verifies in_sync.
+candidate_release=$(jq -er .installation.release "$work/candidate.json")
+candidate_projection=$(jq -er .installation.projection "$work/candidate.json")
+node dist/apollo/fleet-report.mjs \
+  --installation-id=rehearsal --customer=ci-rehearsal --stage=dev \
+  --solution=eigos --solution-version="$solution_version" --archive-digest="$candidate" \
+  --foundry-version="$foundry_version" --ontology-release="$candidate_release" \
+  --projection-fingerprint="$candidate_projection" --health-status=healthy \
+  --sign-key="$work/spoke.priv.pem" >"$work/fleet-report.json"
+fleet ingest-report --report="$work/fleet-report.json" | jq -e '.status.drift=="in_sync" and .status.signatureVerified==true' >/dev/null
 jq -en --slurpfile a "$work/old.json" --slurpfile b "$work/candidate.json" \
-  --arg digest "$candidate" --arg source "$(git rev-parse HEAD)" --arg task "$task" \
+  --arg digest "$candidate" --arg source "$(git rev-parse HEAD)" --arg task "$task" --arg apollo "$apollo_version" \
   --argjson recoverySeconds "$restore_seconds" --argjson upgradeSeconds "$((SECONDS - start))" '
   $a[0].installation as $old | $b[0].installation as $new |
   select($b[0].digest==$digest and $old.storage==$new.storage and $old.instance==$new.instance
     and $old.release!=$new.release and $new.source==$source) |
   {source:$source,archiveSha256:$digest,baselineSha256:$a[0].digest,baselineRelease:$old.release,
    candidateRelease:$new.release,originalTask:$task,recoverySeconds:$recoverySeconds,
-   upgradeSeconds:$upgradeSeconds,restored:true,reconciled:true}' >"$RUNNER_TEMP/vm-rehearsal.json"
+   upgradeSeconds:$upgradeSeconds,restored:true,reconciled:true,apolloVersion:$apollo,apolloRehearsed:true}' >"$RUNNER_TEMP/vm-rehearsal.json"
 cat "$RUNNER_TEMP/vm-rehearsal.json"

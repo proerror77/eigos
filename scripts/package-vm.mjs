@@ -69,16 +69,29 @@ for (const [name, variable] of [
   }
 }
 if (Object.keys(native).length === 1) throw new Error('Supply both native binaries for the native VM profile');
+const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
 const release = {
   format: 'eigos-vm-v1',
+  solutionId: 'eigos',
   solutionVersion: runtimePackage.version,
-  foundry: JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8')),
+  foundry: foundryManifest,
   source: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
   platform: process.platform + '-' + process.arch,
   native: Object.keys(native).length ? native : null,
   engine: treeDigest(await inventory(core)),
   solution: treeDigest(await inventory(solution)),
   ontology: { id: model.document.id, version: model.document.version, digest: model.digest },
+  compatibility: {
+    foundry: `>=${foundryManifest.version} <1.0.0`,
+    node: runtimePackage.engines?.node ?? '>=22.13.0',
+    postgres: '>=17.0.0',
+    apollo: '>=0.1.0 <1.0.0',
+  },
+  migration: {
+    mode: 'maintenance',
+    reversible: false,
+    minFromVersion: '0.1.0',
+  },
 };
 await writeFile(join(root, 'release.json'), JSON.stringify(release, null, 2) + '\n');
 await cp('deploy/vm/install.mjs', join(root, 'install.mjs'));
