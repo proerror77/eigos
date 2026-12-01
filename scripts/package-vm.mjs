@@ -70,6 +70,10 @@ for (const [name, variable] of [
 }
 if (Object.keys(native).length === 1) throw new Error('Supply both native binaries for the native VM profile');
 const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
+const migrationMode = process.env.EIGOS_MIGRATION_MODE ?? 'online';
+if (migrationMode !== 'online' && migrationMode !== 'maintenance') {
+  throw new Error(`Invalid EIGOS_MIGRATION_MODE: ${migrationMode} (expected 'online' or 'maintenance')`);
+}
 const release = {
   format: 'eigos-vm-v1',
   solutionId: 'eigos',
@@ -85,10 +89,10 @@ const release = {
     foundry: `>=${foundryManifest.version} <1.0.0`,
     node: runtimePackage.engines?.node ?? '>=22.13.0',
     postgres: '>=17.0.0',
-    apollo: '>=0.1.0 <1.0.0',
+    apollo: '>=0.6.0 <1.0.0',
   },
   migration: {
-    mode: 'maintenance',
+    mode: migrationMode,
     reversible: false,
     minFromVersion: '0.1.0',
   },

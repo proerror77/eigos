@@ -1,5 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -7,8 +9,10 @@ import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { Access } from '../packages/runtime/access.js';
+import { componentWorld, initializeFunctionArtifacts } from '../packages/runtime/component-functions.js';
 import { openInstallation, checkInstallation } from '../packages/runtime/open-installation.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { solutionOverlaySchema } from '../packages/runtime/solution-packages.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import pg from 'pg';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
@@ -21,8 +25,8 @@ import { startWorker } from './worker/start.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const command = process.argv[2];
-if (!command || !['install', 'upgrade', 'verify', 'gateway', 'worker', 'indexer'].includes(command))
-  throw new Error('Choose install, upgrade, verify, gateway, worker or indexer');
+if (!command || !['install', 'upgrade', 'apply-overlay', 'apply-function', 'verify', 'gateway', 'worker', 'indexer'].includes(command))
+  throw new Error('Choose install, upgrade, apply-overlay, apply-function, verify, gateway, worker or indexer');
 const instance = z.uuid().parse(process.env.EIGOS_INSTALLATION_ID);
 const roleName = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 const runtimeRole = roleName.parse(process.env.EIGOS_RUNTIME_ROLE);
@@ -83,7 +87,8 @@ if (
 
 const { db, metadata } = openInstallation(installation);
 const installing = command === 'install' || command === 'upgrade';
-const lock = installing ? await db.pool.connect() : undefined;
+const hotApplying = command === 'apply-overlay' || command === 'apply-function';
+const lock = installing || hotApplying ? await db.pool.connect() : undefined;
 try {
   if (lock) await lock.query('SELECT pg_advisory_lock(hashtextextended($1,0))', [db.lockKey('vm-install')]);
   const prior = await readFile(receipt, 'utf8')
@@ -109,7 +114,110 @@ try {
     )
       throw new Error('Database does not match the installation receipt');
   }
-  if (installing) {
+  if (hotApplying) {
+    if (!prior) throw new Error('Install the base solution before applying hot packages');
+    const bundlePath = process.argv[3];
+    if (!bundlePath || !isAbsolute(bundlePath)) {
+      throw new Error(`${command} requires an absolute path to the verified small-package tarball`);
+    }
+    const bundleBytes = await readFile(bundlePath);
+    const archiveDigest = createHash('sha256').update(bundleBytes).digest('hex');
+    const stageDir = await mkdtemp(join(tmpdir(), 'eigos-hot-pkg-'));
+    try {
+      execFileSync('tar', ['-xzf', bundlePath, '-C', stageDir, '--no-same-owner']);
+      const manifest = JSON.parse(await readFile(join(stageDir, 'manifest.json'), 'utf8'));
+      const expectedKind = command === 'apply-overlay' ? 'overlay' : 'function';
+      const expectedFormat = command === 'apply-overlay' ? 'eigos-overlay-v1' : 'eigos-function-v1';
+      if (manifest.format !== expectedFormat || manifest.kind !== expectedKind) {
+        throw new Error(`Invalid hot-package manifest: expected ${expectedFormat} (${expectedKind})`);
+      }
+      await db.query(
+        `CREATE TABLE IF NOT EXISTS ${db.schema}.vm_hot_packages (
+           archive_digest text PRIMARY KEY,
+           kind text NOT NULL,
+           product text NOT NULL,
+           version text NOT NULL,
+           manifest jsonb NOT NULL,
+           applied_at timestamptz NOT NULL DEFAULT now()
+         )`,
+      );
+      const nextComponents: Record<string, unknown> = { ...(prior.components ?? {}) };
+      const updatedReceipt: Record<string, unknown> = { ...prior };
+      if (command === 'apply-overlay') {
+        const rawOverlayBytes = await readFile(join(stageDir, 'overlay.json'));
+        const overlaySha = createHash('sha256').update(rawOverlayBytes).digest('hex');
+        if (overlaySha !== manifest.overlayFileSha256) {
+          throw new Error('Overlay payload SHA-256 mismatch');
+        }
+        const validatedOverlay = solutionOverlaySchema.parse(JSON.parse(rawOverlayBytes.toString('utf8')));
+        const configDigest = digest(validatedOverlay);
+        if (configDigest !== manifest.overlayConfigDigest) {
+          throw new Error('Overlay config digest mismatch');
+        }
+        await db.query(
+          `INSERT INTO ${db.schema}.vm_hot_packages (archive_digest, kind, product, version, manifest)
+           VALUES ($1, 'overlay', $2, $3, $4::jsonb)
+           ON CONFLICT (archive_digest) DO UPDATE SET applied_at = now()`,
+          [archiveDigest, manifest.product, manifest.version, JSON.stringify({ ...manifest, overlay: validatedOverlay })],
+        );
+        updatedReceipt.overlayDigest = archiveDigest;
+        updatedReceipt.overlayConfigDigest = configDigest;
+        nextComponents[manifest.product] = {
+          version: manifest.version,
+          archiveDigest,
+          overlayConfigDigest: configDigest,
+          kind: 'overlay',
+        };
+      } else {
+        if (manifest.world !== componentWorld) {
+          throw new Error(`Unsupported WASM component world: ${manifest.world} (expected ${componentWorld})`);
+        }
+        const wasmBytes = await readFile(join(stageDir, 'component.wasm'));
+        if (wasmBytes.length < 8 || wasmBytes[0] !== 0x00 || wasmBytes[1] !== 0x61 || wasmBytes[2] !== 0x73 || wasmBytes[3] !== 0x6d) {
+          throw new Error('Invalid WebAssembly component magic bytes');
+        }
+        const wasmSha = createHash('sha256').update(wasmBytes).digest('hex');
+        if (wasmSha !== manifest.wasmSha256) {
+          throw new Error('WASM component SHA-256 mismatch');
+        }
+        if (native && process.env.EIGOS_FUNCTION_HOST_BIN) {
+          const host = await FunctionHostClient.start(process.env.EIGOS_FUNCTION_HOST_BIN);
+          try {
+            await host.upload(new Uint8Array(wasmBytes));
+          } finally {
+            await host.stop();
+          }
+        }
+        await initializeFunctionArtifacts(db);
+        const uploadedBy = process.env.EIGOS_PUBLISHER_SUBJECT ?? 'apollo-hot-deploy';
+        await db.query(
+          `INSERT INTO ${db.schema}.function_artifacts (sha256, bytes, size, world, uploaded_by)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (sha256) DO NOTHING`,
+          [wasmSha, wasmBytes, wasmBytes.length, componentWorld, uploadedBy],
+        );
+        await db.query(
+          `INSERT INTO ${db.schema}.vm_hot_packages (archive_digest, kind, product, version, manifest)
+           VALUES ($1, 'function', $2, $3, $4::jsonb)
+           ON CONFLICT (archive_digest) DO UPDATE SET applied_at = now()`,
+          [archiveDigest, manifest.product, manifest.version, JSON.stringify(manifest)],
+        );
+        nextComponents[manifest.product] = {
+          version: manifest.version,
+          archiveDigest,
+          wasmSha256: wasmSha,
+          kind: 'function',
+        };
+      }
+      updatedReceipt.components = nextComponents;
+      const temp = receipt + '.' + randomUUID();
+      await writeFile(temp, JSON.stringify(updatedReceipt) + '\n', { mode: 0o600 });
+      await rename(temp, receipt);
+      console.log(JSON.stringify(updatedReceipt));
+    } finally {
+      await rm(stageDir, { recursive: true, force: true });
+    }
+  } else if (installing) {
     const marker = (await db.query('SELECT to_regclass($1) AS id', [db.schema + '.vm_installation'])).rows[0]!.id;
     if (
       marker &&
@@ -148,8 +256,14 @@ try {
         client,
       );
     });
-    if (command === 'upgrade') { await upgradePublicationStorage(db); await installation.upgradeData?.(db,installation.model); }
-    else await db.initialize();
+    const migrationMode = z
+      .enum(['maintenance', 'online'])
+      .default(release.migration?.mode === 'online' ? 'online' : 'maintenance')
+      .parse(process.env.MDN_MIGRATION_MODE);
+    if (command === 'upgrade') {
+      await upgradePublicationStorage(db, { mode: migrationMode });
+      await installation.upgradeData?.(db, installation.model);
+    } else await db.initialize();
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
     await db.query(
       `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) VALUES($1,$2,'manage_definition') ON CONFLICT DO NOTHING`,
@@ -196,6 +310,10 @@ try {
       projection: active.projection,
       bindings: digest(active.bindings),
       runtime: db.runtimeId,
+      migrationMode: command === 'upgrade' ? migrationMode : 'maintenance',
+      ...(prior?.overlayDigest ? { overlayDigest: prior.overlayDigest } : {}),
+      ...(prior?.overlayConfigDigest ? { overlayConfigDigest: prior.overlayConfigDigest } : {}),
+      ...(prior?.components ? { components: prior.components } : {}),
     };
     // A role can only start after the complete installation has an atomic receipt.
     const temp = receipt + '.' + randomUUID();

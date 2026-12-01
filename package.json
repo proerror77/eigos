@@ -38,6 +38,8 @@
     "embeddings:warm": "node --env-file-if-exists=.env --import tsx scripts/warm-embeddings.ts",
     "package:sdk": "node scripts/package-sdk.mjs",
     "package:vm": "node scripts/package-vm.mjs",
+    "package:overlay": "node scripts/package-overlay.mjs",
+    "package:function": "node scripts/package-function.mjs",
     "materialize:apollo": "node scripts/materialize-apollo.mjs",
     "build:engine": "node scripts/build-engine.mjs"
   },
