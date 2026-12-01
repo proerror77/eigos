@@ -50,7 +50,7 @@ jobs:
         run: |
           [[ "$SIZES" =~ ^[0-9]{1,8}(,[0-9]{1,8}){0,3}$ ]] || { echo 'Sizes are up to four comma-separated object counts' >&2; exit 1; }
           # The reference is not run again at a larger size once it exceeded its limit at a smaller one.
-          node --import tsx scripts/benchmarks/engine-08.ts --sizes="$SIZES" --runs=7 --skip-over-limit --out=engine-08.json
+          node --import tsx scripts/benchmarks/engine-08.ts --sizes="$SIZES" --runs=100 --reference-runs=21 --skip-over-limit --out=engine-08.json
       - name: Compare with the previous night
         env:
           GH_TOKEN: ${{ github.token }}

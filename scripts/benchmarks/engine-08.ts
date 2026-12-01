@@ -12,7 +12,7 @@
 // Usage, from the repository root with the loopback test database that `npm test` uses:
 //   cargo build --release --manifest-path kernel/Cargo.toml
 //   EIGOS_KERNEL_BIN=$PWD/kernel/target/release/eigos-kernel EIGOS_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:5432/postgres \
-//     node --import tsx scripts/benchmarks/engine-08.ts --sizes=100000 --runs=7 --out=engine-08.json
+//     node --import tsx scripts/benchmarks/engine-08.ts --sizes=100000 --runs=100 --reference-runs=21 --out=engine-08.json
 // A reference run that exceeds its 10,000-object complete-evaluation limit is reported as `overLimit`, and with
 // --skip-over-limit it is not attempted again at larger sizes.
 import { execFileSync } from 'node:child_process';
@@ -29,7 +29,9 @@ import { measureScenarioRebase } from './scenario-rebase.js';
 
 const flag = (name: string) => process.argv.find(arg => arg.startsWith(`--${name}=`))?.split('=')[1];
 const sizes = (flag('sizes') ?? '100000').split(',').map(Number);
-const runs = Number(flag('runs') ?? 7), edits = Number(flag('edits') ?? 50), only = flag('cases');
+const runs = Number(flag('runs') ?? 100);
+const referenceRuns = Number(flag('reference-runs') ?? Math.min(runs, 21));
+const edits = Number(flag('edits') ?? 100), only = flag('cases');
 const skipOverLimit = process.argv.includes('--skip-over-limit');
 const binary = process.env.EIGOS_KERNEL_BIN, database = process.env.EIGOS_TEST_DATABASE_URL;
 if (!binary || !database) throw new Error('Set EIGOS_KERNEL_BIN and EIGOS_TEST_DATABASE_URL');
@@ -43,8 +45,24 @@ async function time<T>(run: () => Promise<T>): Promise<Timed<T>> {
 const round = (value: number) => Math.round(value * 10) / 10;
 function percentiles(values: number[]) {
   const sorted = [...values].sort((a, b) => a - b);
-  const at = (q: number) => round(sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)] ?? NaN);
-  return { p50: at(0.5), p95: at(0.95), p99: at(0.99), runs: sorted.length };
+  const quantile = (q: number) => {
+    if (!sorted.length) return NaN;
+    if (sorted.length === 1) return round(sorted[0]!);
+    const pos = q * (sorted.length - 1);
+    const lower = Math.floor(pos), upper = Math.ceil(pos);
+    const weight = pos - lower;
+    return round(sorted[lower]! * (1 - weight) + sorted[upper]! * weight);
+  };
+  const tailResolution = sorted.length >= 100 ? 'p99' : sorted.length >= 20 ? 'p95' : 'small_sample_max';
+  return {
+    min: round(sorted[0] ?? NaN),
+    p50: quantile(0.5),
+    p95: quantile(0.95),
+    p99: quantile(0.99),
+    max: round(sorted[sorted.length - 1] ?? NaN),
+    runs: sorted.length,
+    tailResolution,
+  };
 }
 /** Resident and peak memory of a process in MB: from /proc on Linux, from ps elsewhere (peak unknown). */
 async function memory(pid: number | undefined) {
@@ -190,7 +208,8 @@ for (const n of sizes) {
           }
           const times: number[] = [], engine: number[] = [];
           let statements = 0;
-          for (let i = 0; i < runs; i++) {
+          const targetRuns = path === 'reference' ? referenceRuns : runs;
+          for (let i = 0; i < targetRuns; i++) {
             const before = f.db.queries;
             const result = await time(run);
             statements = f.db.queries - before;

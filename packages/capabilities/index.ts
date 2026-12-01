@@ -79,6 +79,11 @@ import type { Sources } from '../runtime/sources.js';
 import { travelFunctions } from './travel/functions.js';
 import { stripePaymentFunctions } from './payments/functions.js';
 import { configuredStripeSandbox, type StripeSandboxResolver } from './payments/stripe-sandbox.js';
+import {
+  listOperationalCapabilities,
+  listOperationalCapabilitiesSchema,
+  type CapabilityConnectionPaths,
+} from './readiness.js';
 
 type ProviderFetch = {
   amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
@@ -111,6 +116,12 @@ export function configuredCapabilities(db: Database, config: ConnectionConfig & 
     configuredServices(config.EIGOS_SERVICE_CONNECTION_FILE, undefined, marketplaceFetch, config,
       trialUntil ? { eligible, trialUntil } : undefined),
     configuredStripeSandbox(config.EIGOS_STRIPE_SANDBOX_CONNECTION_FILE), {
+      didi: config.EIGOS_DIDI_CONNECTION_FILE,
+      didiWatchSandbox: config.EIGOS_DIDI_WATCH_SANDBOX_CONNECTION_FILE,
+      didiPaReadsEnabled: config.EIGOS_DIDI_PA_READS_ENABLED === 'true',
+      didiPaOrdersEnabled: config.EIGOS_DIDI_PA_ORDERS_ENABLED === 'true',
+      serviceConnections: config.EIGOS_SERVICE_CONNECTION_FILE,
+      stripeSandbox: config.EIGOS_STRIPE_SANDBOX_CONNECTION_FILE,
       partnerRides: config.EIGOS_PARTNER_RIDE_CONNECTION_FILE ?? process.env.EIGOS_PARTNER_RIDE_CONNECTION_FILE,
       fliggyFlight: config.EIGOS_FLIGGY_FLIGHT_CONNECTION_FILE,
       fliggyHotel: config.EIGOS_FLIGGY_HOTEL_CONNECTION_FILE,
@@ -145,7 +156,8 @@ export function createCapabilities(
   extensions: RuntimeExtensions = {},
   services: ServiceResolver = unavailableServices,
   stripe: StripeSandboxResolver = configuredStripeSandbox(),
-  connections: { partnerRides?: string; paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch;
+  connections: { didi?: string; didiWatchSandbox?: string; didiPaReadsEnabled?: boolean; didiPaOrdersEnabled?: boolean; serviceConnections?: string; stripeSandbox?: string;
+    partnerRides?: string; paotui?: string; waimai?: string; localDelivery?: DeliveryConnectionPaths; localDeliveryFetch?: typeof fetch; amap?: string; amapFetch?: typeof fetch;
     amapRide?: string; amapRideFetch?: typeof fetch; betaAmap?: Parameters<typeof configuredAmap>[2]; qweather?: string; qweatherFetch?: typeof fetch; variFlight?: string; variFlightFetch?: typeof fetch;
     fr24?: string; fr24Entrypoint?: string; calendar?: string; calendarFetch?: typeof fetch; travelPA?: string; travelPAFetch?: typeof fetch;
     xiaohongshu?: string; xiaohongshuFetch?: typeof fetch; dianping?: string; dianpingFetch?: typeof fetch; diningWeb?: string; diningMiniProgram?: string;
@@ -228,8 +240,33 @@ export function createCapabilities(
       componentSources: extensions.componentSources, componentModels: extensions.componentModels, scenarioDecisions },
     notifications.committed);
   sources = capabilities.sources;
+  const readinessConnections: CapabilityConnectionPaths = {
+    didi: connections.didi,
+    didiWatchSandbox: connections.didiWatchSandbox,
+    didiPaReadsEnabled: connections.didiPaReadsEnabled,
+    didiPaOrdersEnabled: connections.didiPaOrdersEnabled,
+    partnerRides: connections.partnerRides,
+    amap: connections.amap,
+    amapRide: connections.amapRide,
+    fliggyHotel: connections.fliggyHotel,
+    fliggyFlight: connections.fliggyFlight,
+    tableCheck: connections.tableCheck,
+    diningWeb: connections.diningWeb,
+    diningMiniProgram: connections.diningMiniProgram,
+    localDelivery: connections.localDelivery,
+    serviceConnections: connections.serviceConnections,
+    stripeSandbox: connections.stripeSandbox,
+    calendar: connections.calendar,
+  };
   const registerCapabilityServices: RegisterServices = (register, serviceDb, metadata, actions) => {
     registerServices(register, serviceDb, metadata, actions);
+    register(
+      'list_operational_capabilities',
+      'Read the governed operational capability readiness table (provider, environment, evidence tier, granular query/book/cancel/pay scopes, binding version, last verified timestamp, and reconciliation policy).',
+      listOperationalCapabilitiesSchema,
+      false,
+      (access, input) => listOperationalCapabilities(serviceDb, metadata, readinessConnections, access, input),
+    );
     register(
       'provision_scenario_evaluations',
       'Idempotently provision EIGOS multi-variant Scenario comparison samples and offline evaluation suites.',
