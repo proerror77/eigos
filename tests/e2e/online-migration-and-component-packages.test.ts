@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { listAppliedComponentPackages } from '../../packages/runtime/component-packages.js';
+import { digest } from '../../packages/core/identity.js';
+import { Ontology } from '../../packages/ontology/model.js';
+import { Access } from '../../packages/runtime/access.js';
+import { CandidateBundles } from '../../packages/runtime/candidate-bundles.js';
+import {
+  createOverlayPackageManifest,
+  listAppliedComponentPackages,
+} from '../../packages/runtime/component-packages.js';
 import { Database } from '../../packages/runtime/database.js';
+import { computeImplementationDigest } from '../../packages/runtime/implementation.js';
+import { Metadata } from '../../packages/runtime/metadata.js';
 import { businessDefinition } from '../../packages/solutions/eigos/definition.js';
+import { eigosInstallation } from '../../packages/solutions/eigos/installation.js';
 
 const execFileAsync = promisify(execFile);
 async function runNode(args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
@@ -417,4 +427,164 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
   await db.query(`UPDATE "${schema}".ontology SET release = $1 WHERE id = 'Eigos'`, [afterV2OverlayReceipt.release]);
   const finalVerified = JSON.parse(await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv));
   assert.equal(finalVerified.release, afterV2OverlayReceipt.release);
+
+  // 9a. PR #360 Review Regression: failed `apply-overlay` after `beginVmOperationJournal` must abort `in_progress`
+  //     and never leave a dangling journal that could authorize out-of-band SQL `ontology.release` tampering!
+  const wrongOntologyOverlayDir = join(workDir, 'wrong-ontology-overlay');
+  await execFileAsync('mkdir', ['-p', wrongOntologyOverlayDir]);
+  const wrongManifest = createOverlayPackageManifest({
+    product: 'eigos-overlay-wrong',
+    version: '1.0.0',
+    solutionId: 'eigos',
+    ontology: 'NotEigosOntology',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'wrong',
+      parameters: {},
+      dataConnections: [],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.13.0 <1.0.0', apollo: '>=0.6.2 <1.0.0' },
+  });
+  writeFileSync(join(wrongOntologyOverlayDir, 'manifest.json'), JSON.stringify(wrongManifest) + '\n');
+  await assert.rejects(
+    runNode([join(installDirV2, 'apps/eigos-vm.js'), 'apply-overlay', wrongOntologyOverlayDir], adminEnv),
+    /NotEigosOntology|Ontology/,
+  );
+  const { rows: [journalAfterFail] } = await db.query<{
+    operation_state: string;
+    operation_target_json: unknown;
+  }>(`SELECT operation_state, operation_target_json FROM "${schema}".vm_installation WHERE instance = $1`, [instanceId]);
+  assert.equal(journalAfterFail?.operation_state, 'aborted', 'Failed apply-overlay must abort uncommitted in_progress journal');
+  assert.equal(journalAfterFail?.operation_target_json, null);
+
+  await db.query(`UPDATE "${schema}".ontology SET release = $1 WHERE id = 'Eigos'`, [v2MaintenanceReceipt.release]);
+  await assert.rejects(
+    runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv),
+    /Active publication differs from the installation receipt/,
+    'Out-of-band DB tampering after a failed operation must still fail closed',
+  );
+  await db.query(`UPDATE "${schema}".ontology SET release = $1 WHERE id = 'Eigos'`, [afterV2OverlayReceipt.release]);
+
+  // 9b. PR #360 Review Regression: parameter/connection-only overlay (`unchanged = true`, where `active.release` does NOT change!)
+  //     crashing before `installation.json` rename recovers its updated `overlayDigest` and `components` on `verify`!
+  const paramsOnlyJsonFile = join(workDir, 'acme-params-only.json');
+  writeFileSync(
+    paramsOnlyJsonFile,
+    JSON.stringify({
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'acme-params',
+      parameters: { region: 'cn-shanghai', quota: 500 },
+      dataConnections: [],
+      datasourcePropertyOverrides: {},
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    }),
+  );
+  const paramsOnlyArchive = join(workDir, 'eigos-overlay-params-1.0.0.tar.gz');
+  const paramsOnlyPack = JSON.parse(
+    await runNode([
+      'scripts/package-component.mjs',
+      'overlay',
+      '--product',
+      'eigos-overlay-params',
+      '--version',
+      '1.0.0',
+      '--overlay',
+      paramsOnlyJsonFile,
+      '--out',
+      paramsOnlyArchive,
+    ]),
+  );
+  const afterParamsOnlyReceipt = JSON.parse(
+    await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'apply-overlay', paramsOnlyArchive], adminEnv),
+  );
+  assert.equal(
+    afterParamsOnlyReceipt.release,
+    afterV2OverlayReceipt.release,
+    'Parameter-only overlay must keep active.release unchanged',
+  );
+  assert.equal(afterParamsOnlyReceipt.overlayDigest, paramsOnlyPack.archiveDigest);
+  assert.equal(afterParamsOnlyReceipt.components['eigos-overlay-params'].version, '1.0.0');
+
+  // Simulate SIGKILL before local installation.json rename (on-disk receipt still has `afterV2OverlayReceipt` with identical release!)
+  writeFileSync(receiptFilePath, JSON.stringify(afterV2OverlayReceipt) + '\n', { mode: 0o600 });
+  const healedUnchangedVerify = JSON.parse(await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv));
+  assert.equal(healedUnchangedVerify.overlayDigest, paramsOnlyPack.archiveDigest);
+  assert.equal(healedUnchangedVerify.components['eigos-overlay-params'].version, '1.0.0');
+
+  // 9c. PR #360 Review Regression: `upgrade --expected-bundle-digest <digest>` activates the pre-evaluated prepared
+  //     CandidateBundle release directly instead of failing with a mismatched release ID!
+  const v3Doc = structuredClone(additiveDoc);
+  v3Doc.version = `${businessDefinition.version}-v3-gated`;
+  v3Doc.objectTypes[0]!.properties.optionalBundleGatedField = {
+    description: 'Pre-evaluated candidate bundle field for --expected-bundle-digest upgrade',
+    schema: { type: 'string' },
+    required: false,
+  };
+  const v3OntologyPath = join(workDir, 'v3-ontology.json');
+  writeFileSync(v3OntologyPath, JSON.stringify(v3Doc) + '\n');
+  const vmPkgV3 = join(workDir, 'vm-pkg-v3');
+  const vmMetaV3 = JSON.parse(
+    await runNode(['scripts/package-vm.mjs', vmPkgV3, v3OntologyPath], {
+      ...process.env,
+      EIGOS_KERNEL_BIN: mockKernelBin,
+      EIGOS_FUNCTION_HOST_BIN: mockFnHostBin,
+    }),
+  );
+  const installDirV3 = join(workDir, 'installed-v3');
+  await runNode([join(vmPkgV3, 'install.mjs'), installDirV3]);
+  await execFileAsync('ln', ['-s', join(process.cwd(), 'node_modules'), join(installDirV3, 'node_modules')]);
+
+  const implJsonPath = join(installDirV3, 'implementation.json');
+  const v3ImplDigest = existsSync(implJsonPath)
+    ? JSON.parse(readFileSync(implJsonPath, 'utf8')).digest
+    : computeImplementationDigest(installDirV3);
+  const v3RuntimeId = digest([v3ImplDigest, vmMetaV3.engine, vmMetaV3.solution]);
+  const v3PrepDb = new Database(baseDbUrl, schema, v3RuntimeId);
+  try {
+    const v3Inst = await eigosInstallation();
+    v3Inst.model = new Ontology(v3Doc);
+    v3Inst.driver = () => ({
+      model: 'actions-only',
+      async run() {
+        throw new Error('Configure the installation model for natural-language tasks');
+      },
+    });
+    const v3Meta = new Metadata(v3PrepDb, 'Eigos');
+    const pubAccess = await Access.load(v3PrepDb, {
+      owner: 'deployment',
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+    });
+    const preparedV3 = await v3Meta.prepare(v3Doc, v3Inst.assemble(v3PrepDb), pubAccess);
+    const bundles = new CandidateBundles(v3PrepDb);
+    await bundles.setPolicy(pubAccess, preparedV3, {
+      requiredPolicies: [{ policy: 'vm-release-gate', evaluatorKind: 'static_check' }],
+    });
+    const createdBundle = await bundles.create(pubAccess, preparedV3, {
+      name: 'v3-vm-release-bundle',
+      ontologyRelease: preparedV3.release,
+    });
+    await bundles.recordEvaluation(pubAccess, preparedV3, {
+      bundleDigest: createdBundle.bundleDigest,
+      policy: 'vm-release-gate',
+      evaluatorKind: 'static_check',
+      passed: true,
+      checks: [{ name: 'schema-and-contracts', passed: true }],
+    });
+
+    const v3UpgradedReceipt = JSON.parse(
+      await runNode(
+        [join(installDirV3, 'apps/eigos-vm.js'), 'upgrade', '--expected-bundle-digest', createdBundle.bundleDigest],
+        { ...adminEnv, MDN_MIGRATION_MODE: 'maintenance' },
+      ),
+    );
+    assert.equal(v3UpgradedReceipt.release, preparedV3.release, 'upgrade --expected-bundle-digest must activate the pre-evaluated candidate release directly');
+    const verifiedV3 = JSON.parse(await runNode([join(installDirV3, 'apps/eigos-vm.js'), 'verify'], runtimeEnv));
+    assert.equal(verifiedV3.release, preparedV3.release);
+  } finally {
+    await v3PrepDb.close();
+  }
 });

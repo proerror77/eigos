@@ -162,6 +162,8 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
   // Verify operational capability readiness catalog (Section V): evidence tiers, bindingVersion, and post-rebind verification invalidation
   const { listOperationalCapabilities } = await import('../packages/capabilities/readiness.js');
   const { DidiAccountCredentials } = await import('../packages/capabilities/didi/account-credentials.js');
+  const { digest } = await import('../packages/core/identity.js');
+  const { createHash } = await import('node:crypto');
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -170,6 +172,7 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
   try {
     const partnerRideFile = join(tmpPartnerDir, 'partner-rides.json');
     const uberBindingUuid = randomUUID();
+    const grabBindingUuid = randomUUID();
     writeFileSync(
       partnerRideFile,
       JSON.stringify([
@@ -181,7 +184,62 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
           active: true,
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         },
+        {
+          owner: 'user:cap-owner',
+          provider: 'Grab',
+          environment: 'sandbox',
+          bindingId: grabBindingUuid,
+          active: true,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
       ]),
+      { mode: 0o600 },
+    );
+
+    const stripeKeyFile = join(tmpPartnerDir, 'stripe-test.key');
+    const stripeKeyRaw = 'sk_test_51MockReadinessKey9876543210';
+    writeFileSync(stripeKeyFile, stripeKeyRaw + '\n', { mode: 0o600 });
+    const stripeKeySha256 = createHash('sha256').update(stripeKeyRaw, 'utf8').digest('hex');
+
+    const stripeForeignOwnerFile = join(tmpPartnerDir, 'stripe-foreign.json');
+    writeFileSync(
+      stripeForeignOwnerFile,
+      JSON.stringify({
+        owner: 'user:someone-else',
+        accountId: 'acct_1MockOtherOwner',
+        merchant: 'Foreign Test Merchant',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        credentialFile: stripeKeyFile,
+        credentialSha256: stripeKeySha256,
+      }),
+      { mode: 0o600 },
+    );
+
+    const stripeExpiredFile = join(tmpPartnerDir, 'stripe-expired.json');
+    writeFileSync(
+      stripeExpiredFile,
+      JSON.stringify({
+        owner: 'user:cap-owner',
+        accountId: 'acct_1MockCapOwner',
+        merchant: 'Expired Test Merchant',
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+        credentialFile: stripeKeyFile,
+        credentialSha256: stripeKeySha256,
+      }),
+      { mode: 0o600 },
+    );
+
+    const stripeValidFile = join(tmpPartnerDir, 'stripe-valid.json');
+    writeFileSync(
+      stripeValidFile,
+      JSON.stringify({
+        owner: 'user:cap-owner',
+        accountId: 'acct_1MockCapOwner',
+        merchant: 'Valid Test Merchant',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        credentialFile: stripeKeyFile,
+        credentialSha256: stripeKeySha256,
+      }),
       { mode: 0o600 },
     );
 
@@ -199,17 +257,28 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
     const creds = new DidiAccountCredentials(db, '0123456789abcdef0123456789abcdef0123456789abcdef');
     const firstBind = await creds.save('user:cap-owner', 'didi_mcp_valid_token_alpha_1234567890');
 
-    // Record a confirmed external operation after firstBind
+    // Record a confirmed external operation using a hashed operation_key (as ExternalOperations.run produces)
+    // and real requirements JSONB referencing DidiRideOrder, verifying readiness matches requirements accurately!
+    const hashedOpKey = digest(['didi', 'createOrder', 'order-1']);
+    const realRequirements = [
+      {
+        ontology: 'Eigos',
+        permission: 'view_objects',
+        resource: 'Eigos/object/DidiRideOrder',
+        row: { type: 'DidiRideOrder', id: 'didi-order-1' },
+      },
+    ];
     await db.query(
       `INSERT INTO "${schema}".external_operations
          (owner, operation_key, scope_digest, state, requirements, result, created_at, updated_at)
-       VALUES ('user:cap-owner', 'didi:order-1', 'abc123', 'confirmed', '[]'::jsonb, '{"ok":true}'::jsonb, now(), now() + interval '1 second')`,
+       VALUES ($1, $2, 'abc123', 'confirmed', $3::jsonb, '{"ok":true}'::jsonb, now(), now() + interval '1 second')`,
+      ['user:cap-owner', hashedOpKey, JSON.stringify(realRequirements)],
     );
 
     const matrix1 = await listOperationalCapabilities(
       db,
       metadata,
-      { partnerRides: partnerRideFile, didiPaReadsEnabled: false },
+      { partnerRides: partnerRideFile, stripeSandbox: stripeForeignOwnerFile, didiPaReadsEnabled: false },
       ownerAccess,
       {},
     );
@@ -219,6 +288,41 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
     assert.equal(uberRow.authorizedScopes.book, 'pa_handoff_only');
     assert.equal(uberRow.bindingVersion, `binding:${uberBindingUuid}`);
 
+    const grabRow = matrix1.capabilities.find(c => c.capability === 'ride.grab.estimate')!;
+    assert.equal(grabRow.provider, 'Grab');
+    assert.equal(grabRow.environment, 'sandbox');
+    assert.equal(grabRow.authorizedScopes.query, 'authorized');
+    assert.equal(grabRow.bindingVersion, `binding:${grabBindingUuid}`);
+
+    // Foreign-owner Stripe sandbox config must NOT leak or report authorized for user:cap-owner
+    const stripeForeignRow = matrix1.capabilities.find(c => c.capability === 'payment.stripe_sandbox')!;
+    assert.equal(stripeForeignRow.environment, 'unconfigured');
+    assert.equal(stripeForeignRow.authorizedScopes.pay, 'unconfigured');
+    assert.equal(stripeForeignRow.bindingVersion, null);
+
+    // Expired Stripe sandbox config for user:cap-owner must report expired
+    const matrixExpiredStripe = await listOperationalCapabilities(
+      db,
+      metadata,
+      { stripeSandbox: stripeExpiredFile },
+      ownerAccess,
+      { provider: 'Stripe' },
+    );
+    assert.equal(matrixExpiredStripe.capabilities[0]!.authorizedScopes.pay, 'expired');
+
+    // Valid owner + valid test key hash reports sandbox + requires_task_approval
+    const matrixValidStripe = await listOperationalCapabilities(
+      db,
+      metadata,
+      { stripeSandbox: stripeValidFile },
+      ownerAccess,
+      { provider: 'Stripe' },
+    );
+    assert.equal(matrixValidStripe.capabilities[0]!.environment, 'sandbox');
+    assert.equal(matrixValidStripe.capabilities[0]!.authorizedScopes.query, 'authorized');
+    assert.equal(matrixValidStripe.capabilities[0]!.authorizedScopes.pay, 'requires_task_approval');
+    assert.ok(matrixValidStripe.capabilities[0]!.bindingVersion?.startsWith('stripe:'));
+
     const alipayRow = matrix1.capabilities.find(c => c.capability === 'payment.alipay_agent_pay')!;
     assert.equal(alipayRow.evidenceTier, 'synthetic');
     assert.equal(alipayRow.authorizedScopes.pay, 'synthetic_rehearsal_only');
@@ -226,7 +330,7 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
     const didiRow1 = matrix1.capabilities.find(c => c.capability === 'ride.didi')!;
     assert.equal(didiRow1.evidenceTier, 'provider_receipt');
     assert.equal(didiRow1.bindingVersion, `account-key:${firstBind.keySha256.slice(0, 16)}`);
-    assert.ok(didiRow1.lastVerifiedAt, 'Confirmed operation after binding must populate lastVerifiedAt');
+    assert.ok(didiRow1.lastVerifiedAt, 'Confirmed operation with hashed key + requirements must populate lastVerifiedAt');
     assert.equal(didiRow1.verificationInvalidatedByRebind, false);
 
     // Rotate Didi credential at a timestamp strictly after the old confirmed operation -> invalidates old verification!
