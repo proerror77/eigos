@@ -13,9 +13,11 @@ import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import {
   ComponentPackageApplier,
   createOverlayPackageManifest,
+  listAppliedComponentPackages,
 } from '../packages/runtime/component-packages.js';
 import { configuredDataConnectionOptions } from '../packages/runtime/data-connections.js';
-import { canReuseProjectionInPlace } from '../packages/runtime/metadata.js';
+import type { Database } from '../packages/runtime/database.js';
+import { canReuseProjectionInPlace, type PublishedOntology } from '../packages/runtime/metadata.js';
 import { openInstallation, checkInstallation } from '../packages/runtime/open-installation.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
@@ -36,13 +38,28 @@ const validCommands = [
   'apply-function',
   'apply-overlay',
   'rollback-component',
+  'reconcile-receipt',
   'verify',
   'gateway',
   'worker',
   'indexer',
 ] as const;
 if (!command || !(validCommands as readonly string[]).includes(command))
-  throw new Error('Choose install, upgrade, apply-function, apply-overlay, rollback-component, verify, gateway, worker or indexer');
+  throw new Error(
+    'Choose install, upgrade, apply-function, apply-overlay, rollback-component, reconcile-receipt, verify, gateway, worker or indexer',
+  );
+
+function parseOptionalFlag(name: string): string | undefined {
+  for (let i = 3; i < process.argv.length; i++) {
+    const arg = process.argv[i]!;
+    if (arg.startsWith(`--${name}=`)) return arg.slice(name.length + 3);
+    if (arg === `--${name}` && process.argv[i + 1]) return process.argv[i + 1];
+  }
+  return undefined;
+}
+
+const expectedBundleDigest =
+  parseOptionalFlag('expected-bundle-digest') ?? process.env.MDN_EXPECTED_BUNDLE_DIGEST ?? undefined;
 const migrationMode = z.enum(['maintenance', 'online']).default('maintenance').parse(process.env.MDN_MIGRATION_MODE);
 const instance = z.uuid().parse(process.env.EIGOS_INSTALLATION_ID);
 const roleName = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
@@ -106,7 +123,170 @@ const { db, metadata } = openInstallation(installation);
 const isComponentOp =
   command === 'apply-function' || command === 'apply-overlay' || command === 'rollback-component';
 const installing = command === 'install' || command === 'upgrade';
-const lock = installing || isComponentOp ? await db.pool.connect() : undefined;
+const reconcilingReceipt = command === 'reconcile-receipt';
+const lock = installing || isComponentOp || reconcilingReceipt ? await db.pool.connect() : undefined;
+
+async function writeAtomicReceiptFile(targetPath: string, payload: Record<string, unknown>): Promise<void> {
+  const temp = targetPath + '.' + randomUUID();
+  await writeFile(temp, JSON.stringify(payload) + '\n', { mode: 0o600 });
+  await rename(temp, targetPath);
+}
+
+async function ensureVmInstallationJournalColumns(targetDb: Database): Promise<void> {
+  await targetDb.query(
+    `ALTER TABLE ${targetDb.schema}.vm_installation
+       ADD COLUMN IF NOT EXISTS operation_kind text,
+       ADD COLUMN IF NOT EXISTS operation_state text,
+       ADD COLUMN IF NOT EXISTS prior_receipt_json jsonb,
+       ADD COLUMN IF NOT EXISTS receipt_json jsonb,
+       ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now()`,
+  );
+}
+
+async function beginVmOperationJournal(
+  targetDb: Database,
+  opKind: string,
+  priorReceipt: Record<string, unknown> | undefined,
+): Promise<void> {
+  const marker = (await targetDb.query('SELECT to_regclass($1) AS id', [targetDb.schema + '.vm_installation'])).rows[0]?.id;
+  if (!marker) return;
+  await ensureVmInstallationJournalColumns(targetDb);
+  await targetDb.query(
+    `UPDATE ${targetDb.schema}.vm_installation
+        SET operation_kind = $1,
+            operation_state = 'in_progress',
+            prior_receipt_json = $2::jsonb,
+            updated_at = now()
+      WHERE instance = $3`,
+    [opKind, priorReceipt ? JSON.stringify(priorReceipt) : null, instance],
+  );
+}
+
+async function commitVmOperationJournal(
+  targetDb: Database,
+  opKind: string,
+  committedReceipt: Record<string, unknown>,
+): Promise<void> {
+  await ensureVmInstallationJournalColumns(targetDb);
+  await targetDb.query(
+    `UPDATE ${targetDb.schema}.vm_installation
+        SET operation_kind = $1,
+            operation_state = 'committed',
+            receipt_json = $2::jsonb,
+            updated_at = now()
+      WHERE instance = $3`,
+    [opKind, JSON.stringify(committedReceipt), instance],
+  );
+}
+
+async function reconstructReceiptFromAuthority(
+  targetDb: Database,
+  activePub: PublishedOntology,
+  actualStorage: { id: string; instance: string; database: string; postgres: string },
+  baseReceipt: Record<string, unknown> | undefined,
+): Promise<Record<string, unknown>> {
+  const appliedRows = await listAppliedComponentPackages(targetDb, model.document.id);
+  const components: Record<string, Record<string, unknown>> = {};
+  let lastFnDigest: string | undefined;
+  let lastOverlayDigest: string | undefined;
+  let lastOverlayConfigDigest: string | undefined;
+
+  for (const row of appliedRows) {
+    const manifestObj = row.manifest ?? {};
+    if (row.kind === 'function') {
+      const wasmSha256 = typeof manifestObj.wasmSha256 === 'string' ? manifestObj.wasmSha256 : undefined;
+      components[row.product] = {
+        kind: 'function',
+        version: row.version,
+        packageDigest: row.packageDigest,
+        archiveDigest: row.archiveDigest,
+        release: row.activeRelease,
+        ...(wasmSha256 ? { wasmSha256 } : {}),
+      };
+      if (row.archiveDigest) lastFnDigest = row.archiveDigest;
+    } else if (row.kind === 'overlay') {
+      const ovDigest = manifestObj.overlay ? digest(manifestObj.overlay) : undefined;
+      components[row.product] = {
+        kind: 'overlay',
+        version: row.version,
+        packageDigest: row.packageDigest,
+        archiveDigest: row.archiveDigest,
+        release: row.activeRelease,
+        ...(ovDigest ? { overlayDigest: ovDigest } : {}),
+      };
+      if (row.archiveDigest) lastOverlayDigest = row.archiveDigest;
+      if (ovDigest) lastOverlayConfigDigest = ovDigest;
+    }
+  }
+
+  const base: Record<string, unknown> = {
+    ...(baseReceipt ?? {}),
+    ...release,
+    instance,
+    runtimeRole,
+    kernelRole: native ? (process.env.EIGOS_KERNEL_ROLE ?? baseReceipt?.kernelRole) : undefined,
+    storage: actualStorage.id,
+    database: actualStorage.database,
+    schema: targetDb.schema.slice(1, -1),
+    postgres: actualStorage.postgres,
+    release: activePub.release,
+    projection: activePub.projection,
+    activeDefinition: activePub.digest,
+    bindings: digest(activePub.bindings),
+    runtime: targetDb.runtimeId,
+    migrationMode: (baseReceipt?.migrationMode as string | undefined) ?? migrationMode,
+  };
+  delete base.functionDigest;
+  delete base.overlayDigest;
+  delete base.overlayConfigDigest;
+  delete base.components;
+
+  if (Object.keys(components).length > 0) {
+    base.components = components;
+  }
+  if (lastFnDigest) base.functionDigest = lastFnDigest;
+  if (lastOverlayDigest) base.overlayDigest = lastOverlayDigest;
+  if (lastOverlayConfigDigest) base.overlayConfigDigest = lastOverlayConfigDigest;
+  return base;
+}
+
+async function readAttestedJournalState(targetDb: Database): Promise<{
+  operationKind: string | null;
+  operationState: string | null;
+  priorReceipt: Record<string, unknown> | null;
+  committedReceipt: Record<string, unknown> | null;
+} | null> {
+  try {
+    const cols = await targetDb.query<{ column_name: string }>(
+      `SELECT column_name
+         FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = 'vm_installation'`,
+      [targetDb.schema.slice(1, -1)],
+    );
+    const colSet = new Set(cols.rows.map((r) => r.column_name));
+    if (!colSet.has('operation_state')) return null;
+    const { rows } = await targetDb.query<{
+      operation_kind: string | null;
+      operation_state: string | null;
+      prior_receipt_json: Record<string, unknown> | null;
+      receipt_json: Record<string, unknown> | null;
+    }>(
+      `SELECT operation_kind, operation_state, prior_receipt_json, receipt_json
+         FROM ${targetDb.schema}.vm_installation
+        WHERE instance = $1`,
+      [instance],
+    );
+    if (!rows[0]) return null;
+    return {
+      operationKind: rows[0].operation_kind,
+      operationState: rows[0].operation_state,
+      priorReceipt: rows[0].prior_receipt_json ?? null,
+      committedReceipt: rows[0].receipt_json ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 async function extractSafePackageDir(inputPath: string): Promise<{ dir: string; archiveDigest: string; cleanup: () => Promise<void> }> {
   const resolved = resolve(inputPath);
@@ -153,15 +333,15 @@ async function extractSafePackageDir(inputPath: string): Promise<{ dir: string; 
 }
 try {
   if (lock) await lock.query('SELECT pg_advisory_lock(hashtextextended($1,0))', [db.lockKey('vm-install')]);
-  const prior = await readFile(receipt, 'utf8')
+  let prior = await readFile(receipt, 'utf8')
     .then(JSON.parse)
     .catch((error) => {
-      if (error.code !== 'ENOENT' || command !== 'install') throw error;
-      return undefined;
+      if (error.code === 'ENOENT' && (command === 'install' || reconcilingReceipt)) return undefined;
+      throw error;
     });
   const storage = async () =>
     (
-      await db.query(
+      await db.query<{ id: string; instance: string; database: string; postgres: string }>(
         `SELECT id,instance,current_database() AS database,current_setting('server_version_num') AS postgres FROM ${db.schema}.storage_identity CROSS JOIN ${db.schema}.vm_installation`,
       )
     ).rows[0]!;
@@ -176,7 +356,22 @@ try {
     )
       throw new Error('Database does not match the installation receipt');
   }
-  if (installing) {
+  if (reconcilingReceipt) {
+    const actual = await storage();
+    if (actual.instance !== instance) {
+      throw new Error('Database is registered to another installation');
+    }
+    const active = await metadata.active(model.document.id);
+    if (active.runtimeId !== db.runtimeId) {
+      throw new Error('Active publication runtimeId does not match this VM release binary');
+    }
+    installation.expectedDefinition = active.digest;
+    await checkInstallation(installation, metadata, installation.assemble(db));
+    const reconciled = await reconstructReceiptFromAuthority(db, active, actual, prior);
+    await commitVmOperationJournal(db, 'reconcile-receipt', reconciled);
+    await writeAtomicReceiptFile(receipt, reconciled);
+    console.log(JSON.stringify(reconciled));
+  } else if (installing) {
     const marker = (await db.query('SELECT to_regclass($1) AS id', [db.schema + '.vm_installation'])).rows[0]!.id;
     if (
       marker &&
@@ -205,7 +400,15 @@ try {
     await db.transaction(async (client) => {
       await db.query(
         `CREATE SCHEMA IF NOT EXISTS ${db.schema};
-        CREATE TABLE IF NOT EXISTS ${db.schema}.vm_installation(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),instance uuid NOT NULL)`,
+        CREATE TABLE IF NOT EXISTS ${db.schema}.vm_installation(
+          singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+          instance uuid NOT NULL,
+          operation_kind text,
+          operation_state text,
+          prior_receipt_json jsonb,
+          receipt_json jsonb,
+          updated_at timestamptz DEFAULT now()
+        )`,
         [],
         client,
       );
@@ -215,6 +418,7 @@ try {
         client,
       );
     });
+    await beginVmOperationJournal(db, command, prior);
     if (command === 'upgrade') {
       await upgradePublicationStorage(db, { mode: migrationMode });
       await installation.upgradeData?.(db, installation.model);
@@ -230,6 +434,8 @@ try {
     let publishedBase = false;
     if (!active || active.digest !== model.digest || active.runtimeId !== db.runtimeId) {
       if (active && command !== 'upgrade') throw new Error('Use upgrade for an existing publication');
+      const pubAccess = await Access.load(db, publisher);
+      const assembled = installation.assemble(db);
       if (command === 'upgrade' && migrationMode === 'online') {
         if (!active) throw new Error('Online upgrade requires an existing active publication');
         if (active.runtimeId !== db.runtimeId) {
@@ -242,15 +448,22 @@ try {
             'Online migration requires an in-place compatible Ontology evolution; re-run with MDN_MIGRATION_MODE=maintenance',
           );
         }
-        active = await metadata.publish(
-          model.document,
-          installation.assemble(db),
-          await Access.load(db, publisher),
-          undefined,
-          { online: true },
-        );
+        if (expectedBundleDigest) {
+          const prepared = await metadata.prepare(model.document, assembled, pubAccess);
+          active = await metadata.activate(prepared.release, assembled, pubAccess, undefined, {
+            online: true,
+            expectedBundleDigest,
+          });
+        } else {
+          active = await metadata.publish(model.document, assembled, pubAccess, undefined, { online: true });
+        }
+      } else if (expectedBundleDigest) {
+        const prepared = await metadata.prepare(model.document, assembled, pubAccess);
+        active = await metadata.activate(prepared.release, assembled, pubAccess, undefined, {
+          expectedBundleDigest,
+        });
       } else {
-        active = await metadata.publish(model.document, installation.assemble(db), await Access.load(db, publisher));
+        active = await metadata.publish(model.document, assembled, pubAccess);
       }
       publishedBase = true;
     }
@@ -345,16 +558,16 @@ try {
       ...preservedDigests,
       ...preservedComponents,
     };
-    // A role can only start after the complete installation has an atomic receipt.
-    const temp = receipt + '.' + randomUUID();
-    await writeFile(temp, JSON.stringify(result) + '\n', { mode: 0o600 });
-    await rename(temp, receipt);
+    // Persist authoritative receipt in PostgreSQL BEFORE writing local installation.json so any crash window is recoverable.
+    await commitVmOperationJournal(db, command, result);
+    await writeAtomicReceiptFile(receipt, result);
     console.log(JSON.stringify(result));
   } else if (isComponentOp) {
     if (!prior) throw new Error('Component hot-apply requires an existing VM installation receipt');
     if (command === 'apply-function' && !native) {
       throw new Error('apply-function requires a native VM release with bin/function-host');
     }
+    await beginVmOperationJournal(db, command, prior);
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'] };
     const access = await Access.load(db, publisher);
     const bindings = installation.assemble(db);
@@ -368,7 +581,7 @@ try {
     let nextReceipt: Record<string, unknown>;
     if (command === 'apply-function') {
       const pkgArg = process.argv[3];
-      if (!pkgArg) throw new Error('Usage: apply-function <package.tar.gz|dir>');
+      if (!pkgArg || pkgArg.startsWith('--')) throw new Error('Usage: apply-function <package.tar.gz|dir>');
       const pkg = await extractSafePackageDir(pkgArg);
       try {
         const manifest = JSON.parse(await readFile(join(pkg.dir, 'manifest.json'), 'utf8'));
@@ -379,6 +592,7 @@ try {
           manifest,
           wasmBytes,
           archiveDigest: pkg.archiveDigest,
+          ...(expectedBundleDigest ? { expectedBundleDigest } : {}),
         });
         const active = await metadata.active(model.document.id);
         await installation.afterActivation?.(db, active);
@@ -404,7 +618,7 @@ try {
       }
     } else if (command === 'apply-overlay') {
       const pkgArg = process.argv[3];
-      if (!pkgArg) throw new Error('Usage: apply-overlay <package.tar.gz|dir>');
+      if (!pkgArg || pkgArg.startsWith('--')) throw new Error('Usage: apply-overlay <package.tar.gz|dir>');
       const pkg = await extractSafePackageDir(pkgArg);
       try {
         let manifest: unknown;
@@ -424,6 +638,7 @@ try {
         const applied = await applier.applyOverlayPackage(metadata, bindings, access, {
           manifest,
           archiveDigest: pkg.archiveDigest,
+          ...(expectedBundleDigest ? { expectedBundleDigest } : {}),
         });
         const active = await metadata.active(model.document.id);
         await installation.afterActivation?.(db, active);
@@ -455,6 +670,7 @@ try {
         ontology: model.document.id,
         kind,
         product,
+        ...(expectedBundleDigest ? { expectedBundleDigest } : {}),
       });
       const active = await metadata.active(model.document.id);
       await installation.afterActivation?.(db, active);
@@ -467,8 +683,12 @@ try {
         projection: active.projection,
         activeDefinition: active.digest,
         bindings: digest(active.bindings),
-        components: existingComponents,
       };
+      if (Object.keys(existingComponents).length > 0) {
+        baseNext.components = existingComponents;
+      } else {
+        delete baseNext.components;
+      }
       if (remainingFns.length) {
         baseNext.functionDigest = remainingFns[remainingFns.length - 1]!.archiveDigest;
       } else {
@@ -483,14 +703,10 @@ try {
       }
       nextReceipt = baseNext;
     }
-    const temp = receipt + '.' + randomUUID();
-    await writeFile(temp, JSON.stringify(nextReceipt) + '\n', { mode: 0o600 });
-    await rename(temp, receipt);
+    await commitVmOperationJournal(db, command, nextReceipt);
+    await writeAtomicReceiptFile(receipt, nextReceipt);
     console.log(JSON.stringify(nextReceipt));
   } else {
-    if (prior.activeDefinition && typeof prior.activeDefinition === 'string') {
-      installation.expectedDefinition = prior.activeDefinition;
-    }
     if (
       (await db.query('SELECT current_user AS role')).rows[0]!.role !== prior.runtimeRole ||
       runtimeRole !== prior.runtimeRole
@@ -498,13 +714,41 @@ try {
       throw new Error('Run services using the installed runtime role');
     if (process.env.EIGOS_ENFORCE_OWNER_RLS !== 'true') throw new Error('VM services require owner isolation');
     const active = await metadata.active();
-    if (
+    const mismatch =
       prior.release !== active.release ||
       prior.projection !== active.projection ||
       prior.runtime !== db.runtimeId ||
-      prior.bindings !== digest(active.bindings)
-    )
-      throw new Error('Active publication differs from the installation receipt');
+      prior.bindings !== digest(active.bindings);
+    if (mismatch) {
+      // Check whether an authorized administration operation committed in PostgreSQL and crashed before
+      // updating local installation.json. Out-of-band DB tampering without a matching journal entry still fails closed.
+      const journal = await readAttestedJournalState(db);
+      const canRecoverFromJournal =
+        journal !== null &&
+        (journal.operationState === 'committed' || journal.operationState === 'in_progress') &&
+        journal.priorReceipt !== null &&
+        journal.priorReceipt.instance === prior.instance &&
+        journal.priorReceipt.storage === prior.storage &&
+        journal.priorReceipt.release === prior.release &&
+        active.runtimeId === db.runtimeId;
+      if (!canRecoverFromJournal) {
+        throw new Error('Active publication differs from the installation receipt');
+      }
+      const actual = await storage();
+      const candidateReceipt =
+        journal.operationState === 'committed' &&
+        journal.committedReceipt &&
+        journal.committedReceipt.release === active.release &&
+        journal.committedReceipt.projection === active.projection &&
+        journal.committedReceipt.bindings === digest(active.bindings)
+          ? journal.committedReceipt
+          : await reconstructReceiptFromAuthority(db, active, actual, prior);
+      await writeAtomicReceiptFile(receipt, candidateReceipt);
+      prior = candidateReceipt;
+    }
+    if (prior.activeDefinition && typeof prior.activeDefinition === 'string') {
+      installation.expectedDefinition = prior.activeDefinition;
+    }
     if (native) {
       if (!process.env.EIGOS_KERNEL_DATABASE_URL)
         throw new Error('Configure the private kernel database connection');

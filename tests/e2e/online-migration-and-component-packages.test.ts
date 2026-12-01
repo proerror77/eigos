@@ -351,4 +351,70 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
     /No applied function component "eigos-fn-pricing"/,
     'Stale pre-upgrade component must not be rollable after full base upgrade',
   );
+
+  // 8. Verify P1-4 Crash-Window Recovery vs Out-of-Band Tamper Rejection:
+  //    Simulate crash AFTER DB commits an overlay hot-apply on v2, BEFORE installation.json is updated on disk.
+  const overlayV2JsonFile = join(workDir, 'acme-overlay-v2.json');
+  writeFileSync(
+    overlayV2JsonFile,
+    JSON.stringify({
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'acme',
+      parameters: { tier: 'enterprise-v2' },
+      dataConnections: [],
+      datasourcePropertyOverrides: { [firstDatasource.apiName]: { [firstProp]: `acme_v2_${firstProp}` } },
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    }),
+  );
+  const overlayV2Archive = join(workDir, 'eigos-overlay-acme-2.0.0.tar.gz');
+  const overlayV2Pack = JSON.parse(
+    await runNode([
+      'scripts/package-component.mjs',
+      'overlay',
+      '--product',
+      'eigos-overlay-acme',
+      '--version',
+      '2.0.0',
+      '--overlay',
+      overlayV2JsonFile,
+      '--out',
+      overlayV2Archive,
+    ]),
+  );
+  const afterV2OverlayReceipt = JSON.parse(
+    await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'apply-overlay', overlayV2Archive], adminEnv),
+  );
+  assert.notEqual(afterV2OverlayReceipt.release, v2MaintenanceReceipt.release);
+
+  // Overwrite on-disk installation.json back to pre-overlay `v2MaintenanceReceipt` to simulate SIGKILL before rename()
+  const receiptFilePath = join(stateDir, 'installation.json');
+  writeFileSync(receiptFilePath, JSON.stringify(v2MaintenanceReceipt) + '\n', { mode: 0o600 });
+
+  // `verify` (and service startup) must recover cleanly from the attested vm_installation journal and heal installation.json!
+  const autoHealedVerify = JSON.parse(await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv));
+  assert.equal(autoHealedVerify.release, afterV2OverlayReceipt.release);
+  assert.equal(autoHealedVerify.overlayDigest, overlayV2Pack.archiveDigest);
+  const healedOnDisk = JSON.parse(readFileSync(receiptFilePath, 'utf8'));
+  assert.equal(healedOnDisk.release, afterV2OverlayReceipt.release);
+
+  // Also test `reconcile-receipt` when installation.json is completely missing (ENOENT after disk loss)
+  rmSync(receiptFilePath, { force: true });
+  const explicitReconciled = JSON.parse(
+    await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'reconcile-receipt'], adminEnv),
+  );
+  assert.equal(explicitReconciled.release, afterV2OverlayReceipt.release);
+  assert.equal(explicitReconciled.components['eigos-overlay-acme'].version, '2.0.0');
+
+  // Verify out-of-band unattested DB tampering (mutating ontology.release without an attested vm_installation journal) STILL fails closed!
+  await db.query(`UPDATE "${schema}".ontology SET release = $1 WHERE id = 'Eigos'`, [v2MaintenanceReceipt.release]);
+  await assert.rejects(
+    runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv),
+    /Active publication differs from the installation receipt/,
+    'Unattested out-of-band DB mutation must still fail closed on startup/verify',
+  );
+  // Restore valid release and verify clean state
+  await db.query(`UPDATE "${schema}".ontology SET release = $1 WHERE id = 'Eigos'`, [afterV2OverlayReceipt.release]);
+  const finalVerified = JSON.parse(await runNode([join(installDirV2, 'apps/eigos-vm.js'), 'verify'], runtimeEnv));
+  assert.equal(finalVerified.release, afterV2OverlayReceipt.release);
 });

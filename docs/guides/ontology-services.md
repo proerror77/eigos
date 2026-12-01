@@ -13,6 +13,7 @@ Gateway 通过 HTTP `POST /ontology/services/<operation>` 和 MCP `ontology_<ope
 | [组织公共地点](shared-public-places.md) | `list_public_places`、`publish_public_place`、`withdraw_public_place` |
 | 发布治理 | `project`、`assign_project`、`create_branch`、`get_branch`、`list_branches`、`update_branch`、`prepare_branch`、`review_branch`、`merge_branch`、`rebase_branch`、`catch_up_branch` |
 | 逻辑与副作用 | `function_versions`、`effect_status`、`retry_effect` |
+| 真实可用能力目录 | `list_operational_capabilities`（回读各供应商能力的环境、证据等级 `synthetic` / `pa_reported` / `provider_receipt`、查询/预订/取消/支付细粒度授权状态、账号或连接绑定指纹、最后验证时间与更换绑定后的失效标记、超时对账与补偿策略） |
 
 读取通常需要 `ontology:read`，修改需要 `ontology:write`，各模块继续检查资源级授权。指定的运营者 MCP 连接可配置 [Machinery 只读入口](machinery.md)。管理接口还要求相应项目或本体的定义权限，使用能够写治理表的管理服务数据库账号。普通 Gateway/Worker 账号按所需表授权，权限配置表由管理角色维护。
 
@@ -79,3 +80,16 @@ MCP 和 HTTP 的 `follow_links` 每次最多返回 100 个对象，Agent 的 `fo
 应用层对象集完整计算和单次物化上限为 10000 个对象，符合下推条件的聚合在 PostgreSQL 计算。物化最多 100000 条关系，单次来源事务最多 1000 个写入和 1000 个删除。超限明确失败。来源生产者负责提供连续 offset 和批次删除列表。
 
 详见 [对象集](object-sets.md)、[索引与编辑物化](indexing.md)、[发布治理与 Function 版本](governance.md)。
+
+## 在线升级矩阵与中断恢复
+
+VM 与受控部署区分 `MDN_MIGRATION_MODE=online`（零停机滚动切换）与 `MDN_MIGRATION_MODE=maintenance`（维护窗口停写备份切换）。各变更类型的准入边界、在途任务行为与恢复方式如下：
+
+| 变更类型 | 允许模式 | 是否需要 Drain / 维护窗口 | 在途任务行为 | 可逆性 | 中断后恢复路径 |
+| --- | --- | --- | --- | --- | --- |
+| 新增对象/属性/函数等兼容 Ontology 演进（相同 `runtimeId`） | `online` | 否 | `input-required` / `waiting-approval` 任务在契约兼容检查通过后直接跨版本延续；正在提交的事务按共享发布锁完成后切换 | 可直接回滚发布指针 | 若 DB 已提交而本机 `installation.json` 未落盘，执行 `eigos-vm reconcile-receipt`（或 `verify` 自动核验已公证的提交记录）恢复回执 |
+| 独立 WASM Function 热更新包（`apply-function`） | `online`（零重启） | 否 | 新请求立即路由至新组件版本；已有运行中调用按原组件完成 | `rollback-component function <product>` 单事务逆补丁（若后续包覆盖同一函数则阻断并拒绝静默覆盖） | 同上，按已公证 `vm_installation` 台账与 `applied_component_packages` 对齐回执 |
+| 客户 Overlay 热更新包（`apply-overlay`，含字段映射、DataConnections、额外策略） | `online`（零重启，须通过精确候选 `CandidateBundle` 评测门禁） | 否 | 就地复用 `projection`，连接与策略同事务更新 | `rollback-component overlay <product>` 单事务还原字段映射、`data_connections` 及策略（若后续修改了同一字段或连接则冲突阻断） | 同上，回读连接、策略、业务版本与组件台账保持一致 |
+| 含破坏性属性转换 `transform` 的 Schema 迁移 | `maintenance`（或分支候选增量投影 `catchUp` 后合并） | 直接 `eigos-vm upgrade` 需 `maintenance`；在线分支路径经 `prepare_branch` → `catch_up_branch` → `merge_branch` | 锁住旧投影的活跃执行任务排空后切换；历史 `asOf` 与 `time_series_points` 跨投影保留 | 退役前旧投影保留可回退；清理后需从备份恢复 | 维护窗口备份恢复或继续完成已准备候选的激活 |
+| Foundry Engine / Solution 代码（`runtimeId` 变化）或数据库破坏性 DDL | `maintenance` | 是（停止写入进程并执行 `backup` 钩子） | 排空或等待 Worker 租约到期后停机切换 | 依赖维护窗口一致性备份还原 | `Apollo deploy.mjs recover` 或从升级前备份恢复并核对 `installation.json` |
+| Native Query Kernel / Function Host 协议版本升级 | `maintenance` | 是 | 停止服务切换二进制，启动前强校验 `protocol` 与 `world` 一致 | 切换回上一版已缓存归档并重启 | Spoke 自动回退缓存归档或 `Apollo recover` |
