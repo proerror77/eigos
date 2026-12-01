@@ -92,7 +92,7 @@
 
 ## 09：规模化
 
-[Foundry 规模化设计](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry/blob/main/docs/scaling.md) 定义了在线分区与回滚、Saga、事件风暴、供应商隔离和分层 Agent 的恢复语义与验收方法。EIGOS 提供 Engine Benchmark 08、排程与供应商业务验收、VM 运行角色及生产样本；通用实现跟随锁定的 Foundry 发行版本。东京目前的排队样本不足以选择生产分区规模。
+[Foundry 规模化设计](https://github.com/proerror77/MDN-Foundry/blob/main/docs/scaling.md) 定义了在线分区与回滚、Saga、事件风暴、供应商隔离和分层 Agent 的恢复语义与验收方法。EIGOS 提供 Engine Benchmark 08、排程与供应商业务验收、VM 运行角色及生产样本；通用实现跟随锁定的 Foundry 发行版本。东京目前的排队样本不足以选择生产分区规模。
 
 ## 依赖与顺序
 

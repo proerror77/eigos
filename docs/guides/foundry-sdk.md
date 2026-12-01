@@ -1,6 +1,6 @@
-# MDN Man Do Nothing Foundry 与 EIGOS
+# MDN Foundry 与 EIGOS
 
-平台源码位于私有仓库 [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry)。[产品架构](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry/blob/main/docs/architecture.md) 将 Ontology、Query Kernel、Functions、Actions、Machinery、Scenario、Agent 和按环境交付映射到 Palantir 公开产品概念，并列出了当前支持范围。EIGOS 维护食衣住行业务定义、连接器、PA 规则和 UI。
+平台源码位于私有仓库 [MDN Foundry](https://github.com/proerror77/MDN-Foundry)。[产品架构](https://github.com/proerror77/MDN-Foundry/blob/main/docs/architecture.md) 将 Ontology、Query Kernel、Functions、Actions、Machinery、Scenario、Agent 和按环境交付映射到 Palantir 公开产品概念，并列出了当前支持范围。EIGOS 维护食衣住行业务定义、连接器、PA 规则和 UI。
 
 ## 构建边界
 
