@@ -393,9 +393,10 @@ try {
       if (isOnlineUpgrade) {
         // Verify owner isolation RLS and runtime role grants via pure read-only catalog queries (zero ACCESS EXCLUSIVE locks).
         const schemaName = db.schema.slice(1, -1);
-        const rlsCheck = await db.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean; has_policy: boolean }>(
-          `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
-                  EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'eigos_owner_isolation') AS has_policy
+        const rlsCheck = await db.query<{ relname: string; relrowsecurity: boolean; has_policy: boolean; has_access: boolean }>(
+          `SELECT c.relname, c.relrowsecurity,
+                  EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'eigos_owner_isolation') AS has_policy,
+                  EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'eigos_owner_isolation_access') AS has_access
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = $1
@@ -403,7 +404,7 @@ try {
           [schemaName, ['objects', 'links', 'actions', 'scenario_objects', 'scenario_links', 'data_connections', 'pipeline_definitions', 'candidate_bundles', 'solution_installations']],
         );
         const missingRls = rlsCheck.rows
-          .filter((r) => !r.relrowsecurity || !r.relforcerowsecurity || !r.has_policy)
+          .filter((r) => !r.relrowsecurity || !r.has_policy || !r.has_access)
           .map((r) => r.relname);
         if (rlsCheck.rows.length < 9 || missingRls.length > 0) {
           throw new Conflict(

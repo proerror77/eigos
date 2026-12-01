@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { digest } from '../dist/engine/packages/core/identity.js';
-import { solutionOverlaySchema } from '../dist/engine/packages/runtime/solution-packages.js';
+import { digest } from '../packages/core/identity.js';
+import { solutionOverlaySchema } from '../packages/runtime/solution-packages.js';
 
 function parseFlags(argv) {
   const positional = [];
