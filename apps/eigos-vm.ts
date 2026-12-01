@@ -207,15 +207,6 @@ try {
         }
         // Record immutable solution_installations row in Foundry's native table.
         await initializeSolutionPackages(db);
-        const nextSeq = Number(
-          (
-            await db.query<{ next_seq: string }>(
-              `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_seq FROM ${db.schema}.solution_installations
-               WHERE owner=$1 AND customer_id=$2 AND solution_id=$3`,
-              [publisher.owner, validatedOverlay.customerId, 'eigos'],
-            )
-          ).rows[0]!.next_seq,
-        );
         await db.transaction(async (client) => {
           await db.query(
             `UPDATE ${db.schema}.solution_installations SET state='superseded'
@@ -225,13 +216,12 @@ try {
           );
           await db.query(
             `INSERT INTO ${db.schema}.solution_installations (
-               id, sequence, owner, customer_id, ontology, solution_id, solution_version,
+               id, owner, customer_id, ontology, solution_id, solution_version,
                package_digest, overlay_digest, solution_config_digest, ontology_release,
                bundle_digest, state, details, installed_by
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,'installed',$12::jsonb,$13)`,
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,'installed',$11::jsonb,$12)`,
             [
               randomUUID(),
-              nextSeq,
               publisher.owner,
               validatedOverlay.customerId,
               activated.document.id,
