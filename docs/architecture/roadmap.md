@@ -105,7 +105,7 @@ F1 的设计决定，以调研为依据，修正了对标计划原先"沿用 spa
 | 提交日志保留 | 规定 `edit_history`、`link_history` 和 `change_commits` 的保留期和归档方式；内核检查点之前的日志可以归档 | C3 | 见"需要决定的事"第 4 条 | 1 PR |
 | 06.1–06.3 运行时预算 | 工作槽、队列，以及连接、配额和速率预算 | 无 | 压测下各预算按约定生效，不拖垮其他任务 | 3 PR |
 | 04.3 / 04.4 | 热点对象与自适应并发；统一资源预留 | 06.1–06.3 | 热点对象上的并发编辑不再整体排队 | 2 PR |
-| 09 规模化 | 分区、Saga、事件风暴、供应商治理、分层 Agent 运行时 | 上述各项 | [Foundry 设计与验收](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry/blob/main/docs/scaling.md) | 按瓶颈实施 |
+| 09 规模化 | 分区、Saga、事件风暴、供应商治理、分层 Agent 运行时 | 上述各项 | [Foundry 设计与验收](https://github.com/proerror77/MDN-Foundry/blob/main/docs/scaling.md) | 按瓶颈实施 |
 
 ## 线五：商业交付底座（D1–D4）
 
@@ -115,7 +115,7 @@ F1 的设计决定，以调研为依据，修正了对标计划原先"沿用 spa
 | --- | --- | --- | --- |
 | D1 数据管线与 Fleet 清单 | 通用来源登记（文件 + Postgres）、输入快照、DataFusion + Wasm 多步转换构建、Data Expectations、入 `Indexing` 前的行级隔离（`quarantined_rows`）、字段级血缘；并行补两套独立安装的回执上报与 Fleet Registry | Foundry `0.9.0`（`Organizations`、F1、`Indexing`、`EntityResolution`） | 100 行输入可逐行解释（93 对象 + 4 归并 + 3 隔离），重跑幂等、权限覆盖样本与隔离行、Fleet 展示两套安装实时版本 |
 | D2 跨层候选与联合验收 | Candidate Bundle Manifest（管线 + 本体 + 组件 + Agent + 应用）、血缘影响分析、历史样本新旧双跑 diff、异步评测回执 + `requireReleaseEvaluation` 同步门禁 | D1、`Governance` | 字段语义变更可列出影响面并展示判定差异；评测失败阻断激活；`user_wins` 人工编辑保留 |
-| D3 AI FDE 与 AIP 运营 | MandoForge 受限实施工具（受治理采样 → 生成管线/映射草案 → 预览 diff → 分支提案）；打通 `agentRunId` 与 `execution_trace` / `buildId` 及版本化 Eval 门禁 | D2、`ModelEgress`、`eval:agent` | 陌生脱敏 CRM 样本下能产出可运行提案并标出歧义；单次 Agent Run 可追溯至授权、Action、对象与来源构建 |
+| D3 AI FDE 与 AIP 运营 | MDN Agents 受限实施工具（受治理采样 → 生成管线/映射草案 → 预览 diff → 分支提案）；打通 `agentRunId` 与 `execution_trace` / `buildId` 及版本化 Eval 门禁 | D2、`ModelEgress`、`eval:agent` | 陌生脱敏 CRM 样本下能产出可运行提案并标出歧义；单次 Agent Run 可追溯至授权、Action、对象与来源构建 |
 | D4 多客户 Solution 与 Apollo | 参数化行业 Solution 包与客户覆盖项；Apollo Release Channels、兼容矩阵、健康暂停晋级、召回标记与现场恢复演练 | D1–D3、`ontology-packages`、`deploy.mjs` | 同一 Solution 安装至两套隔离客户环境；单环境升级失败并 `recover` 时另一环境版本稳定无影响 |
 
 ## 顺序
