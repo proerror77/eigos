@@ -1,9 +1,9 @@
 {
-  "version": "0.11.1",
-  "source": "a58d8c7129c88cc353bbb909d2dcf67836dae71b",
+  "version": "0.12.1",
+  "source": "99004248337a6f39498ba9a599789537061a44a4",
   "artifacts": {
-    "mdn-foundry-engine-0.11.1.tgz": "fe6a65001dcf4b02071bbe86e052e6c829ff1da00a659b36f74b69fee1b06e25",
-    "mdn-foundry-sdk-0.11.1.tgz": "b3dfafa95aa891625dab68f765eaa5d29bf03ad50618645010f48e6928bfbf11",
-    "mdn-foundry-native-src-0.11.1.tar.gz": "df71302ff4062363e0f8a80ed8e47b7387ff7f828db5d058e19442c6894c49dd"
+    "mdn-foundry-engine-0.12.1.tgz": "84b8db125aa9c652460eb2b22612407e971df45ec6fd8f9c3bdfe4b6619c3987",
+    "mdn-foundry-sdk-0.12.1.tgz": "93cd73bd39b13eb94f35a10339ba69d5b2487622ad5f2b4c6b77cea45da546c1",
+    "mdn-foundry-native-src-0.12.1.tar.gz": "1f6bb4304d74e92a3a768c487bd14dc969a5244da88c5e3d9929c07bf90eadcc"
   }
 }

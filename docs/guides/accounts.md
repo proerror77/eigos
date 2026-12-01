@@ -100,7 +100,7 @@ EIGOS Beta 账号采用两步极简接入流程：
 
 配置了门户（`OAUTH_MEMBER_MCP_CLIENT_ID`）的 Gateway，启动时输出一行 `EIGOS account sign-up mode: <mode>`。升级后用它确认生效的模式。
 
-有 `Eigos` 定义授权（`view_definition`、`edit_definition` 或 `manage_definition`）的 owner 是运营者。运营者不会被开户，也不能兑换邀请码。账号页提示他继续使用原来的客户端。
+有 `Eigos` 定义授权（`view_definition`、`edit_definition` 或 `manage_definition`）的 owner 是运营者。在邀请和开放模式下，已获准的运营者使用同一个已验证账号登录即可连接个人助手并绑定个人滴滴 Key。消费客户端按账号业务权限查询发布的 Ontology；原运营客户端继续按定义授权工作。
 
 ### Grok / MCP OAuth
 
@@ -495,7 +495,6 @@ Cookie 都带 `__Host-` 前缀，只能通过 HTTPS 使用。
 | `closed` | `EIGOS_SIGNUP=closed`，目前暂停注册新账号。 |
 | `invite` | 邀请码无效、已过期，或和已验证的邮箱不一致。重新发一个邀请码。 |
 | `application` | 申请未提交。核对申请使用的邮箱和用途。 |
-| `operator` | 这是运营者账号，不需要开通，继续使用原来的客户端。 |
 | `link` | 合并没有完成：`session_token` 无效或已过期，合并 Cookie 过期，第二次登录的不是原来的账号，或者 Auth0 继续登录之后回来的不是原来的账号。用户用原来的方式重新登录。仍失败时检查 Action 日志，以及 `LINK_SECRET` 和 `EIGOS_ACCOUNT_LINK_SECRET` 是否相同。 |
 | `resent` | 验证邮件已重新发送。 |
 
@@ -509,7 +508,6 @@ Gateway 按下表的顺序检查，第一个不通过的就是返回的 `reason`
 | --- | --- | --- |
 | `signup_closed` | `EIGOS sign-up is closed` | `closed` 模式，账号不存在。要开放注册，改 `EIGOS_SIGNUP`。 |
 | `invite_required` | `Sign in on the account page to join the EIGOS waiting list. Access opens after review.` | 新账号等待审核。 |
-| `operator_account` | `Operator accounts use their existing client` | 这个 owner 有 `Eigos` 定义授权，是运营者。继续使用原来的客户端令牌。 |
 | `account_suspended` | `This EIGOS account is suspended` | 账号已停用。运营者确认后 `npm run account -- restore`。 |
 | `client_not_allowed` | `This client is not allowed for EIGOS accounts` | 令牌不是 Grok 公共客户端（`OAUTH_MEMBER_MCP_CLIENT_ID`）为 MCP audience 签发的，也不是运营者用原有客户端签发的。令牌本身合格时，访问 `/mcp` 和 `/identity` 以外的路径也是这个原因：Grok OAuth 令牌只能用这两个路径。通用接入令牌只可使用 `/mcp`、`/a2a` 和 `/identity`。 |
 | `client_not_authorized` | `Authorize this client on the EIGOS account page` | 账号还没授权 Grok，授权已撤销，或令牌签发在最近一次授权之前。用户先在账号页授权，再在 Grok 里（重新）连接，用重新签发的令牌。 |

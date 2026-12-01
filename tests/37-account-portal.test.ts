@@ -241,8 +241,8 @@ test('sign-up modes, operators and identity problems each show their own status'
     assert.match(await invite.page(carol.cookie), /你已加入 Waiting List/);
     assert.equal((await invite.form('activate', carol.cookie, new URLSearchParams({ code: 'x'.repeat(43) }))).headers.get('location'), '/account?status=invite');
     await setGrants(f.db, open.owner('operator'), [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.equal((await open.login('operator', 'ops@example.test')).location, '/account?status=operator');
-    assert.equal(await open.accounts.account(open.owner('operator')), undefined);
+    assert.equal((await open.login('operator', 'ops@example.test')).location, '/account');
+    assert.equal((await open.accounts.account(open.owner('operator')))?.status, 'active');
     assert.equal((await open.login('dan', 'dan@example.test', { verified: false })).location, '/account?status=verify');
     assert.equal((await open.login('erin', 'erin@example.test', { tenant: false })).location, '/account?status=tenant');
     assert.equal((await open.login('erin', 'erin@example.test', { wrongState: true })).location, '/account?status=login');
@@ -425,11 +425,14 @@ test('the account page shows where each account stands', async () => {
     assert.match(await open.page(carol.cookie), /账号还没有开通，请重新登录。/);
     assert.match(await closed.page(carol.cookie), /目前暂停注册新账号。/);
     await setGrants(f.db, open.owner('olivia'), [{ resource: 'Eigos', permission: 'view_definition' }]);
+    // A still-valid operator session from the previous release upgrades on refresh.
+    const oldSession = await invite.accounts.startSession(invite.owner('olivia'), 'olivia@example.test', '');
+    assert.match(await invite.page('__Host-eigos-account=' + oldSession), /个人滴滴 MCP 连接/);
     const olivia = await invite.login('olivia', 'olivia@example.test');
-    assert.equal(olivia.location, '/account?status=operator');
+    assert.equal(olivia.location, '/account');
     const operatorHtml = await closed.page(olivia.cookie);
-    assert.match(operatorHtml, /这是运营者账号，不需要开通，请继续使用原来的客户端。/);
-    assert.match(operatorHtml, /href="\/account\/login\?switch=1"/);
+    assert.match(operatorHtml, /连接你的 AI 助手/);
+    assert.match(operatorHtml, /个人滴滴 MCP 连接/);
     const switched = await fetch(closed.url + '/account/login?switch=1', { redirect: 'manual' });
     assert.equal(switched.status, 303);
     assert.equal(new URL(switched.headers.get('location')!).searchParams.get('prompt'), 'login');
@@ -561,8 +564,8 @@ test('form posts need the portal origin and a session, and activation reports op
     assert.equal((await closed.form('activate', carol.cookie, code)).headers.get('location'), '/account?status=closed');
     await setGrants(f.db, invite.owner('olivia'), [{ resource: 'Eigos', permission: 'view_definition' }]);
     const olivia = await invite.login('olivia', 'olivia@example.test');
-    assert.equal((await invite.form('activate', olivia.cookie, code)).headers.get('location'), '/account?status=operator');
-    assert.equal(await invite.accounts.account(invite.owner('olivia')), undefined);
+    assert.equal((await invite.form('activate', olivia.cookie, code)).headers.get('location'), '/account');
+    assert.equal((await invite.accounts.account(invite.owner('olivia')))?.status, 'active');
     const application = new URLSearchParams({ email: 'carol@example.test', purpose: 'Compare travel options' });
     assert.equal((await invite.form('apply', '', application)).status, 401);
     assert.equal((await invite.form('apply', carol.cookie, application, 'https://other.example')).status, 403);
@@ -726,7 +729,7 @@ test('every refusal names its reason and only a missing scope adds a challenge',
     assert.deepEqual(await answer(invite, '/mcp', await invite.token('ivan')),
       refusedAs('Sign in on the account page to join the EIGOS waiting list. Access opens after review.', 'invite_required'));
     await setGrants(f.db, open.owner('olga'), [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.deepEqual(await answer(open, '/mcp', await open.token('olga')), refusedAs('Operator accounts use their existing client', 'operator_account'));
+    assert.deepEqual(await answer(open, '/mcp', await open.token('olga')), refusedAs('Authorize this client on the EIGOS account page', 'client_not_authorized'));
     const notAllowed = refusedAs('This client is not allowed for EIGOS accounts', 'client_not_allowed');
     assert.deepEqual(await answer(open, '/mcp', await open.token('pete', { azp: 'arbitrary-client' })), notAllowed);
     assert.deepEqual(await answer(open, '/identity', await open.token('legacy', { azp: 'existing-client', aud: publicUrl })), notAllowed);

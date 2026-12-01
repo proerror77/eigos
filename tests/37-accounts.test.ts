@@ -59,7 +59,7 @@ test('EIGOS_TRUST_PROXY takes a hop count, or a list of proxy presets, addresses
     assert.throws(() => readConfig({ ...portalEnv, EIGOS_TRUST_PROXY: value }), /EIGOS_TRUST_PROXY[\s\S]*hop count/, JSON.stringify(value));
 });
 
-test('accounts provision by sign-up mode and keep operators out', async () => {
+test('accounts provision by sign-up mode and admit existing operators', async () => {
   const f = await fixture();
   try {
     const open = new Accounts(f.db, 'open');
@@ -70,8 +70,8 @@ test('accounts provision by sign-up mode and keep operators out', async () => {
     assert.equal(await new Accounts(f.db, 'closed').provision('c'.repeat(64)), 'signup_closed');
     assert.equal(typeof await new Accounts(f.db, 'closed').provision('a'.repeat(64)), 'object');
     await setGrants(f.db, 'd'.repeat(64), [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.equal(await open.provision('d'.repeat(64)), 'operator_account');
-    assert.equal(await open.account('d'.repeat(64)), undefined);
+    assert.equal(typeof await open.provision('d'.repeat(64)), 'object');
+    assert.equal((await open.account('d'.repeat(64)))?.status, 'active');
     assert.equal((await open.find('ALICE@example.test'))?.owner, 'a'.repeat(64));
     assert.equal((await open.find('a'.repeat(64)))?.owner, 'a'.repeat(64));
   } finally { await f.close(); }
@@ -162,7 +162,7 @@ test('activation, suspension, lookup and concurrent provisioning follow the stor
     assert.equal(await invite.activate({ owner: '6'.repeat(64), email_hash: email }, code), 'invalid');
     assert.equal(await invite.activate(session, 'x'.repeat(43)), 'activated');
     await setGrants(f.db, '5'.repeat(64), [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.equal(await invite.activate({ owner: '5'.repeat(64), email_hash: email }, code), 'operator_account');
+    assert.equal(await invite.activate({ owner: '5'.repeat(64), email_hash: email }, code), 'invalid');
     assert.equal(await invite.account('5'.repeat(64)), undefined);
 
     const active = (who: string) => f.db.transaction(client => open.active(who, client));
@@ -232,10 +232,10 @@ test('authorization reports the first failing check and only the account client 
     await accounts.suspend(owner, 'synthetic report');
     assert.deepEqual(await accounts.authorize(token(), 'grok', []), deny('account_suspended'));
     assert.deepEqual(await accounts.authorize(token({ clientId: 'grok', issuedAt: now + 5, scopes: ['tasks:read', 'tasks:write'] }), 'grok', []), deny('account_suspended'));
-    // An account owner cannot fall back to an existing client, even with operator grants.
+    // An explicitly admitted operator retains the existing client as well.
     await accounts.restore(owner);
     await setGrants(f.db, owner, [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.deepEqual(await accounts.authorize({ owner, scopes: [], clientId: 'existing-client' }, 'grok', ['existing-client']), deny('client_not_allowed'));
+    assert.deepEqual(await accounts.authorize({ owner, scopes: [], clientId: 'existing-client' }, 'grok', ['existing-client']), { kind: 'existing' });
     // Existing clients need both the client allow-list and operator grants.
     const operator = 'c'.repeat(64);
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [], clientId: 'existing-client' }, 'grok', ['existing-client']), deny('client_not_allowed'));
@@ -243,8 +243,8 @@ test('authorization reports the first failing check and only the account client 
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [], clientId: 'unlisted-client' }, 'grok', ['existing-client']), deny('client_not_allowed'));
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [] }, 'grok', ['existing-client']), deny('client_not_allowed'));
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [], clientId: 'existing-client' }, 'grok', ['existing-client']), { kind: 'existing' });
-    assert.deepEqual(await accounts.authorize(token({ owner: operator, clientId: 'grok' }), 'grok', ['existing-client']), deny('operator_account'));
-    assert.equal(await accounts.account(operator), undefined);
+    assert.deepEqual(await accounts.authorize(token({ owner: operator, clientId: 'grok' }), 'grok', ['existing-client']), deny('client_not_authorized'));
+    assert.equal((await accounts.account(operator))?.status, 'active');
   } finally { await f.close(); }
 });
 
