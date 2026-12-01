@@ -6,13 +6,20 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
-import { digest } from '../packages/core/identity.js';
+import { Conflict, digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { Access } from '../packages/runtime/access.js';
+import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
 import { componentWorld, initializeFunctionArtifacts } from '../packages/runtime/component-functions.js';
+import { DataConnections } from '../packages/runtime/data-connections.js';
 import { openInstallation, checkInstallation } from '../packages/runtime/open-installation.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
-import { solutionOverlaySchema } from '../packages/runtime/solution-packages.js';
+import {
+  initializeSolutionPackages,
+  packageSolution,
+  resolveSolutionForCustomer,
+  solutionOverlaySchema,
+} from '../packages/runtime/solution-packages.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import pg from 'pg';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
@@ -131,18 +138,19 @@ try {
       if (manifest.format !== expectedFormat || manifest.kind !== expectedKind) {
         throw new Error(`Invalid hot-package manifest: expected ${expectedFormat} (${expectedKind})`);
       }
-      await db.query(
-        `CREATE TABLE IF NOT EXISTS ${db.schema}.vm_hot_packages (
-           archive_digest text PRIMARY KEY,
-           kind text NOT NULL,
-           product text NOT NULL,
-           version text NOT NULL,
-           manifest jsonb NOT NULL,
-           applied_at timestamptz NOT NULL DEFAULT now()
-         )`,
-      );
+      const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
+      for (const perm of ['manage_definition', 'edit_definition', 'ingest_source']) {
+        await db.query(
+          `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
+          [publisher.owner, model.document.id, perm],
+        );
+      }
+      const publisherAccess = await Access.load(db, publisher);
+      const currentActive = await metadata.active();
       const nextComponents: Record<string, unknown> = { ...(prior.components ?? {}) };
       const updatedReceipt: Record<string, unknown> = { ...prior };
+      let activated = currentActive;
+
       if (command === 'apply-overlay') {
         const rawOverlayBytes = await readFile(join(stageDir, 'overlay.json'));
         const overlaySha = createHash('sha256').update(rawOverlayBytes).digest('hex');
@@ -154,12 +162,96 @@ try {
         if (configDigest !== manifest.overlayConfigDigest) {
           throw new Error('Overlay config digest mismatch');
         }
-        await db.query(
-          `INSERT INTO ${db.schema}.vm_hot_packages (archive_digest, kind, product, version, manifest)
-           VALUES ($1, 'overlay', $2, $3, $4::jsonb)
-           ON CONFLICT (archive_digest) DO UPDATE SET applied_at = now()`,
-          [archiveDigest, manifest.product, manifest.version, JSON.stringify({ ...manifest, overlay: validatedOverlay })],
+        // Activate overlay through Foundry's native SolutionPackage + Metadata + DataConnections + CandidateBundles contract.
+        const currentDoc = currentActive.document;
+        const basePkg = packageSolution({
+          solutionId: 'eigos',
+          version: release.solutionVersion,
+          description: 'EIGOS published solution package',
+          ontologyPackage: {
+            format: 'eigos-ontology-package-v1',
+            ontology: currentDoc.id,
+            version: currentDoc.version,
+            digest: currentActive.digest,
+            document: currentDoc,
+          },
+          parameters: Object.entries(validatedOverlay.parameters).map(([paramName, paramVal]) => ({
+            name: paramName,
+            kind: typeof paramVal === 'number' ? 'number' : typeof paramVal === 'boolean' ? 'boolean' : 'string',
+            required: false,
+            description: `Customer overlay parameter ${paramName}`,
+          })),
+          pipelineTemplates: [],
+          requiredPolicies: [],
+          views: [],
+        });
+        const resolved = resolveSolutionForCustomer(basePkg, validatedOverlay);
+        if (resolved.resolvedOntologyDigest !== currentActive.digest) {
+          activated = await metadata.publish(resolved.resolvedDocument, installation.assemble(db), publisherAccess);
+          await installation.afterActivation?.(db, activated);
+          await publisherAccess.refresh();
+        }
+        if (resolved.dataConnections.length > 0) {
+          const dataConnections = new DataConnections(db);
+          for (const connSpec of resolved.dataConnections) {
+            await dataConnections.register(publisherAccess, activated, connSpec);
+          }
+        }
+        if (resolved.requiredPolicies.length > 0) {
+          const bundles = new CandidateBundles(db);
+          await bundles.setPolicy(publisherAccess, activated, {
+            requiredPolicies: resolved.requiredPolicies.map((p) =>
+              p.evaluatorKind ? { policy: p.policy, evaluatorKind: p.evaluatorKind } : p.policy,
+            ),
+          });
+        }
+        // Record immutable solution_installations row in Foundry's native table.
+        await initializeSolutionPackages(db);
+        const nextSeq = Number(
+          (
+            await db.query<{ next_seq: string }>(
+              `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_seq FROM ${db.schema}.solution_installations
+               WHERE owner=$1 AND customer_id=$2 AND solution_id=$3`,
+              [publisher.owner, validatedOverlay.customerId, 'eigos'],
+            )
+          ).rows[0]!.next_seq,
         );
+        await db.transaction(async (client) => {
+          await db.query(
+            `UPDATE ${db.schema}.solution_installations SET state='superseded'
+             WHERE owner=$1 AND customer_id=$2 AND solution_id=$3 AND state='installed'`,
+            [publisher.owner, validatedOverlay.customerId, 'eigos'],
+            client,
+          );
+          await db.query(
+            `INSERT INTO ${db.schema}.solution_installations (
+               id, sequence, owner, customer_id, ontology, solution_id, solution_version,
+               package_digest, overlay_digest, solution_config_digest, ontology_release,
+               bundle_digest, state, details, installed_by
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,'installed',$12::jsonb,$13)`,
+            [
+              randomUUID(),
+              nextSeq,
+              publisher.owner,
+              validatedOverlay.customerId,
+              activated.document.id,
+              'eigos',
+              release.solutionVersion,
+              resolved.packageDigest,
+              resolved.overlayDigest,
+              resolved.solutionConfigDigest,
+              activated.release,
+              JSON.stringify({
+                parameters: resolved.resolvedParameters,
+                connectionNames: resolved.dataConnections.map((c) => c.name),
+                pipelines: {},
+                views: resolved.views,
+              }),
+              publisher.owner,
+            ],
+            client,
+          );
+        });
         updatedReceipt.overlayDigest = archiveDigest;
         updatedReceipt.overlayConfigDigest = configDigest;
         nextComponents[manifest.product] = {
@@ -196,12 +288,41 @@ try {
            ON CONFLICT (sha256) DO NOTHING`,
           [wasmSha, wasmBytes, wasmBytes.length, componentWorld, uploadedBy],
         );
-        await db.query(
-          `INSERT INTO ${db.schema}.vm_hot_packages (archive_digest, kind, product, version, manifest)
-           VALUES ($1, 'function', $2, $3, $4::jsonb)
-           ON CONFLICT (archive_digest) DO UPDATE SET applied_at = now()`,
-          [archiveDigest, manifest.product, manifest.version, JSON.stringify(manifest)],
-        );
+        // Bind and publish the new WASM SHA-256 through Foundry's Metadata.publish() so live callers invoke it immediately.
+        const nextDoc = structuredClone(currentActive.document);
+        const existingIdx = nextDoc.functionTypes.findIndex((fn) => fn.apiName === manifest.name);
+        if (existingIdx >= 0) {
+          const existingFn = nextDoc.functionTypes[existingIdx]!;
+          nextDoc.functionTypes[existingIdx] = {
+            ...existingFn,
+            implementation: {
+              ...(existingFn.implementation ?? {
+                kind: 'component' as const,
+                limits: { fuel: 5_000_000, memoryMb: 16, deadlineMs: 5000, inputBytes: 65536, outputBytes: 65536 },
+              }),
+              kind: 'component' as const,
+              sha256: wasmSha,
+            },
+          };
+        } else if (manifest.functionDefinition && manifest.functionDefinition.apiName === manifest.name) {
+          nextDoc.functionTypes.push({
+            ...manifest.functionDefinition,
+            implementation: {
+              ...(manifest.functionDefinition.implementation ?? {
+                kind: 'component' as const,
+                limits: { fuel: 5_000_000, memoryMb: 16, deadlineMs: 5000, inputBytes: 65536, outputBytes: 65536 },
+              }),
+              kind: 'component' as const,
+              sha256: wasmSha,
+            },
+          });
+        } else {
+          throw new Error(
+            `Function "${manifest.name}" is not declared in active Ontology and manifest.functionDefinition was not provided`,
+          );
+        }
+        activated = await metadata.publish(nextDoc, installation.assemble(db), publisherAccess);
+        await installation.afterActivation?.(db, activated);
         nextComponents[manifest.product] = {
           version: manifest.version,
           archiveDigest,
@@ -209,6 +330,10 @@ try {
           kind: 'function',
         };
       }
+
+      updatedReceipt.release = activated.release;
+      updatedReceipt.projection = activated.projection;
+      updatedReceipt.bindings = digest(activated.bindings);
       updatedReceipt.components = nextComponents;
       const temp = receipt + '.' + randomUUID();
       await writeFile(temp, JSON.stringify(updatedReceipt) + '\n', { mode: 0o600 });
@@ -218,6 +343,11 @@ try {
       await rm(stageDir, { recursive: true, force: true });
     }
   } else if (installing) {
+    const migrationMode = z
+      .enum(['maintenance', 'online'])
+      .default(release.migration?.mode === 'online' ? 'online' : 'maintenance')
+      .parse(process.env.MDN_MIGRATION_MODE);
+    const isOnlineUpgrade = command === 'upgrade' && migrationMode === 'online';
     const marker = (await db.query('SELECT to_regclass($1) AS id', [db.schema + '.vm_installation'])).rows[0]!.id;
     if (
       marker &&
@@ -243,25 +373,53 @@ try {
         await host.stop();
       }
     }
-    await db.transaction(async (client) => {
-      await db.query(
-        `CREATE SCHEMA IF NOT EXISTS ${db.schema};
-        CREATE TABLE IF NOT EXISTS ${db.schema}.vm_installation(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),instance uuid NOT NULL)`,
-        [],
-        client,
-      );
-      await db.query(
-        `INSERT INTO ${db.schema}.vm_installation(instance) VALUES($1) ON CONFLICT DO NOTHING`,
-        [instance],
-        client,
-      );
-    });
-    const migrationMode = z
-      .enum(['maintenance', 'online'])
-      .default(release.migration?.mode === 'online' ? 'online' : 'maintenance')
-      .parse(process.env.MDN_MIGRATION_MODE);
+    if (!isOnlineUpgrade) {
+      await db.transaction(async (client) => {
+        await db.query(
+          `CREATE SCHEMA IF NOT EXISTS ${db.schema};
+          CREATE TABLE IF NOT EXISTS ${db.schema}.vm_installation(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),instance uuid NOT NULL)`,
+          [],
+          client,
+        );
+        await db.query(
+          `INSERT INTO ${db.schema}.vm_installation(instance) VALUES($1) ON CONFLICT DO NOTHING`,
+          [instance],
+          client,
+        );
+      });
+    }
     if (command === 'upgrade') {
       await upgradePublicationStorage(db, { mode: migrationMode });
+      if (isOnlineUpgrade) {
+        // Verify owner isolation RLS and runtime role grants via pure read-only catalog queries (zero ACCESS EXCLUSIVE locks).
+        const schemaName = db.schema.slice(1, -1);
+        const rlsCheck = await db.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean; has_policy: boolean }>(
+          `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+                  EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'eigos_owner_isolation') AS has_policy
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = ANY($2::text[])`,
+          [schemaName, ['objects', 'links', 'actions', 'scenario_objects', 'scenario_links', 'data_connections', 'pipeline_definitions', 'candidate_bundles', 'solution_installations']],
+        );
+        const missingRls = rlsCheck.rows
+          .filter((r) => !r.relrowsecurity || !r.relforcerowsecurity || !r.has_policy)
+          .map((r) => r.relname);
+        if (rlsCheck.rows.length < 9 || missingRls.length > 0) {
+          throw new Conflict(
+            `Online upgrade refused: owner isolation RLS requires maintenance-mode install (${missingRls.join(',') || 'missing_tables'})`,
+          );
+        }
+        const privCheck = await db.query<{ ok: boolean }>(
+          `SELECT has_schema_privilege($1, $2, 'USAGE')
+              AND to_regclass($3) IS NOT NULL
+              AND has_table_privilege($1, $4, 'SELECT,INSERT,UPDATE,DELETE') AS ok`,
+          [runtimeRole, schemaName, `${db.schema}.account_provider_credentials`, `${db.schema}.objects`],
+        );
+        if (!privCheck.rows[0]?.ok) {
+          throw new Conflict('Online upgrade refused: runtime role grants require maintenance-mode refresh');
+        }
+      }
       await installation.upgradeData?.(db, installation.model);
     } else await db.initialize();
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
@@ -277,8 +435,10 @@ try {
       active = await metadata.publish(model.document, installation.assemble(db), await Access.load(db, publisher));
     }
     await installation.afterActivation?.(db, active);
-    await installOwnerIsolation(db);
-    await db.transaction((client) => grantVmRuntime(db, runtimeRole, client));
+    if (!isOnlineUpgrade) {
+      await installOwnerIsolation(db);
+      await db.transaction((client) => grantVmRuntime(db, runtimeRole, client));
+    }
     if (native) {
       const role = z
         .string()

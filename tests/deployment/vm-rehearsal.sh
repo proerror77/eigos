@@ -166,7 +166,7 @@ controller events "$retry" | jq -e 'map(.state)==["planned","applying","uncertai
 # Rehearse zero-downtime customer Overlay hot-apply on the live systemd VM without restarting Gateway PID!
 gateway_pid_before=$(systemctl show --property=MainPID --value eigos@gateway.service)
 cat >"$work/overlay.json" <<'JSON'
-{"format":"mdn-solution-overlay-v1","customerId":"ci-rehearsal","parameters":{"tier":"enterprise"},"dataConnections":[],"datasourcePropertyOverrides":{},"pipelineInputOverrides":{},"extraRequiredPolicies":[]}
+{"format":"mdn-solution-overlay-v1","customerId":"ci-rehearsal","parameters":{"tier":"enterprise"},"dataConnections":[],"datasourcePropertyOverrides":{},"pipelineInputOverrides":{},"extraRequiredPolicies":[{"policy":"overlay_rehearsal_gate","evaluatorKind":"static_check"}]}
 JSON
 node scripts/package-overlay.mjs "$work/overlay.json" "$work/overlay.tar.gz" --version=1.0.0 >"$work/overlay-pkg.json"
 ov_sha=$(jq -er .archiveDigest "$work/overlay-pkg.json")
@@ -175,6 +175,11 @@ sudo MDN_PRODUCT_KIND=overlay /usr/local/sbin/eigos-rollout apply rehearsal "$ov
 gateway_pid_after=$(systemctl show --property=MainPID --value eigos@gateway.service)
 [[ $gateway_pid_before == "$gateway_pid_after" ]]
 jq -e --arg sha "$ov_sha" --arg cfg "$ov_cfg" '.digest==$sha and .installation.overlayDigest==$sha and .installation.overlayConfigDigest==$cfg' "$work/overlay-applied.json" >/dev/null
+# Confirm overlay was activated in Foundry's native tables (bundle_evaluation_policy + solution_installations)
+docker exec "$POSTGRES_CONTAINER" psql -U postgres -d vm_rehearsal -tAc \
+  "SELECT COUNT(*) FROM eigos.solution_installations WHERE customer_id='ci-rehearsal' AND state='installed'" | grep -qx '1'
+docker exec "$POSTGRES_CONTAINER" psql -U postgres -d vm_rehearsal -tAc \
+  "SELECT required_policies::text FROM eigos.bundle_evaluation_policy WHERE ontology='Eigos'" | grep -q 'overlay_rehearsal_gate'
 
 # Emit a signed mdn-fleet-report-v1 snapshot and confirm Hub Fleet Registry verifies in_sync.
 candidate_release=$(jq -er .installation.release "$work/candidate.json")

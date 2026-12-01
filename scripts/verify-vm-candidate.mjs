@@ -28,6 +28,9 @@ assert.equal(release.source, source);
 assert.equal(release.platform, 'linux-x64');
 assert.equal(release.solutionVersion, JSON.parse(await readFile('package.json', 'utf8')).version);
 assert.deepEqual(release.foundry, JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8')));
-assert.ok(release.compatibility?.foundry && release.migration?.mode === 'maintenance');
+assert.ok(
+  release.compatibility?.foundry &&
+    (release.migration?.mode === 'online' || release.migration?.mode === 'maintenance'),
+);
 for (const key of ['kernel', 'function-host']) assert.match(release.native[key].sha256, /^[a-f0-9]{64}$/);
 console.log('Verified EIGOS VM archive ' + digest + ' for ' + source);

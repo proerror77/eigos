@@ -28,7 +28,12 @@ const { positional, flags } = parseFlags(process.argv.slice(2));
 const [wasmInput, outputTar] = positional;
 const name = flags.name ? String(flags.name) : '';
 if (!wasmInput || !outputTar || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(name)) {
-  throw new Error('Usage: node scripts/package-function.mjs <component.wasm> <output.tar.gz> --name=<fn-name> [--version=1.0.0]');
+  throw new Error('Usage: node scripts/package-function.mjs <component.wasm> <output.tar.gz> --name=<fn-name> [--version=1.0.0] [--definition=<fn-def.json>]');
+}
+
+const functionDefinition = flags.definition ? JSON.parse(await readFile(resolve(String(flags.definition)), 'utf8')) : null;
+if (functionDefinition && functionDefinition.apiName !== name) {
+  throw new Error(`Function definition apiName "${functionDefinition.apiName}" does not match --name "${name}"`);
 }
 
 const version = String(flags.version ?? '1.0.0');
@@ -60,6 +65,7 @@ try {
     wasmSha256,
     size: wasmBytes.length,
     world: COMPONENT_WORLD,
+    ...(functionDefinition ? { functionDefinition } : {}),
     compatibility: {
       eigos: `>=${pkg.version} <1.0.0`,
       foundry: `>=${foundryManifest.version} <1.0.0`,
