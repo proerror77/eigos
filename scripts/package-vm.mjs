@@ -3,9 +3,23 @@ import { cp, mkdir, readFile, readdir, writeFile, chmod } from 'node:fs/promises
 import { dirname, join, resolve } from 'node:path';
 import { inventory, treeDigest, sha256 } from '../deploy/vm/install.mjs';
 import { Ontology } from '../dist/packages/ontology/model.js';
+import { assessReleaseMigrationMode } from '../dist/packages/runtime/online-migration.js';
 import { businessDefinition } from '../dist/packages/solutions/eigos/definition.js';
 
-const [destination, definitionFile] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let baselineFile = process.env.EIGOS_BASELINE_ONTOLOGY;
+let baselineReleaseFile = process.env.EIGOS_BASELINE_RELEASE;
+const positional = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  if (rawArgs[i] === '--baseline' && rawArgs[i + 1]) {
+    baselineFile = rawArgs[++i];
+  } else if (rawArgs[i] === '--baseline-release' && rawArgs[i + 1]) {
+    baselineReleaseFile = rawArgs[++i];
+  } else {
+    positional.push(rawArgs[i]);
+  }
+}
+const [destination, definitionFile] = positional;
 const root = resolve(destination ?? 'dist/vm');
 await mkdir(root); // Fresh output only.
 const core = join(root, 'engine'),
@@ -69,7 +83,38 @@ for (const [name, variable] of [
   }
 }
 if (Object.keys(native).length === 1) throw new Error('Supply both native binaries for the native VM profile');
+const engineDigest = treeDigest(await inventory(core));
+const solutionDigest = treeDigest(await inventory(solution));
 const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
+let migration = {
+  mode: 'maintenance',
+  reversible: false,
+  minFromVersion: '0.1.0',
+};
+if (baselineFile) {
+  const baselineDoc = JSON.parse(await readFile(baselineFile, 'utf8'));
+  const assessment = assessReleaseMigrationMode({
+    baseline: new Ontology(baselineDoc),
+    candidate: model,
+  });
+  const reasons = [...assessment.reasons];
+  let mode = assessment.mode;
+  let reversible = assessment.reversible;
+  if (baselineReleaseFile) {
+    const baselineRelease = JSON.parse(await readFile(baselineReleaseFile, 'utf8'));
+    if (baselineRelease.engine !== engineDigest || baselineRelease.solution !== solutionDigest) {
+      mode = 'maintenance';
+      reversible = false;
+      reasons.push('Runtime implementation digest (engine/solution) changed; online upgrade requires matching runtimeId or maintenance window');
+    }
+  }
+  migration = {
+    mode,
+    reversible,
+    minFromVersion: '0.1.0',
+    ...(reasons.length ? { reasons } : {}),
+  };
+}
 const release = {
   format: 'eigos-vm-v1',
   solutionId: 'eigos',
@@ -78,20 +123,16 @@ const release = {
   source: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
   platform: process.platform + '-' + process.arch,
   native: Object.keys(native).length ? native : null,
-  engine: treeDigest(await inventory(core)),
-  solution: treeDigest(await inventory(solution)),
+  engine: engineDigest,
+  solution: solutionDigest,
   ontology: { id: model.document.id, version: model.document.version, digest: model.digest },
   compatibility: {
     foundry: `>=${foundryManifest.version} <1.0.0`,
     node: runtimePackage.engines?.node ?? '>=22.13.0',
     postgres: '>=17.0.0',
-    apollo: '>=0.1.0 <1.0.0',
+    apollo: '>=0.6.2 <1.0.0',
   },
-  migration: {
-    mode: 'maintenance',
-    reversible: false,
-    minFromVersion: '0.1.0',
-  },
+  migration,
 };
 await writeFile(join(root, 'release.json'), JSON.stringify(release, null, 2) + '\n');
 await cp('deploy/vm/install.mjs', join(root, 'install.mjs'));

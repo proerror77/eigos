@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { Ontology } from '../packages/ontology/model.js';
+import { Access, setGrants } from '../packages/runtime/access.js';
+import {
+  ComponentPackageApplier,
+  createOverlayPackageManifest,
+  listAppliedComponentPackages,
+} from '../packages/runtime/component-packages.js';
+import { Database } from '../packages/runtime/database.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import {
+  assessReleaseMigrationMode,
+  listAppliedSchemaMigrations,
+} from '../packages/runtime/online-migration.js';
+import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { businessDefinition } from '../packages/solutions/eigos/definition.js';
+import { eigosInstallation } from '../packages/solutions/eigos/installation.js';
+import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
+
+const baseDbUrl = process.env.EIGOS_TEST_DATABASE_URL!;
+
+test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock safety, release mode auto-assessment, and runtime least-privilege read access to migration/component ledgers', async t => {
+  const schema = 'eigos_online_' + randomUUID().replaceAll('-', '').slice(0, 14);
+  const role = 'eigos_rt_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const db = new Database(baseDbUrl, schema);
+  t.after(async () => {
+    await db.query(`REVOKE ALL ON ALL TABLES IN SCHEMA "${schema}" FROM "${role}"`).catch(() => {});
+    await db.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA "${schema}" FROM "${role}"`).catch(() => {});
+    await db.query(`REVOKE ALL ON SCHEMA "${schema}" FROM "${role}"`).catch(() => {});
+    await db.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => {});
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await db.close();
+  });
+
+  await db.query(`CREATE SCHEMA "${schema}"`);
+  await db.initialize();
+
+  const installation = await eigosInstallation();
+  const metadata = new Metadata(db, installation.model.document.id);
+  const bindings = installation.assemble(db);
+  await setGrants(db, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
+  const access = await Access.load(db, { owner: 'deployment', scopes: [] });
+  const v1 = await metadata.publish(businessDefinition, bindings, access);
+  await installOwnerIsolation(db);
+
+  // Verify release mode auto-assessment on live Eigos businessDefinition
+  const additiveDoc = structuredClone(businessDefinition);
+  additiveDoc.version = `${businessDefinition.version}-online-test`;
+  additiveDoc.objectTypes[0]!.properties.optionalOnlineProbe = {
+    description: 'Additive optional field for online migration verification',
+    schema: { type: 'string' },
+    required: false,
+  };
+  const onlineAssessment = assessReleaseMigrationMode({
+    baseline: new Ontology(businessDefinition),
+    candidate: new Ontology(additiveDoc),
+  });
+  assert.equal(onlineAssessment.mode, 'online');
+  assert.equal(onlineAssessment.reversible, true);
+
+  const breakingDoc = structuredClone(businessDefinition);
+  breakingDoc.version = `${businessDefinition.version}-breaking-test`;
+  const targetObj = breakingDoc.objectTypes[0]!;
+  targetObj.properties.requiredBreakingField = {
+    description: 'New required property forces maintenance migration',
+    schema: { type: 'string' },
+    required: true,
+  };
+  for (const ds of breakingDoc.dataSources) {
+    if (ds.objectType === targetObj.apiName) {
+      ds.properties.requiredBreakingField = 'required_breaking_field';
+    }
+  }
+  const breakingAssessment = assessReleaseMigrationMode({
+    baseline: new Ontology(businessDefinition),
+    candidate: new Ontology(breakingDoc),
+  });
+  assert.equal(breakingAssessment.mode, 'maintenance');
+  assert.equal(breakingAssessment.reversible, false);
+
+  // Open concurrent ROW EXCLUSIVE transaction on objects while online storage upgrade + online RLS + online publish run!
+  const writer = await db.pool.connect();
+  try {
+    await writer.query('BEGIN');
+    await writer.query(
+      `INSERT INTO "${schema}".objects (projection, owner, type, id, revision, properties)
+       VALUES ($1, 'user:live-writer', 'Traveler', 'trav-online-1', 1, '{"id":"trav-online-1","name":"Live"}'::jsonb)`,
+      [v1.projection],
+    );
+
+    const upgradeRes = await upgradePublicationStorage(db, { mode: 'online', lockTimeoutMs: 500, maxLockAttempts: 2 });
+    assert.equal(upgradeRes.mode, 'online');
+
+    const rlsRes = await installOwnerIsolation(db, { mode: 'online', lockTimeoutMs: 500, maxLockAttempts: 2 });
+    assert.deepEqual(rlsRes.updatedTables, [], 'Unchanged EIGOS RLS tables must take zero locks in online mode');
+
+    const v2 = await metadata.publish(additiveDoc, bindings, access, undefined, { online: true });
+    assert.equal(v2.projection, v1.projection, 'Online EIGOS publish must reuse active projection in place');
+
+    await writer.query('COMMIT');
+  } finally {
+    writer.release();
+  }
+
+  const migrations = await listAppliedSchemaMigrations(db);
+  assert.ok(migrations.some(m => m.id === '0.13.0-applied-component-packages'));
+
+  // Verify live Eigos Overlay hot-apply and rollback via ComponentPackageApplier
+  const applier = new ComponentPackageApplier(db);
+  const firstDatasource = businessDefinition.dataSources[0]!;
+  const firstProp = Object.keys(firstDatasource.properties)[0]!;
+  const overlayManifest = createOverlayPackageManifest({
+    product: 'eigos-overlay-acme',
+    version: '1.0.0',
+    solutionId: 'eigos',
+    ontology: 'Eigos',
+    overlay: {
+      format: 'mdn-solution-overlay-v1',
+      customerId: 'acme',
+      parameters: { tier: 'enterprise' },
+      dataConnections: [],
+      datasourcePropertyOverrides: { [firstDatasource.apiName]: { [firstProp]: `acme_${firstProp}` } },
+      pipelineInputOverrides: {},
+      extraRequiredPolicies: [],
+    },
+    compatibility: { foundry: '>=0.13.0 <1.0.0', apollo: '>=0.6.2 <1.0.0' },
+  });
+  const applied = await applier.applyOverlayPackage(metadata, bindings, access, { manifest: overlayManifest });
+  assert.equal(applied.projection, v1.projection, 'Overlay hot-apply must reuse projection in place');
+  const activeComponents = await listAppliedComponentPackages(db, 'Eigos');
+  assert.equal(activeComponents.length, 1);
+  assert.equal(activeComponents[0]!.product, 'eigos-overlay-acme');
+
+  const rolledBack = await applier.rollbackComponentPackage(metadata, bindings, access, {
+    ontology: 'Eigos',
+    kind: 'overlay',
+    product: 'eigos-overlay-acme',
+  });
+  assert.equal(rolledBack.projection, v1.projection);
+  assert.equal((await listAppliedComponentPackages(db, 'Eigos')).length, 0);
+
+  // Verify grantVmRuntime keeps schema_migrations and applied_component_* strictly SELECT-only for runtime role
+  await db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'test-pw' NOSUPERUSER NOBYPASSRLS`);
+  await db.transaction(client => grantVmRuntime(db, role, client));
+  for (const tbl of ['schema_migrations', 'applied_component_packages', 'applied_component_history']) {
+    const { rows: [p] } = await db.query<{ sel: boolean; ins: boolean; upd: boolean; del: boolean }>(
+      `SELECT has_table_privilege($1,$2,'SELECT') AS sel,
+              has_table_privilege($1,$2,'INSERT') AS ins,
+              has_table_privilege($1,$2,'UPDATE') AS upd,
+              has_table_privilege($1,$2,'DELETE') AS del`,
+      [role, `"${schema}".${tbl}`],
+    );
+    assert.equal(p?.sel, true, `runtime role must read ${tbl}`);
+    assert.equal(p?.ins, false, `runtime role must not INSERT into ${tbl}`);
+    assert.equal(p?.upd, false, `runtime role must not UPDATE ${tbl}`);
+    assert.equal(p?.del, false, `runtime role must not DELETE from ${tbl}`);
+  }
+});

@@ -1,12 +1,21 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { Access } from '../packages/runtime/access.js';
+import { ComponentFunctions } from '../packages/runtime/component-functions.js';
+import {
+  ComponentPackageApplier,
+  createOverlayPackageManifest,
+} from '../packages/runtime/component-packages.js';
+import { configuredDataConnectionOptions } from '../packages/runtime/data-connections.js';
+import { canReuseProjectionInPlace } from '../packages/runtime/metadata.js';
 import { openInstallation, checkInstallation } from '../packages/runtime/open-installation.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
@@ -21,8 +30,20 @@ import { startWorker } from './worker/start.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const command = process.argv[2];
-if (!command || !['install', 'upgrade', 'verify', 'gateway', 'worker', 'indexer'].includes(command))
-  throw new Error('Choose install, upgrade, verify, gateway, worker or indexer');
+const validCommands = [
+  'install',
+  'upgrade',
+  'apply-function',
+  'apply-overlay',
+  'rollback-component',
+  'verify',
+  'gateway',
+  'worker',
+  'indexer',
+] as const;
+if (!command || !(validCommands as readonly string[]).includes(command))
+  throw new Error('Choose install, upgrade, apply-function, apply-overlay, rollback-component, verify, gateway, worker or indexer');
+const migrationMode = z.enum(['maintenance', 'online']).default('maintenance').parse(process.env.MDN_MIGRATION_MODE);
 const instance = z.uuid().parse(process.env.EIGOS_INSTALLATION_ID);
 const roleName = z.string().regex(/^[a-z][a-z0-9_]{0,62}$/);
 const runtimeRole = roleName.parse(process.env.EIGOS_RUNTIME_ROLE);
@@ -82,8 +103,54 @@ if (
 }
 
 const { db, metadata } = openInstallation(installation);
+const isComponentOp =
+  command === 'apply-function' || command === 'apply-overlay' || command === 'rollback-component';
 const installing = command === 'install' || command === 'upgrade';
-const lock = installing ? await db.pool.connect() : undefined;
+const lock = installing || isComponentOp ? await db.pool.connect() : undefined;
+
+async function extractSafePackageDir(inputPath: string): Promise<{ dir: string; archiveDigest: string; cleanup: () => Promise<void> }> {
+  const resolved = resolve(inputPath);
+  const info = await stat(resolved);
+  if (info.isDirectory()) {
+    const manifestBytes = await readFile(join(resolved, 'manifest.json')).catch(() => readFile(join(resolved, 'overlay.json')));
+    return {
+      dir: resolved,
+      archiveDigest: createHash('sha256').update(manifestBytes).digest('hex'),
+      cleanup: async () => {},
+    };
+  }
+  const archiveBytes = await readFile(resolved);
+  const archiveDigest = createHash('sha256').update(archiveBytes).digest('hex');
+  const tempDir = await mkdtemp(join(tmpdir(), 'eigos-comp-'));
+  try {
+    const entries = execFileSync('tar', ['-tzf', resolved], { encoding: 'utf8' })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const entry of entries) {
+      if (entry.startsWith('/') || entry.split('/').includes('..')) {
+        throw new Error(`Unsafe archive entry rejected: ${entry}`);
+      }
+    }
+    execFileSync('tar', ['-xzf', resolved, '-C', tempDir, '--no-same-owner', '--no-same-permissions']);
+    const assertNoSymlinks = async (dir: string) => {
+      for (const item of await readdir(dir)) {
+        const full = join(dir, item);
+        const st = await lstat(full);
+        if (st.isSymbolicLink()) throw new Error(`Symlink rejected in component archive: ${item}`);
+        if (st.isDirectory()) await assertNoSymlinks(full);
+      }
+    };
+    await assertNoSymlinks(tempDir);
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+  return {
+    dir: tempDir,
+    archiveDigest,
+    cleanup: () => rm(tempDir, { recursive: true, force: true }),
+  };
+}
 try {
   if (lock) await lock.query('SELECT pg_advisory_lock(hashtextextended($1,0))', [db.lockKey('vm-install')]);
   const prior = await readFile(receipt, 'utf8')
@@ -148,8 +215,10 @@ try {
         client,
       );
     });
-    if (command === 'upgrade') { await upgradePublicationStorage(db); await installation.upgradeData?.(db,installation.model); }
-    else await db.initialize();
+    if (command === 'upgrade') {
+      await upgradePublicationStorage(db, { mode: migrationMode });
+      await installation.upgradeData?.(db, installation.model);
+    } else await db.initialize();
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
     await db.query(
       `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) VALUES($1,$2,'manage_definition') ON CONFLICT DO NOTHING`,
@@ -158,12 +227,79 @@ try {
     const present = (await db.query(`SELECT release FROM ${db.schema}.ontology WHERE id=$1`, [model.document.id]))
       .rows[0];
     let active = present ? await metadata.get(present.release) : undefined;
+    let publishedBase = false;
     if (!active || active.digest !== model.digest || active.runtimeId !== db.runtimeId) {
       if (active && command !== 'upgrade') throw new Error('Use upgrade for an existing publication');
-      active = await metadata.publish(model.document, installation.assemble(db), await Access.load(db, publisher));
+      if (command === 'upgrade' && migrationMode === 'online') {
+        if (!active) throw new Error('Online upgrade requires an existing active publication');
+        if (active.runtimeId !== db.runtimeId) {
+          throw new Error(
+            'Online upgrade requires matching runtimeId while existing services are running; re-run with MDN_MIGRATION_MODE=maintenance',
+          );
+        }
+        if (!canReuseProjectionInPlace(active, model)) {
+          throw new Error(
+            'Online migration requires an in-place compatible Ontology evolution; re-run with MDN_MIGRATION_MODE=maintenance',
+          );
+        }
+        active = await metadata.publish(
+          model.document,
+          installation.assemble(db),
+          await Access.load(db, publisher),
+          undefined,
+          { online: true },
+        );
+      } else {
+        active = await metadata.publish(model.document, installation.assemble(db), await Access.load(db, publisher));
+      }
+      publishedBase = true;
+    }
+    if (command === 'upgrade' && publishedBase) {
+      // Reconcile DB component ledger alongside the receipt when a full base upgrade replaces hot-applied components.
+      await db.transaction(async (client) => {
+        const reg = (
+          await db.query(`SELECT to_regclass($1) AS reg`, [`${db.schema}.applied_component_packages`], client)
+        ).rows[0]?.reg;
+        if (!reg) return;
+        const stale = (
+          await db.query(
+            `SELECT kind, product, version, package_digest, archive_digest, active_release
+               FROM ${db.schema}.applied_component_packages
+              WHERE ontology = $1`,
+            [model.document.id],
+            client,
+          )
+        ).rows;
+        for (const row of stale) {
+          await db.query(
+            `INSERT INTO ${db.schema}.applied_component_history
+               (ontology, kind, product, action, version, package_digest, archive_digest, active_release, previous_release, applied_by)
+             VALUES ($1, $2, $3, 'rollback', $4, $5, $6, $7, $8, $9)`,
+            [
+              model.document.id,
+              row.kind,
+              row.product,
+              row.version,
+              row.package_digest,
+              row.archive_digest,
+              active.release,
+              row.active_release,
+              publisher.owner,
+            ],
+            client,
+          );
+        }
+        if (stale.length > 0) {
+          await db.query(
+            `DELETE FROM ${db.schema}.applied_component_packages WHERE ontology = $1`,
+            [model.document.id],
+            client,
+          );
+        }
+      });
     }
     await installation.afterActivation?.(db, active);
-    await installOwnerIsolation(db);
+    await installOwnerIsolation(db, { mode: command === 'upgrade' ? migrationMode : 'maintenance' });
     await db.transaction((client) => grantVmRuntime(db, runtimeRole, client));
     if (native) {
       const role = z
@@ -183,6 +319,14 @@ try {
         GRANT SELECT ON ${['storage_identity', 'vm_installation', 'objects', 'links', 'releases', 'edit_history', 'link_history', 'change_commits', 'time_series_points', 'scenarios', 'scenario_objects', 'scenario_links', 'organizations', 'organization_members'].map((t) => db.schema + '.' + t).join(',')} TO "${role}"`);
     }
     const actual = await storage();
+    const preservedComponents = !publishedBase && prior?.components ? { components: prior.components } : {};
+    const preservedDigests = !publishedBase
+      ? {
+          ...(prior?.functionDigest ? { functionDigest: prior.functionDigest } : {}),
+          ...(prior?.overlayDigest ? { overlayDigest: prior.overlayDigest } : {}),
+          ...(prior?.overlayConfigDigest ? { overlayConfigDigest: prior.overlayConfigDigest } : {}),
+        }
+      : {};
     const result = {
       ...release,
       instance,
@@ -194,15 +338,159 @@ try {
       postgres: actual.postgres,
       release: active.release,
       projection: active.projection,
+      activeDefinition: active.digest,
       bindings: digest(active.bindings),
       runtime: db.runtimeId,
+      migrationMode: command === 'upgrade' ? migrationMode : 'maintenance',
+      ...preservedDigests,
+      ...preservedComponents,
     };
     // A role can only start after the complete installation has an atomic receipt.
     const temp = receipt + '.' + randomUUID();
     await writeFile(temp, JSON.stringify(result) + '\n', { mode: 0o600 });
     await rename(temp, receipt);
     console.log(JSON.stringify(result));
+  } else if (isComponentOp) {
+    if (!prior) throw new Error('Component hot-apply requires an existing VM installation receipt');
+    if (command === 'apply-function' && !native) {
+      throw new Error('apply-function requires a native VM release with bin/function-host');
+    }
+    const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'] };
+    const access = await Access.load(db, publisher);
+    const bindings = installation.assemble(db);
+    const dataConnections = configuredDataConnectionOptions(process.env);
+    const componentFunctions = native ? new ComponentFunctions(db) : undefined;
+    const applier = new ComponentPackageApplier(db, {
+      ...(componentFunctions ? { componentFunctions } : {}),
+      ...(dataConnections ? { dataConnections } : {}),
+    });
+    const existingComponents = { ...(prior.components ?? {}) } as Record<string, Record<string, unknown>>;
+    let nextReceipt: Record<string, unknown>;
+    if (command === 'apply-function') {
+      const pkgArg = process.argv[3];
+      if (!pkgArg) throw new Error('Usage: apply-function <package.tar.gz|dir>');
+      const pkg = await extractSafePackageDir(pkgArg);
+      try {
+        const manifest = JSON.parse(await readFile(join(pkg.dir, 'manifest.json'), 'utf8'));
+        const wasmPath = resolve(pkg.dir, String(manifest.wasmFile ?? 'function.wasm'));
+        if (!wasmPath.startsWith(pkg.dir + '/')) throw new Error('wasmFile escapes package directory');
+        const wasmBytes = await readFile(wasmPath);
+        const applied = await applier.applyFunctionPackage(metadata, bindings, access, {
+          manifest,
+          wasmBytes,
+          archiveDigest: pkg.archiveDigest,
+        });
+        const active = await metadata.active(model.document.id);
+        await installation.afterActivation?.(db, active);
+        existingComponents[applied.product] = {
+          kind: 'function',
+          version: applied.version,
+          packageDigest: applied.packageDigest,
+          archiveDigest: pkg.archiveDigest,
+          release: applied.release,
+          wasmSha256: applied.wasmSha256,
+        };
+        nextReceipt = {
+          ...prior,
+          release: active.release,
+          projection: active.projection,
+          activeDefinition: active.digest,
+          bindings: digest(active.bindings),
+          functionDigest: pkg.archiveDigest,
+          components: existingComponents,
+        };
+      } finally {
+        await pkg.cleanup();
+      }
+    } else if (command === 'apply-overlay') {
+      const pkgArg = process.argv[3];
+      if (!pkgArg) throw new Error('Usage: apply-overlay <package.tar.gz|dir>');
+      const pkg = await extractSafePackageDir(pkgArg);
+      try {
+        let manifest: unknown;
+        try {
+          manifest = JSON.parse(await readFile(join(pkg.dir, 'manifest.json'), 'utf8'));
+        } catch {
+          const rawOverlay = JSON.parse(await readFile(join(pkg.dir, 'overlay.json'), 'utf8'));
+          manifest = createOverlayPackageManifest({
+            product: process.env.MDN_PRODUCT_NAME || `${release.solutionId ?? 'eigos'}-overlay-${rawOverlay.customerId}`,
+            version: '1.0.0',
+            solutionId: release.solutionId ?? 'eigos',
+            ontology: model.document.id,
+            overlay: rawOverlay,
+            compatibility: { foundry: `>=${release.foundry?.version ?? '0.13.0'} <1.0.0` },
+          });
+        }
+        const applied = await applier.applyOverlayPackage(metadata, bindings, access, {
+          manifest,
+          archiveDigest: pkg.archiveDigest,
+        });
+        const active = await metadata.active(model.document.id);
+        await installation.afterActivation?.(db, active);
+        existingComponents[applied.product] = {
+          kind: 'overlay',
+          version: applied.version,
+          packageDigest: applied.packageDigest,
+          archiveDigest: pkg.archiveDigest,
+          release: applied.release,
+          overlayDigest: applied.overlayDigest,
+        };
+        nextReceipt = {
+          ...prior,
+          release: active.release,
+          projection: active.projection,
+          activeDefinition: active.digest,
+          bindings: digest(active.bindings),
+          overlayDigest: pkg.archiveDigest,
+          overlayConfigDigest: applied.overlayDigest,
+          components: existingComponents,
+        };
+      } finally {
+        await pkg.cleanup();
+      }
+    } else {
+      const kind = z.enum(['function', 'overlay']).parse(process.argv[3]);
+      const product = z.string().min(1).max(64).parse(process.argv[4]);
+      await applier.rollbackComponentPackage(metadata, bindings, access, {
+        ontology: model.document.id,
+        kind,
+        product,
+      });
+      const active = await metadata.active(model.document.id);
+      await installation.afterActivation?.(db, active);
+      delete existingComponents[product];
+      const remainingFns = Object.values(existingComponents).filter((c) => c.kind === 'function');
+      const remainingOverlays = Object.values(existingComponents).filter((c) => c.kind === 'overlay');
+      const baseNext: Record<string, unknown> = {
+        ...prior,
+        release: active.release,
+        projection: active.projection,
+        activeDefinition: active.digest,
+        bindings: digest(active.bindings),
+        components: existingComponents,
+      };
+      if (remainingFns.length) {
+        baseNext.functionDigest = remainingFns[remainingFns.length - 1]!.archiveDigest;
+      } else {
+        delete baseNext.functionDigest;
+      }
+      if (remainingOverlays.length) {
+        baseNext.overlayDigest = remainingOverlays[remainingOverlays.length - 1]!.archiveDigest;
+        baseNext.overlayConfigDigest = remainingOverlays[remainingOverlays.length - 1]!.overlayDigest;
+      } else {
+        delete baseNext.overlayDigest;
+        delete baseNext.overlayConfigDigest;
+      }
+      nextReceipt = baseNext;
+    }
+    const temp = receipt + '.' + randomUUID();
+    await writeFile(temp, JSON.stringify(nextReceipt) + '\n', { mode: 0o600 });
+    await rename(temp, receipt);
+    console.log(JSON.stringify(nextReceipt));
   } else {
+    if (prior.activeDefinition && typeof prior.activeDefinition === 'string') {
+      installation.expectedDefinition = prior.activeDefinition;
+    }
     if (
       (await db.query('SELECT current_user AS role')).rows[0]!.role !== prior.runtimeRole ||
       runtimeRole !== prior.runtimeRole
