@@ -48,7 +48,7 @@ if (!product || !version || !outFile) {
 const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
 const compatibility = {
   foundry: `>=${foundryManifest.version} <1.0.0`,
-  apollo: '>=0.6.0 <1.0.0',
+  apollo: '>=0.6.2 <1.0.0',
 };
 
 const stage = await mkdtemp(join(tmpdir(), `eigos-pkg-${kind}-`));

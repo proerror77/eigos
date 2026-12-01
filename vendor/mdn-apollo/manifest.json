@@ -1,7 +1,7 @@
 {
-  "version": "0.6.0",
-  "source": "7d95ac702f43d63ee75bcb2e0a486e07f8325743",
+  "version": "0.6.2",
+  "source": "7db673371881ec3d3dd2aadacda72eedb67c3fe4",
   "artifacts": {
-    "mdn-apollo-0.6.0.tgz": "5a6307143b97f5d9862b2e44995f8cbec89200ba3a93fbc106ca4eb5d1d0918e"
+    "mdn-apollo-0.6.2.tgz": "bcd6ce924f69bc4a718c2750af728e612c4ac91deee095eda382e5d606fe9413"
   }
 }

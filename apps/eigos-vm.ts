@@ -232,6 +232,11 @@ try {
       if (active && command !== 'upgrade') throw new Error('Use upgrade for an existing publication');
       if (command === 'upgrade' && migrationMode === 'online') {
         if (!active) throw new Error('Online upgrade requires an existing active publication');
+        if (active.runtimeId !== db.runtimeId) {
+          throw new Error(
+            'Online upgrade requires matching runtimeId while existing services are running; re-run with MDN_MIGRATION_MODE=maintenance',
+          );
+        }
         if (!canReuseProjectionInPlace(active, model)) {
           throw new Error(
             'Online migration requires an in-place compatible Ontology evolution; re-run with MDN_MIGRATION_MODE=maintenance',
@@ -248,6 +253,50 @@ try {
         active = await metadata.publish(model.document, installation.assemble(db), await Access.load(db, publisher));
       }
       publishedBase = true;
+    }
+    if (command === 'upgrade' && publishedBase) {
+      // Reconcile DB component ledger alongside the receipt when a full base upgrade replaces hot-applied components.
+      await db.transaction(async (client) => {
+        const reg = (
+          await db.query(`SELECT to_regclass($1) AS reg`, [`${db.schema}.applied_component_packages`], client)
+        ).rows[0]?.reg;
+        if (!reg) return;
+        const stale = (
+          await db.query(
+            `SELECT kind, product, version, package_digest, archive_digest, active_release
+               FROM ${db.schema}.applied_component_packages
+              WHERE ontology = $1`,
+            [model.document.id],
+            client,
+          )
+        ).rows;
+        for (const row of stale) {
+          await db.query(
+            `INSERT INTO ${db.schema}.applied_component_history
+               (ontology, kind, product, action, version, package_digest, archive_digest, active_release, previous_release, applied_by)
+             VALUES ($1, $2, $3, 'rollback', $4, $5, $6, $7, $8, $9)`,
+            [
+              model.document.id,
+              row.kind,
+              row.product,
+              row.version,
+              row.package_digest,
+              row.archive_digest,
+              active.release,
+              row.active_release,
+              publisher.owner,
+            ],
+            client,
+          );
+        }
+        if (stale.length > 0) {
+          await db.query(
+            `DELETE FROM ${db.schema}.applied_component_packages WHERE ontology = $1`,
+            [model.document.id],
+            client,
+          );
+        }
+      });
     }
     await installation.afterActivation?.(db, active);
     await installOwnerIsolation(db, { mode: command === 'upgrade' ? migrationMode : 'maintenance' });
