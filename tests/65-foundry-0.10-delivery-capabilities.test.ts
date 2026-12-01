@@ -231,6 +231,8 @@ test('grantVmRuntime grants least-privilege Foundry 0.10.0 D1/D2/D4a DML under r
       'data_connections',
       'quarantined_rows',
       'pipeline_sync_schedules',
+      'compute_endpoints',
+      'compute_invocations',
       'candidate_bundles',
       'bundle_evaluation_policy',
       'solution_installations',

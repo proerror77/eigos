@@ -1,6 +1,6 @@
 # EIGOS 动态感知本体演进蓝图（双仓库方案）
 
-本文记录 EIGOS 业务层与上游 [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry) 通用引擎协同演进的完整动态感知本体框架（P1–P5），作为 [Ontology 架构](ontology.md) 与 [路线图](roadmap.md) 的延续。
+本文记录 EIGOS 业务层与上游 [MDN Foundry](https://github.com/proerror77/MDN-Foundry) 通用引擎协同演进的完整动态感知本体框架（P1–P5），作为 [Ontology 架构](ontology.md) 与 [路线图](roadmap.md) 的延续。
 
 ## 设计原则与双仓库边界
 
