@@ -401,7 +401,7 @@ test('the read-only pilot follows a privately routed original order across two t
   }
 });
 
-test('account-bound encrypted DiDi MCP keys execute quoting and ordering without repeated prompts and support account_bound resume', async () => {
+async function verifyBoundDidiAccount(role: 'member' | 'operator') {
   const secret = 's'.repeat(32);
   const sampleToken = 'didi-account-bound-secret-key-9876';
   const sealed = sealAccountDidiToken(secret, 'owner-a', sampleToken);
@@ -462,8 +462,9 @@ test('account-bound encrypted DiDi MCP keys execute quoting and ordering without
     const grants = businessGrants(f.model).filter(grant => didiPAOrderAccountResources.has(grant.resource));
     const user = 'bound-didi', email = 'bound-didi@example.test', owner = g.owner(user);
     await setGrants(f.db, 'account-actions:' + owner, grants);
+    if (role === 'operator') await setGrants(f.db, owner, [{ resource: 'Eigos', permission: 'manage_definition' }]);
     const { cookie } = await g.login(user, email);
-    assert(await g.accounts.approveApplication(owner, email));
+    if (role === 'member') assert(await g.accounts.approveApplication(owner, email));
     const pageBefore = await g.page(cookie);
     assert.match(pageBefore, /个人滴滴 MCP 连接/);
     assert.match(pageBefore, /action="\/account\/didi-key"/);
@@ -501,6 +502,9 @@ test('account-bound encrypted DiDi MCP keys execute quoting and ordering without
     assert.match(pageBound, /••••7890/);
     assert.equal(pageBound.includes(didiToken), false, 'raw DiDi key must never be echoed in portal HTML');
 
+    assert.equal(await credentials.read(g.owner('unrelated-member')), undefined);
+    assert.equal((await g.call('/mcp/builder', token)).status, 403);
+
     // PA replies { status: 'account_bound' } and EIGOS resumes and completes the quote.
     await call('respond_to_task', { taskId: firstQuote.id, requestId: pendingAuth.result.requestId, response: { status: 'account_bound' } });
     assert(await worker.runOne('interactive'));
@@ -522,6 +526,8 @@ test('account-bound encrypted DiDi MCP keys execute quoting and ordering without
       0,
       'bound account must not prompt PA for DiDi authorization again',
     );
+
+    assert.deepEqual([sent, checked], [0, 0]);
 
     // 3. Immediate ride booking skips didi.authorize and only pauses for user fare confirmation.
     const bookTask = await call('complete_with_action', {
@@ -571,4 +577,8 @@ test('account-bound encrypted DiDi MCP keys execute quoting and ordering without
     await g.close();
     await f.close();
   }
-});
+}
+
+for (const role of ['member', 'operator'] as const) {
+  test(role + ' binds a personal DiDi connection and resumes and repeats a fare quote', () => verifyBoundDidiAccount(role));
+}

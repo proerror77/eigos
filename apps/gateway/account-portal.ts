@@ -64,7 +64,6 @@ const statuses = {
   closed: '目前暂停注册新账号。',
   invite: '邀请码无效、已过期，或与你的账号不匹配。',
   application: '请填写已验证的登录邮箱和申请用途。',
-  operator: '这是运营者账号，不需要开通，请继续使用原来的客户端。',
   origin: '请回到账号页重新提交。',
   link: '合并没有完成，请用原来的方式重新登录。',
   resent: '验证邮件已重新发送，请查收后重新登录。',
@@ -358,7 +357,12 @@ export function mountAccountPortal(app: express.Express, config: Config, account
   });
   app.get('/account', async (req, res) => {
     const session = await accounts.session(cookie(req, sessionCookie, sessionShape));
-    const account = session ? await ensureApproved(accounts, session.owner) : undefined;
+    let account = session ? await ensureApproved(accounts, session.owner) : undefined;
+    // A verified session created before operator onboarding can resume on refresh.
+    if (session && !account && await accounts.isOperator(session.owner)) {
+      const opened = await accounts.provision(session.owner, session.email_hash);
+      if (typeof opened === 'object') account = await ensureApproved(accounts, session.owner, opened);
+    }
     const rawTokenCookie = cookie(req, tokenCookie, sealedShape);
     let issuedToken: string | undefined;
     if (rawTokenCookie || req.headers.cookie?.includes(tokenCookie + '=')) {
@@ -390,12 +394,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
         }
       } else content = '<p><a href="/account/login?signup=1">注册</a> · <a href="/account/login">登录</a></p>';
     } else if (!account) {
-      if (await accounts.isOperator(session.owner)) {
-        explains = 'operator';
-        content = `<p>${statuses.operator}</p>
-          <p class="actions"><a class="button primary" href="/account/login?switch=1">切换其他账号登录 <span aria-hidden="true">↗</span></a></p>`;
-      }
-      else if (config.EIGOS_SIGNUP === 'invite') {
+      if (config.EIGOS_SIGNUP === 'invite') {
         const application = await accounts.applicationStatus(session);
         const activation = `<form class="beta-form" method="post" action="/account/activate">
           <label>邀请码 <input name="code" autocomplete="off" maxlength="43" required></label>
@@ -534,7 +533,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     res.cookie(sessionCookie, session, { ...cookieOptions, maxAge: sessionAge });
     res.clearCookie(reauthCookie, cookieOptions);
     // Return to the page with the waitlist state or active account controls.
-    redirect(res, opened === 'signup_closed' ? 'closed' : opened === 'operator_account' ? 'operator' : undefined);
+    redirect(res, opened === 'signup_closed' ? 'closed' : undefined);
   });
   // Unlike the forms below, this one has no session: the sign-in ended at an unverified email, and only the verify cookie names the user.
   // The route exists only when there is a Management API client to ask.
@@ -577,8 +576,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
       const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/).safeParse(req.body?.code);
       const outcome = code.success ? await accounts.activate(session, code.data) : 'invalid';
       if (outcome === 'activated') await ensureApproved(accounts, session.owner);
-      redirect(res, outcome === 'activated' ? undefined : outcome === 'operator_account' ? 'operator'
-        : config.EIGOS_SIGNUP === 'closed' ? 'closed' : 'invite'); return;
+      redirect(res, outcome === 'activated' ? undefined : config.EIGOS_SIGNUP === 'closed' ? 'closed' : 'invite'); return;
     }
     if (req.path === '/account/agent-token') {
       const credential = await accounts.issueAgentToken(session.owner);
