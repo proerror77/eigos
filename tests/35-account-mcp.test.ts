@@ -17,7 +17,7 @@ const accountMcpTools = [
   'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
   'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
   'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
-  'get_task', 'query_ontology', 'respond_to_task', 'search_restaurants', 'select_task_places', 'show_didi_ride', 'submit_task', 'supply_task_input',
+  'get_task', 'query_ontology', 'query_ontology_sql', 'respond_to_task', 'search_restaurants', 'select_task_places', 'show_didi_ride', 'submit_task', 'supply_task_input',
 ];
 
 test('invited accounts use OAuth and portable MCP/A2A access with shared Beta capabilities and owner isolation', async () => {
@@ -134,7 +134,20 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await g.call('/ontology', bobToken)).status, 403);
     assert.equal((await g.call('/tasks', bobToken)).status, 403);
     assert.equal((await a2a('GetTask', { id: 'unused' }, 'eigos_agent_' + 'x'.repeat(43))).status, 401);
-    assert.deepEqual((await aliceMcp.listTools()).tools.map(tool => tool.name).sort(), accountMcpTools);
+    const publishedTools = (await aliceMcp.listTools()).tools;
+    assert.deepEqual(publishedTools.map(tool => tool.name).sort(), accountMcpTools);
+    const sql = publishedTools.find(tool => tool.name === 'query_ontology_sql')!;
+    assert.equal(sql.annotations?.readOnlyHint, true);
+    assert.equal(sql.annotations?.openWorldHint, false);
+    assert.equal(Object.hasOwn(sql.inputSchema.properties ?? {}, 'organization'), false);
+    assert.equal(Object.hasOwn(sql.inputSchema.properties ?? {}, 'ontology'), false);
+    if (!process.env.EIGOS_KERNEL_BIN && !process.env.EIGOS_KERNEL_URL) {
+      const query = await aliceMcp.callTool({
+        name: 'query_ontology_sql', arguments: { query: 'SELECT * FROM FliggyFlightSearch' },
+      });
+      assert.equal(query.isError, true);
+      assert.partialDeepStrictEqual(query.structuredContent, { status: 503 });
+    }
     assert.deepEqual((await (await g.call('/identity', aliceToken)).json()).scopes, ['tasks:read', 'tasks:write']);
     assert.equal((await g.call('/ontology', aliceToken)).status, 403);
     assert.equal((await g.call('/a2a', aliceToken)).status, 403);

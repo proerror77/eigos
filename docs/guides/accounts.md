@@ -53,7 +53,7 @@ EIGOS Beta 账号采用两步极简接入流程：
 - **Protected Resource Metadata**：配置 `OAUTH_ISSUER` 时，提供 `GET /.well-known/oauth-protected-resource/a2a`（RFC 9728 元数据）。
 - **任务与 Action 互通**：A2A 使用 `SendMessage` 提交自然语言文本任务，或使用单个 `parts[].data` 传入 `{ action: { action: "PublishedAction", input: {...} }, read?: { function, resultParameter } }`（也支持在 `action` 内用 `interface` 选择能力），复用 `messageId` 可回读同一任务。用 `GetTask` 读取任务，用带 `taskId` 和 `paResponse` 的 `SendMessage` 提交 PA 响应。同一账号通过 `/a2a` 与 `/mcp` 共享任务视图：可在 `/a2a` 提交任务，并在 `/mcp` 用 `get_task` 读取或 `cancel_task` 取消（反之亦然）。
 
-组合查询可以直接用 A2A 的文本任务，例如比较两条航线并返回各自结果。EIGOS Agent 在同一任务内并行运行独立的已授权 Function，再把来源结果一并交给调用 Agent。MCP 客户端也可用 `query_ontology` 与 `execute_ontology` 组合读取自己的 EIGOS 对象。业务 Action 在原任务上单独处理授权和确认。[Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
+组合查询可以直接用 A2A 的文本任务，例如比较两条航线并返回各自结果。EIGOS Agent 在同一任务内并行运行独立的已授权 Function，再把来源结果一并交给调用 Agent。MCP 客户端也可用 `query_ontology` 与 `execute_ontology` 组合读取自己的 EIGOS 对象。Foundry 0.16 起，账号也可以通过 `query_ontology_sql` 对有权读取的 EIGOS 对象、接口和关系执行只读 SQL。该入口使用当前账户的权限和作用域，执行依赖原生查询内核。业务 Action 在原任务上单独处理授权和确认。[Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
 
 ### 4. OAuth 连接（MCP OAuth / Grok）与隔离说明
 
