@@ -66,6 +66,7 @@ const expressions: [string, unknown][] = [
   ['not over a missing value', { op: 'query', query: { type: 'Route', filter: { op: 'not', predicate: { op: 'eq', property: 'open', value: true } } } }],
   ['in with null', { op: 'query', query: { type: 'Route', filter: { op: 'in', property: 'lanes', values: [0, null] } } }],
   ['contains', { op: 'query', query: { type: 'Route', filter: { op: 'contains', property: 'name', value: 'lane' } } }],
+  ['BMP string range', { op: 'query', query: { type: 'Route', filter: { op: 'gt', property: 'name', value: 'b' } } }],
   ['numeric range', { op: 'query', query: { type: 'Route', filter: { op: 'all', predicates: [{ op: 'gte', property: 'distance', value: 3 }, { op: 'lt', property: 'distance', value: 9 }] } } }],
   ['any', { op: 'query', query: { type: 'Route', filter: { op: 'any', predicates: [{ op: 'eq', property: 'name', value: 'warm' }, { op: 'eq', property: 'open', value: false }] } } }],
   ['mismatched literal kind', { op: 'query', query: { type: 'Route', filter: { op: 'eq', property: 'lanes', value: 'two' } } }],
@@ -148,7 +149,8 @@ test('expressions without a proven kernel equivalent stay on the reference path'
     const graph = new Objects(f.db, f.model, f.access);
     for (const set of [
       { op: 'query', query: { type: 'Route', filter: { op: 'text', property: 'name', value: 'lane' } } },
-      { op: 'query', query: { type: 'Route', filter: { op: 'gt', property: 'name', value: 'b' } } },
+      // A non-BMP bound requires UTF-16 code-unit comparison on the reference path.
+      { op: 'query', query: { type: 'Route', filter: { op: 'gt', property: 'name', value: '🚗' } } },
       { op: 'query', query: { type: 'Place', where: { 'coordinates.lat': 31 } } },
       { op: 'saved', id: '6f1c1d0e-0000-4000-8000-000000000000' },
     ]) assert.equal(await compileSet(f.model, f.access, graph, set as never), undefined, JSON.stringify(set));
