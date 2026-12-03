@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkFoundryDependencies } from './foundry-dependencies.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const vendor = join(root, 'vendor/mdn-foundry');
@@ -21,6 +22,7 @@ const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 /** Install the locked upstream artifacts at the module paths consumed by existing EIGOS solutions. */
 export function materialize(target = root, { native = false, engineOnly = false } = {}) {
+  checkFoundryDependencies(root);
   const lock = JSON.parse(readFileSync(join(vendor, 'manifest.json'), 'utf8'));
   const tmp = mkdtempSync(join(tmpdir(), 'mdn-release-'));
   const stamp = join(target, '.foundry-inventory.json');

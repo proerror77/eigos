@@ -2,7 +2,7 @@ FROM node:22.22.3-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json .npmrc ./
 COPY vendor/mdn-foundry ./vendor/mdn-foundry
-COPY scripts/materialize-foundry.mjs ./scripts/
+COPY scripts/materialize-foundry.mjs scripts/foundry-dependencies.mjs ./scripts/
 RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY apps ./apps

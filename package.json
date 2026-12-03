@@ -9,6 +9,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/materialize-foundry.mjs",
+    "foundry:sync-dependencies": "node scripts/foundry-dependencies.mjs",
     "check": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "build:function-test": "node scripts/package-function-test.mjs",
