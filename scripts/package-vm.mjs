@@ -1,11 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readFile, readdir, writeFile, chmod } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { checkFoundryDependencies } from './foundry-dependencies.mjs';
 import { inventory, treeDigest, sha256 } from '../deploy/vm/install.mjs';
 import { Ontology } from '../dist/packages/ontology/model.js';
 import { assessReleaseMigrationMode } from '../dist/packages/runtime/online-migration.js';
 import { businessDefinition } from '../dist/packages/solutions/eigos/definition.js';
 
+checkFoundryDependencies('.');
+const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
+const builtEngine = JSON.parse(await readFile('dist/engine/package.json', 'utf8'));
+if (builtEngine.name !== '@mdn-foundry/engine' || builtEngine.version !== foundryManifest.version)
+  throw new Error('Rebuild the pinned Foundry engine with npm run build before packaging the VM');
 const rawArgs = process.argv.slice(2);
 let baselineFile = process.env.EIGOS_BASELINE_ONTOLOGY;
 let baselineReleaseFile = process.env.EIGOS_BASELINE_RELEASE;
@@ -29,6 +35,7 @@ for (const name of ['package.json', 'package-lock.json', '.npmrc']) await cp(nam
 // The installed VM already contains its locked compiled modules.
 const runtimePackage = JSON.parse(await readFile(join(core,'package.json'),'utf8'));
 delete runtimePackage.scripts.postinstall;
+delete runtimePackage.scripts['foundry:sync-dependencies'];
 await writeFile(join(core,'package.json'),JSON.stringify(runtimePackage)+'\n');
 const common = await inventory(core);
 for (const dir of ['apps', 'packages']) {
@@ -85,7 +92,6 @@ for (const [name, variable] of [
 if (Object.keys(native).length === 1) throw new Error('Supply both native binaries for the native VM profile');
 const engineDigest = treeDigest(await inventory(core));
 const solutionDigest = treeDigest(await inventory(solution));
-const foundryManifest = JSON.parse(await readFile('vendor/mdn-foundry/manifest.json', 'utf8'));
 let migration = {
   mode: 'maintenance',
   reversible: false,

@@ -7,6 +7,7 @@
 !vendor/mdn-foundry/
 !vendor/mdn-foundry/**
 !scripts/materialize-foundry.mjs
+!scripts/foundry-dependencies.mjs
 !Dockerfile
 !.dockerignore
 !apps/

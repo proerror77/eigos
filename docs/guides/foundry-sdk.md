@@ -4,7 +4,7 @@
 
 ## 构建边界
 
-`vendor/mdn-foundry/manifest.json` 固定上游提交、版本及三个归档的 SHA-256。Engine 包交付编译后的 JavaScript 和类型声明；SDK 包交付通用客户端；原生源码包支持按既有 Cargo.lock 构建 Kernel、Archive 与 Function Host。EIGOS 的 `npm ci` 和 `npm run build` 在构建时展开校验后的制品，所以干净的 EIGOS checkout 独立可构建。通用代码修改在 Foundry 仓库开发和测试。引入新版时替换固定归档及摘要并运行 EIGOS 安装与原 PA 回归。
+`vendor/mdn-foundry/manifest.json` 固定上游提交、版本及三个归档的 SHA-256。Engine 包交付编译后的 JavaScript 和类型声明；SDK 包交付通用客户端；原生源码包支持按既有 Cargo.lock 构建 Kernel、Archive 与 Function Host。EIGOS 的 `npm ci` 和 `npm run build` 在构建时展开校验后的制品，所以干净的 EIGOS checkout 独立可构建。通用代码修改在 Foundry 仓库开发和测试。引入新版时，替换这三个归档及其 manifest 后先运行 `npm run foundry:sync-dependencies`。该命令从校验过的 Engine 和 SDK 包读取运行时依赖，更新 EIGOS 的 `package.json` 和 `package-lock.json`。将变动的依赖文件与归档一起提交，再运行 `npm ci`、`npm run build`、`node dist/scripts/ontology.js check` 及原 PA 回归。VM 和容器使用相同的生产依赖锁。
 
 ## 客户端
 
