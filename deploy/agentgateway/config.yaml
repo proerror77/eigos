@@ -12,6 +12,14 @@ gateways:
     port: 13212
     protocol: HTTP
 routes:
+  - name: eigos-feishu-beta-review
+    gateways: [eigos]
+    hostnames: [eigos.mandonothing.com]
+    matches:
+      - path:
+          exact: /callbacks/feishu/beta-review
+    backends:
+      - host: 127.0.0.1:3261
   - name: eigos-gateway
     gateways: [eigos]
     hostnames: [eigos.mandonothing.com]

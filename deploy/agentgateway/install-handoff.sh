@@ -4,7 +4,7 @@ umask 077
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 [[ $(id -u) == 0 ]]
-base=/Users/proerror/.local/share/eigos/primary
+base=${EIGOS_HANDOFF_DIR:-${HOME}/.local/share/eigos/primary}
 config=/etc/eigos-agentgateway/config.yaml
 binary=/opt/eigos-agentgateway/v1.7.0/agentgateway
 unit=eigos-origin-handoff.service

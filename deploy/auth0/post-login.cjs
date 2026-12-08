@@ -45,6 +45,7 @@ const NOT_VERIFIED = '请先验证邮箱，再连接 EIGOS。';
 const NOT_LINKED = '合并没有完成，请用原来的方式重新登录。';
 const LINK_TOKEN_SECONDS = 300;
 const TOKEN_MARGIN_SECONDS = 60;
+const MANAGEMENT_TIMEOUT_MS = 5000;
 // Auth0 caps a cache key at 64 bytes, which a key built from the domain and the 32 character client id easily passes.
 // One Action serves one tenant and one machine-to-machine client, so a short fixed key says enough.
 const TOKEN_CACHE_KEY = 'eigos-mgmt-token';
@@ -107,6 +108,7 @@ function createPostLogin({ fetch, now = Date.now }) {
     const domain = secret(event, 'MANAGEMENT_DOMAIN');
     const response = await fetch(`https://${domain}/oauth/token`, {
       method: 'POST',
+      signal: AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ grant_type: 'client_credentials', client_id: secret(event, 'MANAGEMENT_CLIENT_ID'),
         client_secret: secret(event, 'MANAGEMENT_CLIENT_SECRET'), audience: `https://${domain}/api/v2/` }),
@@ -128,6 +130,7 @@ function createPostLogin({ fetch, now = Date.now }) {
     const url = `https://${secret(event, 'MANAGEMENT_DOMAIN')}${path}`;
     const send = token => fetch(url, {
       method,
+      signal: AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
       headers: body === undefined ? { authorization: `Bearer ${token}` } : { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -236,14 +239,20 @@ function createPostLogin({ fetch, now = Date.now }) {
 
     // Everything that can be misconfigured is read before the accounts are changed.
     const eigosApi = isEigosApi(event);
-    const tenant = managedTenant(primary.app_metadata, metadataKey(event)) ?? secret(event, 'DEFAULT_TENANT');
+    const key = metadataKey(event);
+    const existingTenant = managedTenant(primary.app_metadata, key);
+    const tenant = existingTenant ?? secret(event, 'DEFAULT_TENANT');
 
-    // The primary gets EIGOS claims at the end of this login. One that never had any is stamped now, before anything is linked, so a
-    // failed stamp leaves both accounts as they were. The stamp goes through the Management API, because api.user changes the user
+    // The primary gets EIGOS claims at the end of this login. Any missing EIGOS metadata (stamp and/or managed tenant) is persisted
+    // now, before anything is linked, so a failed update leaves both accounts as they were and future DEFAULT_TENANT changes cannot
+    // mutate owner = digest([issuer, tenant, sub]). The PATCH goes through the Management API, because api.user changes the user
     // who signed in, and that user stops being a user of its own once it is linked.
-    if (eigosSince(primary) === undefined) {
+    const patchMetadata = {};
+    if (eigosSince(primary) === undefined) patchMetadata[STAMP_KEY] = new Date(now()).toISOString();
+    if (existingTenant === undefined) patchMetadata[key] = tenant;
+    if (Object.keys(patchMetadata).length > 0) {
       const stamp = await management(event, api, 'PATCH', `/api/v2/users/${encodeURIComponent(primaryId)}`,
-        { app_metadata: { [STAMP_KEY]: new Date(now()).toISOString() } });
+        { app_metadata: patchMetadata });
       if (!stamp.ok) return refuse(api);
     }
 

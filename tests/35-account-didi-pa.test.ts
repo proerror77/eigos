@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { Worker } from '../apps/worker/worker.js';
 import { createCapabilities } from '../packages/capabilities/index.js';
 import { didiMcpConsole, didiPAAuthorizeCapability, withDidiPAReads } from '../packages/capabilities/didi/pa-read.js';
-import { DidiAccountCredentials, sealAccountDidiToken, unsealAccountDidiToken } from '../packages/capabilities/didi/account-credentials.js';
+import { configuredDidiAccountCredentials, DidiAccountCredentials, ensureAccountProviderCredentialsTable, sealAccountDidiToken, unsealAccountDidiToken } from '../packages/capabilities/didi/account-credentials.js';
 import { didiPAOrderAccountResources, didiPAAccountResources } from '../packages/ontology/didi-pa-access.js';
 import { reconcileImmediateRideAction } from '../packages/ontology/didi-immediate-ride.js';
 import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
@@ -230,7 +230,6 @@ test('EIGOS requests the DiDi MCP token from the invited PA, runs the fare quote
     await syncAccountGrants(f.db, f.model);
     const email = 'pa-ride@example.test', owner = g.owner('pa-ride');
     const { cookie } = await g.login('pa-ride', email);
-    await g.form('apply', cookie, new URLSearchParams({ email, purpose: 'Direct DiDi PA token quote pilot' }));
     assert.equal((await g.form('activate', cookie, new URLSearchParams({ code: await g.accounts.invite(email, 1) }))).headers.get('location'), '/account');
     await g.form('approve', cookie);
     const token = await g.token('pa-ride', { issuedAt: Math.ceil(Date.now() / 1000) });
@@ -338,7 +337,6 @@ test('the read-only pilot follows a privately routed original order across two t
     assert.equal(grants.length, didiPAAccountResources.size);
     await setGrants(f.db, 'group:' + accountActionsGroup, grants);
     const { cookie } = await g.login('pa-watch', email);
-    await g.form('apply', cookie, new URLSearchParams({ email, purpose: 'DiDi read-only tracking pilot' }));
     assert.equal((await g.form('activate', cookie, new URLSearchParams({ code: await g.accounts.invite(email, 1) })))
       .headers.get('location'), '/account');
     await g.form('approve', cookie);
@@ -582,3 +580,67 @@ async function verifyBoundDidiAccount(role: 'member' | 'operator') {
 for (const role of ['member', 'operator'] as const) {
   test(role + ' binds a personal DiDi connection and resumes and repeats a fare quote', () => verifyBoundDidiAccount(role));
 }
+
+test('DidiAccountCredentials forbids runtime DDL fallback and decouples encryption secret with legacy read fallback', async () => {
+  const f = await fixture();
+  const portalSecret = 'p'.repeat(32);
+  const dedicatedSecret = 'd'.repeat(32);
+  const owner = digest(['https://identity.example/', 'personal', 'didi-secret-migration']);
+  const legacyToken = 'didi-legacy-portal-encrypted-token-1234';
+  const rotatedToken = 'didi-dedicated-secret-encrypted-token-5678';
+  try {
+    await f.db.query(`INSERT INTO ${f.schema}.accounts(owner, email_hash) VALUES($1, $2)`, [owner, digest('didi-key@example.test')]);
+
+    // 1. Short EIGOS_ACCOUNT_CREDENTIALS_SECRET is rejected at startup.
+    assert.throws(
+      () => configuredDidiAccountCredentials(f.db, { credentialsSecret: 'too-short', portalSecret }),
+      /at least 32 characters/,
+    );
+
+    // 2. When EIGOS_ACCOUNT_CREDENTIALS_SECRET is unset, warns and falls back to EIGOS_PORTAL_SECRET.
+    const warnings: string[] = [];
+    const legacyStore = configuredDidiAccountCredentials(f.db, { portalSecret }, msg => warnings.push(msg));
+    assert.ok(legacyStore);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /EIGOS_ACCOUNT_CREDENTIALS_SECRET/);
+    await legacyStore.save(owner, legacyToken);
+    assert.equal((await legacyStore.read(owner))?.token, legacyToken);
+
+    // 3. Once EIGOS_ACCOUNT_CREDENTIALS_SECRET is configured, emits no warning, decrypts legacy rows via fallback,
+    //    and encrypts all newly saved/updated keys exclusively with the dedicated secret.
+    warnings.length = 0;
+    const upgradedStore = configuredDidiAccountCredentials(
+      f.db,
+      { credentialsSecret: dedicatedSecret, portalSecret },
+      msg => warnings.push(msg),
+    );
+    assert.ok(upgradedStore);
+    assert.deepEqual(warnings, []);
+    assert.equal((await upgradedStore.read(owner))?.token, legacyToken, 'existing legacy ciphertext remains readable on rollout');
+
+    await upgradedStore.save(owner, rotatedToken);
+    assert.equal((await upgradedStore.read(owner))?.token, rotatedToken);
+    const portalOnlyStore = new DidiAccountCredentials(f.db, portalSecret);
+    assert.equal(await portalOnlyStore.read(owner), undefined, 'newly encrypted key must not decrypt under EIGOS_PORTAL_SECRET');
+
+    // 4. save() never executes runtime DDL when account_provider_credentials is missing.
+    await f.db.query(`DROP TABLE ${f.schema}.account_provider_credentials`);
+    await assert.rejects(
+      () => upgradedStore.save(owner, rotatedToken),
+      (error: { code?: string }) => error.code === '42P01',
+      'save() must fail with 42P01 instead of attempting CREATE TABLE IF NOT EXISTS at request time',
+    );
+    const existsAfterSave = await f.db.query<{ rel: string | null }>(
+      `SELECT to_regclass($1) AS rel`,
+      [`${f.schema}.account_provider_credentials`],
+    );
+    assert.equal(existsAfterSave.rows[0]?.rel, null, 'table must not be created at request time');
+
+    // Re-creating via lifecycle helper restores normal saves.
+    await ensureAccountProviderCredentialsTable(f.db);
+    await upgradedStore.save(owner, rotatedToken);
+    assert.equal((await upgradedStore.read(owner))?.token, rotatedToken);
+  } finally {
+    await f.close();
+  }
+});

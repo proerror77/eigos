@@ -425,8 +425,8 @@ exit 0
 
     // Adapt only the hardcoded host paths and ports in a temp copy of run-cutover.sh
     const originalScript = await readFile('deploy/agentgateway/run-cutover.sh', 'utf8');
+    assert.equal(originalScript.includes('/Users/proerror'), false, 'run-cutover.sh must not contain hardcoded developer paths');
     const adaptedScript = originalScript
-      .replace('base=/Users/proerror/.local/share/eigos/primary', `base=${dir}`)
       .replace('socket=/run/eigos-origin-handoff/control.sock', `socket=${socketPath}`)
       .replace('      - host: 127.0.0.1:13213', `      - host: 127.0.0.1:${handoffPort}`)
       .replace('/etc/eigos-agentgateway/config.yaml', agentConfigPath)
@@ -435,7 +435,7 @@ exit 0
     await writeFile(scriptCopy, adaptedScript);
     await chmod(scriptCopy, 0o755);
 
-    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` };
+    const env = { ...process.env, EIGOS_HANDOFF_DIR: dir, PATH: `${binDir}:${process.env.PATH ?? ''}` };
     const runCutover = (hookArgs: string[]) => execFileAsync('bash', [scriptCopy, oldSha, targetSha, '--', ...hookArgs], {
       env,
       timeout: 15000,

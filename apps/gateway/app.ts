@@ -6,7 +6,7 @@ import { amapRide, amapRideInput } from '../../packages/ontology/amap-ride.js';
 import { HotelWorkflows } from '../../packages/capabilities/services/hotel-workflows.js';
 import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.js';
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
-import { DidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
+import { configuredDidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
 import type { SourceResolver } from '../../packages/capabilities/didi/functions.js';
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
@@ -22,7 +22,7 @@ import { mountAccountPortal, type auth0AccountLogin } from './account-portal.js'
 import { auth0Management, type Auth0Management } from './auth0-management.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { createHostApp, type BusinessAdapter, type HostAppOptions } from './host.js';
-import { eigosAgentCard, mountA2AProtectedResourceMetadata } from './a2a-eigos.js';
+import { eigosAgentCard } from './a2a-eigos.js';
 import { mountBuilderMcp, registerConsumerMcpTools } from './mcp-consumer.js';
 import { registerRideCard, rideCardInstructions } from './ride-card.js';
 
@@ -56,7 +56,14 @@ const paTravelInstructions = [
   'Report notification delivery only after your PA channel confirms it.',
 ].join(' ');
 
-export function createApp(config: Config & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, db: Database, source: SourceResolver, verify: VerifyToken = verifier(config), extensions: RuntimeExtensions = {},
+type EigosGatewayConfig = Config & {
+  EIGOS_AMAP_RIDE_CONNECTION_FILE?: string;
+  EIGOS_QWEATHER_CONNECTION_FILE?: string;
+  EIGOS_ACCOUNT_CREDENTIALS_SECRET?: string;
+  EIGOS_AUTH0_FEDERATED_LOGOUT?: string;
+};
+
+export function createApp(config: EigosGatewayConfig, db: Database, source: SourceResolver, verify: VerifyToken = verifier(config), extensions: RuntimeExtensions = {},
   providerFetch: { amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; qweatherFetch?: typeof fetch; variFlightFetch?: typeof fetch; calendarFetch?: typeof fetch; travelPAFetch?: typeof fetch;
     dianpingFetch?: typeof fetch; tableCheckFetch?: typeof fetch; marketplaceFetch?: typeof fetch; localDeliveryFetch?: typeof fetch;
     accountLogin?: ReturnType<typeof auth0AccountLogin>; management?: Auth0Management } = {},
@@ -67,12 +74,12 @@ export function createApp(config: Config & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: s
   return { ...result, capabilities };
 }
 
-export function eigosApp(config: Config, db: Database, capabilities: import('../../packages/runtime/installation.js').InstalledRuntime,
+export function eigosApp(config: EigosGatewayConfig, db: Database, capabilities: import('../../packages/runtime/installation.js').InstalledRuntime,
   options?: HostAppOptions) {
   return buildEigosApp(config, db, capabilities, verifier(config), undefined, undefined, options);
 }
 
-function buildEigosApp(config: Config, db: Database, capabilities: import('../../packages/runtime/installation.js').InstalledRuntime,
+function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: import('../../packages/runtime/installation.js').InstalledRuntime,
   verify = verifier(config), accountLogin?: ReturnType<typeof auth0AccountLogin>, management?: Auth0Management, options?: HostAppOptions) {
   const amendPlace = (tasks: Tasks, metadata: Metadata, p: Principal, id: string, raw: unknown) => {
     const input = taskPlaceAmendmentSchema.parse(raw);
@@ -86,13 +93,12 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
     card: eigosAgentCard(config.PUBLIC_URL, capabilities),
     profile(app) {
       app.get(SHOPIFY_AGENT_PROFILE_PATH, (_req, res) => res.json(shopifyCatalogProfile()));
-      mountA2AProtectedResourceMetadata(app, config);
     },
     mountPortal: (app, members) => {
-      const credentialSecret = process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? config.EIGOS_PORTAL_SECRET;
-      const didiCredentials = credentialSecret && credentialSecret.length >= 32
-        ? new DidiAccountCredentials(db, credentialSecret)
-        : undefined;
+      const didiCredentials = configuredDidiAccountCredentials(db, {
+        credentialsSecret: config.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET,
+        portalSecret: config.EIGOS_PORTAL_SECRET ?? process.env.EIGOS_PORTAL_SECRET,
+      });
       return mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config), didiCredentials);
     },
     mountWorkbench: app => mountWorkbench(app, config, verify),

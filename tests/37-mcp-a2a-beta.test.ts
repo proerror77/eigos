@@ -114,18 +114,21 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     assert.equal(card.securitySchemes.bearer.httpAuthSecurityScheme.scheme, 'Bearer');
     assert.deepEqual(card.securityRequirements, [{ schemes: { bearer: {} } }]);
 
-    // 2. RFC 9728 Protected Resource Metadata for /a2a.
+    // 2. A2A does not advertise OAuth Protected Resource Metadata (/a2a uses eigos_agent_* Bearer tokens, while /mcp advertises OAuth PRM).
     const a2aPrmResponse = await gateway.call('/.well-known/oauth-protected-resource/a2a');
-    assert.equal(a2aPrmResponse.status, 200);
-    const a2aPrm = await a2aPrmResponse.json();
-    assert.equal(a2aPrm.resource, `${gateway.config.PUBLIC_URL}/a2a`);
-    assert.deepEqual(a2aPrm.authorization_servers, [gateway.config.OAUTH_ISSUER]);
-    assert.deepEqual(a2aPrm.scopes_supported, ['tasks:read', 'tasks:write']);
-    assert.deepEqual(a2aPrm.bearer_methods_supported, ['header']);
+    const unknownPrmResponse = await gateway.call('/.well-known/oauth-protected-resource/no-such-endpoint');
+    assert.equal(a2aPrmResponse.status, unknownPrmResponse.status);
+    assert.notEqual(a2aPrmResponse.status, 200);
+    const mcpPrmResponse = await gateway.call('/.well-known/oauth-protected-resource/mcp');
+    assert.equal(mcpPrmResponse.status, 200);
+    const mcpPrm = await mcpPrmResponse.json();
+    assert.equal(mcpPrm.resource, `${gateway.config.PUBLIC_URL}/mcp`);
+    assert.deepEqual(mcpPrm.authorization_servers, [gateway.config.OAUTH_ISSUER]);
+    assert.deepEqual(mcpPrm.scopes_supported, ['tasks:read', 'tasks:write']);
+    assert.deepEqual(mcpPrm.bearer_methods_supported, ['header']);
 
     // 3. Provision an invited Beta account and issue a persistent eigos_agent_* token.
     const beta = await gateway.login('beta-user', 'beta@example.test');
-    assert.equal((await gateway.form('apply', beta.cookie, new URLSearchParams({ email: 'beta@example.test', purpose: 'Beta MCP/A2A' }))).status, 303);
     const inviteCode = await gateway.accounts.invite('beta@example.test', 24);
     assert.equal((await gateway.form('activate', beta.cookie, new URLSearchParams({ code: inviteCode }))).headers.get('location'), '/account');
     const tokenResponse = await gateway.form('agent-token', beta.cookie);

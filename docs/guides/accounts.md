@@ -17,7 +17,7 @@ EIGOS Beta 账号采用两步极简接入流程：
 
 审核服务使用 `DATABASE_URL`、`EIGOS_PG_SCHEMA`、`EIGOS_SIGNUP=invite` 和 `EIGOS_FEISHU_BETA_CARD_FILE`。配置文件是由服务账号持有的私有绝对路径，字段包括 `appId`、`reviewerOpenId`、`appSecretFile`、`verificationTokenFile`、`encryptKeyFile` 和可选 `port`，默认为 3261。三个凭据文件也须在私有绝对路径。审批人 Open ID 取自同一个飞书应用。
 
-用 `node dist/scripts/feishu-beta-card-review.js` 常驻运行。服务监听 loopback。入口只把 HTTPS 路径 `/callbacks/feishu/beta-review` 转到该监听器。飞书后台在「回调配置」订阅卡片回传交互并填写该 HTTPS 地址，原消息事件仍由原服务收取。将服务放到待命后，通过飞书 URL 验证，再发布应用配置并用合成申请验证「待审核 → 已开通」及原卡更新。同一个 Feishu `uuid` 在提供方允许的去重时间内重试，无法确认早期发卡结果时由运营核对原聊天和关联表。
+用 `node dist/scripts/feishu-beta-card-review.js` 常驻运行（systemd 模板见 `deploy/vm/eigos-feishu-beta-review.service`）。服务监听 loopback，提供轻量级无鉴权健康探针 `GET /health`（返回 `200 {"status":"ok"}`）。入口配置（`deploy/agentgateway/config.yaml`）只把 HTTPS 路径 `/callbacks/feishu/beta-review` 转到该监听器。飞书后台在「回调配置」订阅卡片回传交互并填写该 HTTPS 地址，原消息事件仍由原服务收取。将服务放到待命后，通过飞书 URL 验证，再发布应用配置并用合成申请验证「待审核 → 已开通」及原卡更新。同一个 Feishu `uuid` 在提供方允许的去重时间内重试，无法确认早期发卡结果时由运营核对原聊天和关联表。
 
 ## 连接 MCP 或 A2A
 
@@ -50,7 +50,7 @@ EIGOS Beta 账号采用两步极简接入流程：
 ### 3. A2A 接入与发现
 
 - **Agent Card**：`GET /.well-known/agent-card.json` 动态根据已发布的 EIGOS 能力与 Beta 查询生成 `skills`（覆盖天气、地点、餐厅、机票、酒店、打车估价、日程规划等），并声明 `/a2a` 实际接受的 `bearer` 安全方案（`eigos_agent_*` 永久接入令牌或第一方 OAuth 2.0 JWT；在 Foundry 网关支持 `/a2a` 成员 OAuth 前不对外宣称 A2A OAuth 授权流）。
-- **Protected Resource Metadata**：配置 `OAUTH_ISSUER` 时，提供 `GET /.well-known/oauth-protected-resource/a2a`（RFC 9728 元数据）。
+- **Protected Resource Metadata**：Gateway 仅对 `/mcp` 接受成员 OAuth 令牌，因此不发布 `/.well-known/oauth-protected-resource/a2a`。A2A 客户端使用 `eigos_agent_*` 永久接入令牌（运营者亦可使用第一方 OAuth 2.0 JWT）。
 - **任务与 Action 互通**：A2A 使用 `SendMessage` 提交自然语言文本任务，或使用单个 `parts[].data` 传入 `{ action: { action: "PublishedAction", input: {...} }, read?: { function, resultParameter } }`（也支持在 `action` 内用 `interface` 选择能力），复用 `messageId` 可回读同一任务。用 `GetTask` 读取任务，用带 `taskId` 和 `paResponse` 的 `SendMessage` 提交 PA 响应。同一账号通过 `/a2a` 与 `/mcp` 共享任务视图：可在 `/a2a` 提交任务，并在 `/mcp` 用 `get_task` 读取或 `cancel_task` 取消（反之亦然）。
 
 组合查询可以直接用 A2A 的文本任务，例如比较两条航线并返回各自结果。EIGOS Agent 在同一任务内并行运行独立的已授权 Function，再把来源结果一并交给调用 Agent。MCP 客户端也可用 `query_ontology` 与 `execute_ontology` 组合读取自己的 EIGOS 对象。Foundry 0.16 起，账号也可以通过 `query_ontology_sql` 对有权读取的 EIGOS 对象、接口和关系执行只读 SQL。该入口使用当前账户的权限和作用域，执行依赖原生查询内核。业务 Action 在原任务上单独处理授权和确认。[Ontology MCP 授权](https://www.palantir.com/docs/foundry/ontology-mcp/authentication-and-authorization) · [Action 提交条件](https://www.palantir.com/docs/foundry/action-types/submission-criteria)
@@ -106,7 +106,7 @@ EIGOS Beta 账号采用两步极简接入流程：
 
 账号开通后已**自动授权**，可直接选用 Grok 或其他支持远程 MCP OAuth 的客户端（授权码流程 + S256 PKCE，取得 `https://<gateway>/mcp` 的访问令牌），无需再先手动点「启用 OAuth 连接」。账号页的 OAuth 折叠区提供一键复制的 MCP 地址 `https://<gateway>/mcp` 和 OAuth Client ID（A2A 客户端请使用永久接入令牌）。
 
-- 展开「管理 / 撤销接入」并点「确认撤销 Agent 接入」后，页面跳转到 `/account?status=revoked`，Gateway 立即拒绝通用接入令牌和 OAuth 令牌。
+- 展开「管理 / 撤销接入」并点「确认撤销 Agent 接入」后，页面跳转到 `/account?status=revoked`，Gateway 立即拒绝通用接入令牌和 OAuth 令牌；若已配置 Auth0 Management API（具备 `delete:grants` 权限），还会同步调用 `DELETE /api/v2/grants?user_id=...` 撤销该用户在 Auth0 侧的 OAuth grants（含 Refresh Token）。
 - 撤销后可以点「重新启用 Agent 接入」（跳转到 `/account?status=approved`）。重新启用之前签发的令牌，包括撤销之前和撤销期间签发的，继续被拒绝。所以撤销或重新启用之后，用户都要重新生成永久令牌或在 OAuth 客户端里重新连接，拿重新启用之后签发的令牌。
 - 停用账号同样立即拒绝它的令牌，见「运营者命令」。
 - 同一个邮箱的另一个用户要并入这个账号，账号页确认了这个账号时，EIGOS 侧授权被撤销（且在配置 Management API 时尝试同步撤销 Auth0 grants），见「注册方式」。
@@ -245,7 +245,7 @@ Action 的源码是 `deploy/auth0/post-login.cjs`，CommonJS，不依赖 npm 包
 
 | Secret | 填什么 |
 | --- | --- |
-| `EIGOS_AUDIENCES` | 逗号分隔的 EIGOS API identifier，例如 `https://<gateway>/mcp,https://<gateway>/a2a`（启用 A2A OAuth 时一并列出 `/a2a`）。邮箱未验证的用户拿不到这些 audience 的令牌，它们的 access token 由这个 Action 写入 tenant claim。主 audience（`OAUTH_AUDIENCE`）不列：这个 Action 不会对它拒绝邮箱未验证的用户，也不会往它的 access token 写 tenant claim。它的 tenant 映射仍由现有的 Post-Login Action 负责，所以要保留（见「部署前先检查」第 3 步）。 |
+| `EIGOS_AUDIENCES` | 逗号分隔的 EIGOS API identifier，例如 `https://<gateway>/mcp`（Gateway 当前仅接受 `/mcp` 作为成员 OAuth audience，A2A 使用 `eigos_agent_*` 永久令牌）。邮箱未验证的用户拿不到这些 audience 的令牌，它们的 access token 由这个 Action 写入 tenant claim。主 audience（`OAUTH_AUDIENCE`）不列：这个 Action 不会对它拒绝邮箱未验证的用户，也不会往它的 access token 写 tenant claim。它的 tenant 映射仍由现有的 Post-Login Action 负责，所以要保留（见「部署前先检查」第 3 步）。 |
 | `EIGOS_CLIENT_IDS` | 逗号分隔的 EIGOS 应用的 client ID：门户（`OAUTH_MEMBER_CLIENT_ID`）和 Grok（`OAUTH_MEMBER_MCP_CLIENT_ID`），以后接入的 EIGOS 客户端也加在这里。不要填 `OAUTH_EXISTING_CLIENT_IDS` 里运营和 PA 的客户端：它们用主 audience，tenant 映射由现有的 Action 负责。 |
 | `EIGOS_CONNECTIONS` | 逗号分隔的、门户能登录的连接，例如 `Username-Password-Authentication,google-oauth2`，和「应用和连接」里对门户启用的连接一致。只有在这些连接上有身份的用户才能做主用户，因为合并页要让用户用这个连接再登录一次。 |
 | `TENANT_CLAIM` | 令牌里的 tenant claim 名，默认 `tenant_id`。必须和 Gateway 的 `OAUTH_TENANT_CLAIM` 完全相同。 |
@@ -302,7 +302,9 @@ Gateway 在 `.env` 或部署环境里配置，示例见 `.env.example`。secret 
 | `EIGOS_ENFORCE_OWNER_RLS` | 设为 `true` 开启 owner 隔离。`EIGOS_SIGNUP` 不是 `closed` 时必须设置。Gateway、Worker 和 Indexer 都要设置。 |
 | `EIGOS_PORTAL_SECRET` | 至少 32 个字符，加密登录过程中的 Cookie。 |
 | `EIGOS_ACCOUNT_LINK_SECRET` | 至少 32 个字符，必须和 Action 的 `LINK_SECRET` 相同，且不能和 `EIGOS_PORTAL_SECRET` 相同。 |
-| `OAUTH_MANAGEMENT_CLIENT_ID`、`OAUTH_MANAGEMENT_CLIENT_SECRET` | 可选，要么都配，要么都不配。配了，账号页才有重发验证邮件的按钮。`OAUTH_ISSUER` 是 Auth0 自定义域名时，还要设置 `OAUTH_MANAGEMENT_DOMAIN`。 |
+| `EIGOS_ACCOUNT_CREDENTIALS_SECRET` | 推荐配置，至少 32 个字符且与 `EIGOS_PORTAL_SECRET` 不同，专门用于 AES-256-GCM 加密账号绑定的个人供应商凭据（如个人滴滴 MCP Key）。未设置时回退到 `EIGOS_PORTAL_SECRET` 并打印启动警告；切换独立密钥后，旧密文仍保持向后兼容解密。 |
+| `EIGOS_AUTH0_FEDERATED_LOGOUT` | 可选，默认 `false`。设为 `true` 时，`POST /account/logout` 在清理本地会话与 Cookie 后重定向到 Auth0 `/v2/logout?client_id=<portal>&returnTo=<PUBLIC_URL>/account` 执行联邦登出。启用前必须先把 `${PUBLIC_URL}/account` 加入 Auth0 门户应用的 `Allowed Logout URLs`。 |
+| `OAUTH_MANAGEMENT_CLIENT_ID`、`OAUTH_MANAGEMENT_CLIENT_SECRET` | 可选，要么都配，要么都不配。配了，账号页才有重发验证邮件的按钮，并在撤销接入/合并账号时同步撤销 Auth0 OAuth grants（需 `delete:grants`）。`OAUTH_ISSUER` 是 Auth0 自定义域名时，还要设置 `OAUTH_MANAGEMENT_DOMAIN`。 |
 | `OAUTH_MANAGEMENT_DOMAIN` | 可选。租户的默认 Auth0 域名，写成小写的纯主机名，例如 `dev-abc.us.auth0.com`，不带 `https://`、端口、路径和结尾的点，格式不对时 Gateway 拒绝启动。设置后，Management 令牌请求、audience 和验证邮件任务都发往它，不设置时发往 `OAUTH_ISSUER`。`OAUTH_ISSUER` 是 Auth0 自定义域名的部署必须设置，否则重发验证邮件失败。没有配置 `OAUTH_MANAGEMENT_CLIENT_ID` 和 `OAUTH_MANAGEMENT_CLIENT_SECRET` 时，这个变量被忽略。 |
 | `EIGOS_TRUST_PROXY` | 只在可信的反向代理后面设置，见下。 |
 
@@ -349,22 +351,26 @@ Gateway、Worker 和 Indexer 设置 `EIGOS_ENFORCE_OWNER_RLS=true` 后，启动�
 
 | 表 | Gateway 角色 | Worker 角色 |
 | --- | --- | --- |
-| `accounts` | SELECT；INSERT(`owner`, `email_hash`)；UPDATE(`approved_at`, `revoked_at`, `email_hash`, `agent_token_hash`) | SELECT |
-| `member_invitations` | SELECT；UPDATE(`redeemed_by`) | 无 |
+| `accounts` | SELECT；INSERT(`owner`, `email_hash`, `signup_mode`)；UPDATE(`approved_at`, `revoked_at`, `email_hash`, `agent_token_hash`, `signup_mode`) | SELECT |
+| `member_invitations` | SELECT；UPDATE(`redeemed_by`) | SELECT(`redeemed_by`) |
 | `member_sessions` | SELECT、INSERT、DELETE | 无 |
 | `account_applications` | SELECT、INSERT、UPDATE（邮箱、用途和申请时间） | 无 |
+| `account_provider_credentials` | SELECT、INSERT、UPDATE、DELETE | SELECT |
 
 对应的语句如下，`<schema>` 是 `EIGOS_PG_SCHEMA`：
 
 ```sql
 GRANT SELECT ON <schema>.accounts TO <gateway_role>, <worker_role>;
-GRANT INSERT (owner, email_hash), UPDATE (approved_at, revoked_at, email_hash, agent_token_hash)
+GRANT INSERT (owner, email_hash, signup_mode), UPDATE (approved_at, revoked_at, email_hash, agent_token_hash, signup_mode)
   ON <schema>.accounts TO <gateway_role>;
 GRANT SELECT ON <schema>.member_invitations TO <gateway_role>;
+GRANT SELECT (redeemed_by) ON <schema>.member_invitations TO <worker_role>;
 GRANT UPDATE (redeemed_by) ON <schema>.member_invitations TO <gateway_role>;
 GRANT SELECT, INSERT, DELETE ON <schema>.member_sessions TO <gateway_role>;
 GRANT SELECT, INSERT ON <schema>.account_applications TO <gateway_role>;
 GRANT UPDATE (email_hash, email, purpose, applied_at) ON <schema>.account_applications TO <gateway_role>;
+GRANT SELECT, INSERT, UPDATE, DELETE ON <schema>.account_provider_credentials TO <gateway_role>;
+GRANT SELECT ON <schema>.account_provider_credentials TO <worker_role>;
 ```
 
 升级已有部署时，`member_invitations` 和 `member_sessions` 的权限和以前一样。`accounts` 沿用 `member_accounts` 原有的权限，新增的只有 `email_hash` 的 INSERT 和 UPDATE。重复授予无害。
@@ -465,7 +471,7 @@ MCP 的 `search_restaurants` 用高德查询门店和地址。A2A 用户也可�
 | --- | --- |
 | GET `/account` | 账号页，没有限流。 |
 | GET `/account/login`、`/account/callback`、`/account/link`、`/account/link/continue` | 登录、回调和合并页。同一客户端地址（IP）每分钟合计最多 20 次。 |
-| POST `/account/apply`、`/account/activate`、`/account/agent-token`、`/account/approve`、`/account/revoke`、`/account/logout` | 账号页的表单。需要会话，没有会话返回 401。同一客户端地址（IP）每分钟合计最多 30 次。 |
+| POST `/account/activate`、`/account/agent-token`、`/account/approve`、`/account/revoke`、`/account/didi-key`、`/account/didi-key/delete`、`/account/logout` | 账号页的表单。需要会话，没有会话返回 401。同一客户端地址（IP）每分钟合计最多 30 次。 |
 | POST `/account/resend-verification` | 重发验证邮件，只在配置了 `OAUTH_MANAGEMENT_CLIENT_ID` 和 `OAUTH_MANAGEMENT_CLIENT_SECRET` 时存在。不需要会话。同一客户端地址（IP）每小时最多 5 次，见「重发验证邮件」。 |
 
 超过限制返回 429 和 `Retry-After`。三组限流各算各的，互不占用额度。「同一客户端地址」对 IPv6 指同一个 /64 前缀，见「Gateway 环境变量」。
@@ -479,9 +485,12 @@ Cookie 都带 `__Host-` 前缀，只能通过 HTTPS 使用。
 | Cookie | 内容 | 有效期 |
 | --- | --- | --- |
 | `__Host-eigos-account` | 账号会话 | 8 小时 |
+| `__Host-eigos-account-subject` | 绑定到当前会话 owner 的 Auth0 subject，加密，用于撤销 OAuth grants | 8 小时 |
 | `__Host-eigos-account-login` | 登录过程的 state、nonce 和 PKCE verifier，加密。合并完成后交回的那次登录，还带着原来那个账号 | 5 分钟 |
 | `__Host-eigos-account-link` | 合并过程的上下文，加密 | 5 分钟 |
 | `__Host-eigos-account-verify` | 等待验证邮箱的用户，加密 | 10 分钟 |
+| `__Host-eigos-account-token` | 新签发永久接入令牌的一次性展示 Cookie，加密，读取即清 | 60 秒 |
+| `__Host-eigos-account-reauth` | 退出登录后的强制重新登录标记 | 1 小时 |
 
 ### 账号页提示
 
@@ -494,7 +503,6 @@ Cookie 都带 `__Host-` 前缀，只能通过 HTTPS 使用。
 | `tenant` | ID Token 没有 tenant claim。检查 Action 是否已部署并放进登录流程，`TENANT_CLAIM` 是否等于 `OAUTH_TENANT_CLAIM`，`DEFAULT_TENANT` 是否已设置。 |
 | `closed` | `EIGOS_SIGNUP=closed`，目前暂停注册新账号。 |
 | `invite` | 邀请码无效、已过期，或和已验证的邮箱不一致。重新发一个邀请码。 |
-| `application` | 申请未提交。核对申请使用的邮箱和用途。 |
 | `link` | 合并没有完成：`session_token` 无效或已过期，合并 Cookie 过期，第二次登录的不是原来的账号，或者 Auth0 继续登录之后回来的不是原来的账号。用户用原来的方式重新登录。仍失败时检查 Action 日志，以及 `LINK_SECRET` 和 `EIGOS_ACCOUNT_LINK_SECRET` 是否相同。 |
 | `resent` | 验证邮件已重新发送。 |
 

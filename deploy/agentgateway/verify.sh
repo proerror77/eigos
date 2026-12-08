@@ -54,3 +54,18 @@ grep -q '^# ' "$scratch/metrics"
 [[ $(probe "$candidate" /health candidate) == 200 ]]
 cmp "$scratch/public.body" "$scratch/candidate.body"
 printf 'Unexpected Host rejected, readiness and metrics reachable, public health matches\n'
+
+feishu=${EIGOS_FEISHU_REVIEW_URL:-http://127.0.0.1:3261}
+feishu_health=$(curl --silent --max-time 5 --noproxy '*' \
+  --output "$scratch/feishu-health.body" --write-out '%{http_code}' "$feishu/health" || true)
+if [[ $feishu_health == 200 ]]; then
+  jq -e '.status == "ok"' "$scratch/feishu-health.body" >/dev/null
+  [[ $(probe "$feishu" /callbacks/feishu/beta-review feishu-direct --request POST --header 'Content-Type: application/json' --data '{}') == 401 ]]
+  [[ $(probe "$candidate" /callbacks/feishu/beta-review feishu-candidate --request POST --header 'Content-Type: application/json' --data '{}') == 401 ]]
+  printf 'Feishu beta review daemon healthy and /callbacks/feishu/beta-review route parity verified\n'
+elif [[ ${EIGOS_REQUIRE_FEISHU_REVIEW:-false} == true ]]; then
+  printf 'Feishu beta review daemon health check failed (%s/health returned %s)\n' "$feishu" "$feishu_health" >&2
+  exit 1
+else
+  printf 'Skipping Feishu beta review check: %s/health returned %s (set EIGOS_REQUIRE_FEISHU_REVIEW=true to require it)\n' "$feishu" "$feishu_health"
+fi

@@ -1,0 +1,29 @@
+[Unit]
+Description=EIGOS Feishu Beta Card Review Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eigos
+Group=eigos
+WorkingDirectory=/opt/eigos/current
+EnvironmentFile=/etc/eigos/feishu-beta-review.env
+ExecStart=/usr/bin/node dist/scripts/feishu-beta-card-review.js
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

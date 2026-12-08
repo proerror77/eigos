@@ -1,11 +1,6 @@
-import express from 'express';
 import { AgentCard } from '@a2a-js/sdk';
-import type { Config } from '../../packages/core/config.js';
 import { businessAgentProfiles, type AgentProfile } from '../../packages/ontology/agent-profiles.js';
-import { accountTaskScopes } from '../../packages/runtime/accounts.js';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
-
-export const A2A_PROTECTED_RESOURCE_METADATA_PATH = '/.well-known/oauth-protected-resource/a2a';
 
 const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
   MapsAndWeather: {
@@ -141,18 +136,4 @@ export function eigosAgentCard(publicUrl: string, capabilities?: InstalledRuntim
     securitySchemes,
     securityRequirements,
   });
-}
-
-/**
- * Mounts RFC 9728 Protected Resource Metadata for `/a2a` at
- * `/.well-known/oauth-protected-resource/a2a` whenever `OAUTH_ISSUER` is configured.
- */
-export function mountA2AProtectedResourceMetadata(app: express.Express, config: Config): void {
-  if (!config.OAUTH_ISSUER) return;
-  app.get(A2A_PROTECTED_RESOURCE_METADATA_PATH, (_req, res) => res.json({
-    resource: `${config.PUBLIC_URL}/a2a`,
-    authorization_servers: [config.OAUTH_ISSUER],
-    scopes_supported: [...accountTaskScopes],
-    bearer_methods_supported: ['header'],
-  }));
 }

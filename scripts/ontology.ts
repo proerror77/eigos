@@ -1,7 +1,9 @@
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { selectedInstallation } from '../apps/installation.js';
+import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import { Access } from '../packages/runtime/access.js';
+import { Database } from '../packages/runtime/database.js';
 import type { ProjectionTransform } from '../packages/runtime/metadata.js';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import { manageInstallation } from './manage-installation.js';
@@ -48,4 +50,15 @@ if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
     assertOntologyGovernance(installation.model.document, installation.model);
   }
   await manageInstallation(installation, args);
+  if (args[0] === 'initialize' && installation.model.document.id === 'Eigos') {
+    const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (adminUrl) {
+      const adminDb = new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, undefined, undefined, false);
+      try {
+        await ensureAccountProviderCredentialsTable(adminDb);
+      } finally {
+        await adminDb.close();
+      }
+    }
+  }
 }

@@ -80,12 +80,12 @@ function fakeManagement(users: Profile[], options: { domain?: string; expiresIn?
   linkStatus?: number; stampStatus?: number; accepted?: string } = {}, order: string[] = []) {
   const { domain = secrets.MANAGEMENT_DOMAIN, expiresIn = 86400, tokenStatus = 200, searchStatus = 200, linkStatus = 201, stampStatus = 200,
     accepted = 'management-token' } = options;
-  const requests: Array<{ method: string; path: string; query: Record<string, string>; body: unknown; authorization: string | null }> = [];
+  const requests: Array<{ method: string; path: string; query: Record<string, string>; body: unknown; authorization: string | null; signal?: AbortSignal | null }> = [];
   const links: Array<{ primary: string; body: unknown }> = [], stamps: Array<{ user: string; body: unknown }> = [];
   const fetch = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(input), method = init.method ?? 'GET', authorization = new Headers(init.headers).get('authorization');
     const body: unknown = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
-    requests.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, authorization });
+    requests.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, authorization, signal: init.signal });
     assert.equal(url.origin, `https://${domain}`);
     if (url.pathname === '/oauth/token') return tokenStatus === 200 ? json({ access_token: 'management-token', token_type: 'Bearer', expires_in: expiresIn }) : json({ error: 'server_error' }, tokenStatus);
     if (authorization !== `Bearer ${accepted}`) return json({ message: 'Unauthorized' }, 401);
@@ -541,5 +541,60 @@ test('missing identities or email edge cases never crash execute or stamp on con
     await createPostLogin({ fetch: management.fetch }).onContinuePostLogin(login(user), api);
     assert.deepEqual(calls.deny, [notLinked], name);
     assert.deepEqual([management.stamps, management.links, management.requests], [[], [], []], name);
+  }
+});
+
+test('onContinuePostLogin persists missing managed tenant on primary before linking and sets AbortSignal timeout on all Management API fetches', async () => {
+  // 1. Primary missing both eigos_since and tenant_id -> single PATCH persists both before linking.
+  const noTenantPrimary: Profile = { ...older, app_metadata: {} };
+  const order1: string[] = [];
+  const run1 = fakeApi({ primary: noTenantPrimary.user_id }, order1);
+  const mgmt1 = fakeManagement([noTenantPrimary, newer], {}, order1);
+  await createPostLogin({ fetch: mgmt1.fetch, now: () => at }).onContinuePostLogin(
+    login(newer, { secrets: { ...secrets, DEFAULT_TENANT: 'fallback-tenant' } }),
+    run1.api,
+  );
+  assert.deepEqual(run1.calls.deny, []);
+  assert.deepEqual(run1.calls.primary, [noTenantPrimary.user_id]);
+  assert.deepEqual(mgmt1.stamps, [{
+    user: noTenantPrimary.user_id,
+    body: { app_metadata: { eigos_since: stampAt, tenant_id: 'fallback-tenant' } },
+  }]);
+  assert.deepEqual(order1, ['stamp', 'link', 'setPrimaryUser']);
+  assert.ok(mgmt1.requests.length >= 4);
+  for (const req of mgmt1.requests) {
+    assert.ok(req.signal instanceof AbortSignal, `expected AbortSignal on ${req.method} ${req.path}`);
+  }
+
+  // 2. Primary already has eigos_since, but lacks managed tenant (custom TENANT_METADATA_KEY) -> PATCH persists tenant only.
+  const stampedNoTenant: Profile = { ...older, app_metadata: { eigos_since: '2026-01-02T00:00:00.000Z' } };
+  const order2: string[] = [];
+  const run2 = fakeApi({ primary: stampedNoTenant.user_id }, order2);
+  const mgmt2 = fakeManagement([stampedNoTenant, newer], {}, order2);
+  await createPostLogin({ fetch: mgmt2.fetch, now: () => at }).onContinuePostLogin(
+    login(newer, { secrets: { ...secrets, TENANT_METADATA_KEY: 'eigos_tenant', DEFAULT_TENANT: 'custom-default' } }),
+    run2.api,
+  );
+  assert.deepEqual(run2.calls.deny, []);
+  assert.deepEqual(mgmt2.stamps, [{
+    user: stampedNoTenant.user_id,
+    body: { app_metadata: { eigos_tenant: 'custom-default' } },
+  }]);
+  assert.deepEqual(order2, ['stamp', 'link', 'setPrimaryUser']);
+
+  // 3. If persisting the missing tenant fails, linking is refused before identities are modified.
+  const run3 = fakeApi({ primary: stampedNoTenant.user_id });
+  const mgmt3 = fakeManagement([stampedNoTenant, newer], { stampStatus: 500 });
+  await createPostLogin({ fetch: mgmt3.fetch }).onContinuePostLogin(login(newer), run3.api);
+  assert.deepEqual(run3.calls.deny, [notLinked]);
+  assert.deepEqual(mgmt3.links, []);
+  assert.deepEqual(run3.calls.primary, []);
+
+  // 4. onExecutePostLogin Management API fetches (/oauth/token + users-by-email) also pass AbortSignal.
+  const execRun = fakeApi(), execMgmt = fakeManagement([older, newer]);
+  await createPostLogin({ fetch: execMgmt.fetch }).onExecutePostLogin(login(newer), execRun.api);
+  assert.equal(execMgmt.requests.length, 2);
+  for (const req of execMgmt.requests) {
+    assert.ok(req.signal instanceof AbortSignal, `expected AbortSignal on ${req.method} ${req.path}`);
   }
 });

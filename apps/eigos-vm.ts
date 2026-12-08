@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
@@ -599,7 +600,10 @@ try {
     if (command === 'upgrade') {
       await upgradePublicationStorage(db, { mode: migrationMode });
       await installation.upgradeData?.(db, installation.model);
-    } else await db.initialize();
+    } else {
+      await db.initialize();
+      await ensureAccountProviderCredentialsTable(db);
+    }
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
     await db.query(
       `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission) VALUES($1,$2,'manage_definition') ON CONFLICT DO NOTHING`,

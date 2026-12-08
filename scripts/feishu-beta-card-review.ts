@@ -109,7 +109,11 @@ function decrypt(key: string, encrypt: string): unknown {
 }
 
 export function feishuReviewHandler(db: Database, config: CallbackConfig) {
-  return express().post(reviewCallbackPath, express.raw({ type: 'application/json', limit: '64kb', inflate: false }), async (req, res) => {
+  const app = express();
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+  app.post(reviewCallbackPath, express.raw({ type: 'application/json', limit: '64kb', inflate: false }), async (req, res) => {
     if (!Buffer.isBuffer(req.body)) { res.sendStatus(400); return; }
     let envelope: unknown;
     try { envelope = JSON.parse(req.body.toString('utf8')); }
@@ -154,6 +158,7 @@ export function feishuReviewHandler(db: Database, config: CallbackConfig) {
       res.status(503).json(toast('暂时无法记录批准，请重试', 'error'));
     }
   });
+  return app;
 }
 
 export async function syncFeishuCards(db: Database, bot: FeishuReviewCards) {

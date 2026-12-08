@@ -13,7 +13,13 @@ test('only the designated reviewer can open the linked applicant, and the origin
     verificationToken: 'synthetic-verification-token' };
   const server = feishuReviewHandler(f.db, config).listen(0, '127.0.0.1');
   await new Promise<void>((ok, reject) => { server.once('listening', ok); server.once('error', reject); });
-  const callback = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + reviewCallbackPath;
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const callback = base + reviewCallbackPath;
+  const health = await fetch(base + '/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { status: 'ok' });
+  const unsignedPost = await fetch(callback, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(unsignedPost.status, 401);
   const email = 'beta-card-review@example.test', owner = gateway.owner('beta-card');
   const message = 'om_synthetic', accounts = new Accounts(f.db, 'invite');
   let key: string | undefined, sendCount = 0, updateCount = 0, allowPatch = false, currentTitle: string | undefined;
