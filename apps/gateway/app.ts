@@ -164,7 +164,19 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         return completeQuote(input);
       }));
       if (member) {
-        registerConsumerMcpTools({ server, db, tasks, metadata, capabilities, p, response, authorize, publicTask });
+        registerConsumerMcpTools({
+          server,
+          db,
+          tasks,
+          metadata,
+          capabilities,
+          p,
+          response,
+          authorize,
+          publicTask,
+          publicUrl: config.PUBLIC_URL,
+          allowLoopbackHttp: db.sandboxEnabled,
+        });
         server.registerTool('select_task_places', {
           description: 'Confirm the original task’s current place candidates after the user has reviewed them.',
           inputSchema: z.strictObject({ taskId: z.uuid(), places: placeSelectionSchema }),

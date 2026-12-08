@@ -16,6 +16,7 @@ import { FixtureAgent } from './agent-driver.js';
 import { Worker } from '../apps/worker/worker.js';
 import { developmentPrincipal } from '../apps/gateway/auth.js';
 import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
+import { ensurePeerA2ATables } from '../packages/capabilities/peer-a2a/schema.js';
 import { DidiMcpConnector } from '../packages/capabilities/didi/connector.js';
 import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
 import type { DidiSource } from '../packages/capabilities/didi/functions.js';
@@ -97,6 +98,7 @@ export async function fixture(driver: AgentDriver = new FixtureAgent(),services?
   const schema = 'eigos_test_' + randomUUID().replaceAll('-', ''), db = new Database(url, schema, undefined, undefined, undefined, agentOptions?.sandbox === true);
   await db.initialize();
   await ensureAccountProviderCredentialsTable(db);
+  await ensurePeerA2ATables(db);
   const metadata = new Metadata(db), tasks = new Tasks(db, metadata), p = await provider();
   await setGrants(db, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
   const publisher = await Access.load(db, { owner: 'deployment', scopes: [] });
