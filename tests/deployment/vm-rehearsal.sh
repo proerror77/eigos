@@ -128,6 +128,16 @@ must_fail controller plan dev "$archive" "$candidate"
 fleet clear-recall --digest="$candidate" >/dev/null
 old=$(plan "$work/baseline.tgz" "$baseline")
 controller apply "$old" >"$work/old.json"
+# Report the live baseline installation to Apollo Hub so v0.9.0 compatibility.foundry gating sees installed foundryVersion.
+baseline_release=$(jq -er .installation.release "$work/old.json")
+baseline_projection=$(jq -er .installation.projection "$work/old.json")
+node dist/apollo/fleet-report.mjs \
+  --installation-id=rehearsal --customer=ci-rehearsal --stage=dev \
+  --solution=eigos --solution-version="$solution_version" --archive-digest="$baseline" \
+  --foundry-version="$foundry_version" --ontology-release="$baseline_release" \
+  --projection-fingerprint="$baseline_projection" --health-status=healthy \
+  --sign-key="$work/spoke.priv.pem" >"$work/baseline-fleet-report.json"
+fleet ingest-report --report="$work/baseline-fleet-report.json" | jq -e '.status.signatureVerified==true' >/dev/null
 task=$(node tests/deployment/vm-pa.mjs seed "$work/pa.json")
 sudo touch /etc/eigos/pa-task-completed
 
