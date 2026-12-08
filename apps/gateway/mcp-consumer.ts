@@ -12,6 +12,23 @@ import type { Metadata } from '../../packages/runtime/metadata.js';
 import { Objects } from '../../packages/runtime/objects.js';
 import { ontologyServices } from '../../packages/runtime/services.js';
 import { submitSchema, type Task, type Tasks } from '../../packages/runtime/tasks.js';
+import {
+  PeerA2AService,
+  acceptPeerInviteInputSchema,
+  cancelCoordinationSessionInputSchema,
+  computeCoordinationProposalsInputSchema,
+  confirmCoordinationProposalInputSchema,
+  createPeerInviteInputSchema,
+  discoverPeerAgentsInputSchema,
+  proposeDinnerCoordinationInputSchema,
+  requestPeerConnectionInputSchema,
+  respondPeerConnectionInputSchema,
+  submitCoordinationResponseInputSchema,
+  upsertPeerProfileInputSchema,
+  type PeerVenueProvider,
+  type VenueCandidate,
+} from '../../packages/capabilities/peer-a2a/index.js';
+import { mapPlaceResult } from '../../packages/ontology/maps.js';
 import { publicError } from './public-error.js';
 
 /**
@@ -90,6 +107,8 @@ export interface ConsumerMcpContext {
   response: (operation: () => Promise<unknown>) => Promise<CallToolResult>;
   authorize: (client: Sql) => Promise<void>;
   publicTask: (task: Task) => unknown;
+  publicUrl?: string;
+  allowLoopbackHttp?: boolean;
 }
 
 function needsDynamicTools(body: unknown): boolean {
@@ -127,6 +146,8 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
     return publicTask(await tasks.cancel(p, taskId));
   }));
 
+  registerPeerConsumerTools(ctx);
+
   let dynamicRegistered = false;
   const ensureDynamic = async () => {
     if (dynamicRegistered) return;
@@ -152,6 +173,170 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
     }
     return originalConnect(transport);
   };
+}
+
+function buildAmapVenueProvider(ctx: ConsumerMcpContext): PeerVenueProvider {
+  const { db, metadata, capabilities, p } = ctx;
+  return async (query): Promise<VenueCandidate[]> => {
+    try {
+      const [access, model] = await Promise.all([Access.load(db, p), metadata.active('Eigos')]);
+      access.function(model, 'searchMapPlaces');
+      const keyword = query.preferredCuisines.length > 0
+        ? `${query.preferredCuisines[0]} 餐厅`
+        : query.district
+          ? `${query.district} 餐厅`
+          : '餐厅';
+      const raw = await capabilities.functions.invoke(model, 'searchMapPlaces', {
+        query: keyword,
+        city: query.city,
+      }, {
+        principal: p,
+        objects: new Objects(db, model, access),
+        signal: AbortSignal.timeout(8_000),
+      });
+      const parsed = mapPlaceResult.safeParse(raw);
+      if (!parsed.success || parsed.data.places.length === 0) return [];
+      const fallbackPrice = query.maxBudgetMinor ?? 18_000;
+      return parsed.data.places.slice(0, 10).map((place) => ({
+        id: `amap:${place.id}`,
+        name: place.name,
+        city: place.city ?? query.city,
+        ...(place.district ? { district: place.district } : {}),
+        ...(place.address ? { address: place.address } : {}),
+        cuisines: query.preferredCuisines.length > 0 ? [query.preferredCuisines[0]!] : [],
+        allergens: [],
+        tags: [],
+        estimatedPerPersonMinor: fallbackPrice,
+        currency: query.currency,
+        ...(place.point ? { lat: place.point.latitude, lng: place.point.longitude } : {}),
+        provider: 'Amap',
+      }));
+    } catch {
+      return [];
+    }
+  };
+}
+
+function registerPeerConsumerTools(ctx: ConsumerMcpContext): void {
+  const { server, db, p, response, authorize, publicUrl, allowLoopbackHttp } = ctx;
+  const peerService = new PeerA2AService(db, {
+    publicUrl,
+    allowLoopbackHttp,
+    venueProvider: buildAmapVenueProvider(ctx),
+  });
+
+  const requireMember = async (scope: 'tasks:read' | 'tasks:write') => {
+    requireScope(p, scope);
+    await db.transaction((client) => authorize(client));
+  };
+
+  server.registerTool('peer_register_profile', {
+    description: 'Register or update your EIGOS Peer A2A handle, display name, discoverability, capabilities, optional A2A push endpoint, and default coarse area or dietary preferences.',
+    inputSchema: upsertPeerProfileInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.upsertPeerProfile(p.owner, input);
+  }));
+
+  server.registerTool('peer_create_invite', {
+    description: 'Generate a one-time peer connection invite code and link (stored only as a SHA-256 digest).',
+    inputSchema: createPeerInviteInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.createPeerInvite(p.owner, input);
+  }));
+
+  server.registerTool('peer_accept_invite', {
+    description: 'Redeem a one-time peer invite code to establish a mutually consented peer connection.',
+    inputSchema: acceptPeerInviteInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.acceptPeerInvite(p.owner, input);
+  }));
+
+  server.registerTool('peer_request_connection', {
+    description: 'Request a bidirectional peer connection with an exact handle whose discoverability permits direct requests.',
+    inputSchema: requestPeerConnectionInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.requestPeerConnection(p.owner, input);
+  }));
+
+  server.registerTool('peer_respond_connection', {
+    description: 'Accept, decline, block, or revoke a peer connection.',
+    inputSchema: respondPeerConnectionInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.respondPeerConnection(p.owner, input);
+  }));
+
+  server.registerTool('peer_discover_agents', {
+    description: 'Discover consented peer agents by capability or query. Returns only handle, display name, capabilities, delivery mode, and city.',
+    inputSchema: discoverPeerAgentsInputSchema,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:read');
+    return peerService.discoverPeerAgents(p.owner, input);
+  }));
+
+  server.registerTool('peer_propose_dinner', {
+    description: 'Create a multi-user dinner coordination session inviting consented peers and/or generating one-time external guest links.',
+    inputSchema: proposeDinnerCoordinationInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.proposeDinnerCoordination(p.owner, input);
+  }));
+
+  server.registerTool('peer_list_coordinations', {
+    description: 'List active peer coordination sessions in your hosted inbox (Mode 1 delivery).',
+    inputSchema: z.strictObject({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, () => response(async () => {
+    await requireMember('tasks:read');
+    return peerService.listPendingCoordinations(p.owner);
+  }));
+
+  server.registerTool('peer_respond_coordination', {
+    description: 'Submit your privacy-bounded free windows, dietary preferences, and coarse area (or decline) for a coordination session.',
+    inputSchema: submitCoordinationResponseInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.submitCoordinationResponse(p.owner, input);
+  }));
+
+  server.registerTool('peer_compute_proposals', {
+    description: 'Compute deterministic Top-3 dinner proposals with canonical SHA-256 termsDigest values for a coordination session.',
+    inputSchema: computeCoordinationProposalsInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.computeCoordinationProposals(p.owner, input);
+  }));
+
+  server.registerTool('peer_confirm_coordination', {
+    description: 'Confirm an exact proposal termsDigest. Unanimous confirmation locks the session and emits an RFC 5545 .ics calendar artifact and Route 1 handoffs.',
+    inputSchema: confirmCoordinationProposalInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.confirmCoordinationProposal(p.owner, input);
+  }));
+
+  server.registerTool('peer_cancel_coordination', {
+    description: 'Cancel a coordination session you host.',
+    inputSchema: cancelCoordinationSessionInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  }, (input) => response(async () => {
+    await requireMember('tasks:write');
+    return peerService.cancelCoordinationSession(p.owner, input);
+  }));
 }
 
 async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise<void> {

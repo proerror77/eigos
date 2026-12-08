@@ -4,6 +4,7 @@ import {
   ensureAccountProviderCredentialsTable,
   registerAccountCredentialsOwnerIsolation,
 } from '../../capabilities/didi/account-credentials.js';
+import { ensurePeerA2ATables } from '../../capabilities/peer-a2a/schema.js';
 import { businessDefinition } from './definition.js';
 import { Ontology } from '../../ontology/model.js';
 import { configuredCapabilities } from '../../capabilities/index.js';
@@ -23,6 +24,7 @@ export async function eigosInstallation(): Promise<Installation> {
     model: new Ontology(businessDefinition), afterActivation: syncAccountGrantsAfterActivation, runtimeId: core => core,
     async upgradeData(db,model) {
       await ensureAccountProviderCredentialsTable(db);
+      await ensurePeerA2ATables(db);
       await backfillScheduleReservations(db,model.document.id);
       await upgradeDiningReservations(db,model.document.id);
     },

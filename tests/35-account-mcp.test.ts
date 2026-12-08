@@ -17,7 +17,11 @@ const accountMcpTools = [
   'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
   'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
   'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
-  'get_task', 'query_ontology', 'query_ontology_sql', 'respond_to_task', 'search_restaurants', 'select_task_places', 'show_didi_ride', 'submit_task', 'supply_task_input',
+  'get_task',
+  'peer_accept_invite', 'peer_cancel_coordination', 'peer_compute_proposals', 'peer_confirm_coordination',
+  'peer_create_invite', 'peer_discover_agents', 'peer_list_coordinations', 'peer_propose_dinner',
+  'peer_register_profile', 'peer_request_connection', 'peer_respond_connection', 'peer_respond_coordination',
+  'query_ontology', 'query_ontology_sql', 'respond_to_task', 'search_restaurants', 'select_task_places', 'show_didi_ride', 'submit_task', 'supply_task_input',
 ];
 
 test('invited accounts use OAuth and portable MCP/A2A access with shared Beta capabilities and owner isolation', async () => {

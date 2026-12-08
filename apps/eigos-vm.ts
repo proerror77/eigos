@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
+import { ensurePeerA2ATables } from '../packages/capabilities/peer-a2a/schema.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { digest } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
@@ -603,6 +604,7 @@ try {
     } else {
       await db.initialize();
       await ensureAccountProviderCredentialsTable(db);
+      await ensurePeerA2ATables(db);
     }
     const publisher = { owner: process.env.EIGOS_PUBLISHER_SUBJECT ?? 'deployment', scopes: [] };
     await db.query(

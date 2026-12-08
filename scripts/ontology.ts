@@ -2,6 +2,7 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { selectedInstallation } from '../apps/installation.js';
 import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
+import { ensurePeerA2ATables } from '../packages/capabilities/peer-a2a/schema.js';
 import { Access } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
 import type { ProjectionTransform } from '../packages/runtime/metadata.js';
@@ -55,6 +56,7 @@ if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
       const adminDb = new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, undefined, undefined, false);
       try {
         await ensureAccountProviderCredentialsTable(adminDb);
+        await ensurePeerA2ATables(adminDb);
       } finally {
         await adminDb.close();
       }
@@ -67,6 +69,7 @@ if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
       const adminDb = new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, undefined, undefined, false);
       try {
         await ensureAccountProviderCredentialsTable(adminDb);
+        await ensurePeerA2ATables(adminDb);
       } finally {
         await adminDb.close();
       }
