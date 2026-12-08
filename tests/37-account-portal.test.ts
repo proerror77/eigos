@@ -488,12 +488,13 @@ test('verified sign-in joins the waitlist and opens Agent controls only after th
     assert.deepEqual(await invite.accounts.applications(), pending);
     assert.equal(await invite.accounts.approveApplication(owner, 'other@example.test'), false);
     assert.equal(await invite.accounts.approveApplication(owner, email.toUpperCase()), true);
-    assert.equal(await hasBetaReadAccess(f.db, owner), false);
+    assert.ok((await invite.accounts.account(owner))?.approved_at, 'approveApplication atomically sets approved_at');
+    assert.equal(await hasBetaReadAccess(f.db, owner), true, 'waitlist approval enables Beta read access immediately without reloading /account');
+    assert.equal((await invite.call('/identity', await invite.token('onboard', { issuedAt: Math.floor(Date.now() / 1000) + 5 }))).status, 200);
     const landing = await invite.page(repeated.cookie);
     assert.match(landing, /Beta 账号已开通/);
     assert.match(landing, /撤销 Agent 接入/);
     assert.doesNotMatch(landing, /action="\/account\/(apply|activate)"/);
-    assert.ok((await invite.accounts.account(owner))?.approved_at, 'refreshing /account auto-approves the newly approved waitlist account');
     assert.equal(await hasBetaReadAccess(f.db, owner), true);
     const tokenRes = await invite.form('agent-token', repeated.cookie);
     assert.equal(tokenRes.status, 303);
@@ -705,10 +706,15 @@ test('the portal checks the Origin of form posts itself, without help from the G
 test('gateway explains why an account token is refused', async () => {
   const f = await fixture(), g = await accountGateway(f, { signup: 'open' }), closed = await accountGateway(f, { signup: 'closed' });
   try {
-    const first = await g.call('/mcp', await g.token('gina'));
-    assert.equal(first.status, 403);
-    assert.deepEqual(await first.json(), { error: 'Authorize this client on the EIGOS account page', reason: 'client_not_authorized', account: '/account' });
+    // Open sign-up auto-approves on first MCP OAuth request without reloading /account.
+    const first = await g.call('/identity', await g.token('gina'));
+    assert.equal(first.status, 200);
     assert.equal((await g.accounts.account(g.owner('gina')))?.status, 'active');
+    assert.ok((await g.accounts.account(g.owner('gina')))?.approved_at);
+    await g.accounts.revoke(g.owner('gina'));
+    const revoked = await g.call('/mcp', await g.token('gina'));
+    assert.equal(revoked.status, 403);
+    assert.deepEqual(await revoked.json(), { error: 'Authorize this client on the EIGOS account page', reason: 'client_not_authorized', account: '/account' });
     await g.accounts.approve(g.owner('gina'));
     const later = Math.floor(Date.now() / 1000) + 5;
     const narrow = await g.call('/mcp', await g.token('gina', { scope: 'tasks:read', issuedAt: later }));
@@ -722,6 +728,7 @@ test('gateway explains why an account token is refused', async () => {
 
 test('every refusal names its reason and only a missing scope adds a challenge', async () => {
   const f = await fixture(), open = await accountGateway(f, { signup: 'open' }), invite = await accountGateway(f, { signup: 'invite' });
+  const closed = await accountGateway(f, { signup: 'closed' });
   const publicUrl = open.config.PUBLIC_URL;
   const answer = async (g: AccountGateway, path: string, token: string) => {
     const response = await g.call(path, token);
@@ -731,14 +738,17 @@ test('every refusal names its reason and only a missing scope adds a challenge',
   try {
     assert.deepEqual(await answer(invite, '/mcp', await invite.token('ivan')),
       refusedAs('Sign in on the account page to join the EIGOS waiting list. Access opens after review.', 'invite_required'));
-    await setGrants(f.db, open.owner('olga'), [{ resource: 'Eigos', permission: 'view_definition' }]);
-    assert.deepEqual(await answer(open, '/mcp', await open.token('olga')), refusedAs('Authorize this client on the EIGOS account page', 'client_not_authorized'));
+    await setGrants(f.db, closed.owner('olga'), [{ resource: 'Eigos', permission: 'view_definition' }]);
+    assert.deepEqual(await answer(closed, '/mcp', await closed.token('olga')), refusedAs('Authorize this client on the EIGOS account page', 'client_not_authorized'));
     const notAllowed = refusedAs('This client is not allowed for EIGOS accounts', 'client_not_allowed');
     assert.deepEqual(await answer(open, '/mcp', await open.token('pete', { azp: 'arbitrary-client' })), notAllowed);
     assert.deepEqual(await answer(open, '/identity', await open.token('legacy', { azp: 'existing-client', aud: publicUrl })), notAllowed);
 
-    // The first request opens quinn's account, which still has to authorize Grok.
-    assert.equal((await open.call('/mcp', await open.token('quinn'))).status, 403);
+    // Open sign-up immediately authorizes quinn's first OAuth token without reloading /account.
+    const initialToken = await open.token('quinn');
+    assert.equal((await open.call('/identity', initialToken)).status, 200);
+    await open.accounts.revoke(open.owner('quinn'));
+    assert.deepEqual(await answer(open, '/mcp', initialToken), refusedAs('Authorize this client on the EIGOS account page', 'client_not_authorized'));
     await open.accounts.approve(open.owner('quinn'));
     const issuedAt = Math.floor(Date.now() / 1000) + 5, ready = await open.token('quinn', { issuedAt });
     assert.equal((await open.call('/identity', ready)).status, 200);
@@ -748,7 +758,7 @@ test('every refusal names its reason and only a missing scope adds a challenge',
       challenge: `Bearer error="insufficient_scope", scope="tasks:read tasks:write", resource_metadata="${publicUrl}/.well-known/oauth-protected-resource/mcp"`,
       body: { error: 'The token is missing tasks:read or tasks:write', reason: 'insufficient_scope', account: '/account' },
     });
-  } finally { await open.close(); await invite.close(); await f.close(); }
+  } finally { await closed.close(); await open.close(); await invite.close(); await f.close(); }
 });
 
 test('the link page continues the Auth0 login only after the original account signs in', async () => {
@@ -1866,7 +1876,7 @@ test('Auth0 callback error parameter logs sanitized error codes and routes linki
   } finally { await g.close(); await f.close(); }
 });
 
-test('POST /account/revoke revokes Auth0 grants via sealed subject cookie or session.subject and checks DB return values on approve/revoke', async t => {
+test('POST /account/revoke uses DB member_sessions.subject, decouples agent-token minting, falls back to sealed cookie for pre-upgrade sessions, and host emits HSTS + 404 on unmapped /.well-known/*', async t => {
   const revokedSubjects: string[] = [];
   let shouldFailGrant = false;
   const management: Auth0Management = {
@@ -1881,39 +1891,42 @@ test('POST /account/revoke revokes Auth0 grants via sealed subject cookie or ses
   const invite = await accountGateway(f, { signup: 'invite', management });
   const lines = captureErrors(t);
   try {
+    // 0. Unmapped /.well-known/* returns 404 (not 401) and HTTPS PUBLIC_URL emits Strict-Transport-Security.
+    const wellKnown404 = await fetch(open.url + '/.well-known/unmapped-probe');
+    assert.equal(wellKnown404.status, 404);
+    assert.equal(wellKnown404.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+    const accountRes = await fetch(open.url + '/account');
+    assert.equal(accountRes.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+
     // 1. Waitlisted user (no account) -> approve/revoke do NOT redirect to ?status=approved or ?status=revoked
     const waiting = await invite.login('wait-user', 'wait-user@example.test');
-    const waitSubjectCookie = cookieAfter(waiting.response, '__Host-eigos-account-subject=');
-    assert.ok(waitSubjectCookie, 'callback seals subject cookie bound to owner');
+    const waitToken = waiting.cookie.split('=')[1]!;
+    assert.equal((await invite.accounts.session(waitToken))?.subject, 'wait-user', 'callback persists member_sessions.subject in PostgreSQL');
     assert.equal((await invite.form('approve', waiting.cookie)).headers.get('location'), '/account');
-    assert.equal((await invite.form('revoke', `${waiting.cookie}; ${pairOf(waitSubjectCookie)}`)).headers.get('location'), '/account');
+    assert.equal((await invite.form('revoke', waiting.cookie)).headers.get('location'), '/account');
     assert.deepEqual(revokedSubjects, [], 'no Auth0 grant revocation when no approved account exists');
 
-    // 2. Active user -> POST /account/revoke invokes management.revokeUserGrants using sealed subject cookie
+    // 2. Active user -> POST /account/revoke revokes Auth0 grants from DB member_sessions.subject without needing subject cookie
     const alice = await open.login('auth0|alice-revoke', 'alice-revoke@example.test');
-    const aliceSubjectSet = cookieAfter(alice.response, '__Host-eigos-account-subject=');
-    assert.ok(aliceSubjectSet);
-    for (const flag of [/; Max-Age=28800(;|$)/, /; Path=\/(;|$)/, /; HttpOnly/, /; Secure/, /; SameSite=Lax/]) {
-      assert.match(aliceSubjectSet, flag);
-    }
-    const aliceSubjectCookie = pairOf(aliceSubjectSet);
-    const bob = await open.login('auth0|bob-revoke', 'bob-revoke@example.test');
-
-    // Foreign subject cookie bound to Alice must NOT revoke Alice's grants when sent with Bob's session
-    const bobRevokeWithAliceCookie = await open.form('revoke', `${bob.cookie}; ${aliceSubjectCookie}`);
-    assert.equal(bobRevokeWithAliceCookie.headers.get('location'), '/account?status=revoked');
-    assert.deepEqual(revokedSubjects, [], 'subject cookie owner mismatch must be ignored');
-
-    // Alice's own subject cookie revokes Alice's Auth0 grants
-    const aliceRevoke = await open.form('revoke', `${alice.cookie}; ${aliceSubjectCookie}`);
+    const aliceSessionToken = alice.cookie.split('=')[1]!;
+    assert.equal((await open.accounts.session(aliceSessionToken))?.subject, 'auth0|alice-revoke');
+    const staleWrongCookie = '__Host-eigos-account-subject=' + seal(open.config.EIGOS_PORTAL_SECRET!, 'subject',
+      { owner: open.owner('auth0|alice-revoke'), subject: 'auth0|stale-cookie-value' }, 60_000);
+    const aliceRevoke = await open.form('revoke', `${alice.cookie}; ${staleWrongCookie}`);
     assert.equal(aliceRevoke.headers.get('location'), '/account?status=revoked');
-    assert.deepEqual(revokedSubjects, ['auth0|alice-revoke']);
+    assert.deepEqual(revokedSubjects, ['auth0|alice-revoke'], 'DB member_sessions.subject takes precedence over stale cookie');
+
+    // Minting a persistent agent token while revoked is refused (403) and must NOT clear OAuth revoked_at.
+    assert.equal((await open.form('agent-token', alice.cookie)).status, 403);
+    assert.ok((await open.accounts.account(open.owner('auth0|alice-revoke')))?.revoked_at);
+    const aliceOAuth = await open.token('auth0|alice-revoke', { issuedAt: Math.floor(Date.now() / 1000) + 5 });
+    assert.equal((await open.call('/identity', aliceOAuth)).status, 403);
 
     // Failure from Auth0 grant revocation is logged cleanly without blocking EIGOS revocation
     assert.equal((await open.form('approve', alice.cookie)).headers.get('location'), '/account?status=approved');
     shouldFailGrant = true;
     lines.length = 0;
-    const aliceRevokeFail = await open.form('revoke', `${alice.cookie}; ${aliceSubjectCookie}`);
+    const aliceRevokeFail = await open.form('revoke', alice.cookie);
     assert.equal(aliceRevokeFail.headers.get('location'), '/account?status=revoked');
     assert.deepEqual(lines, ['EIGOS account: Auth0 grant revocation failed: Auth0 grant revocation request failed with status 502']);
     shouldFailGrant = false;
@@ -1922,32 +1935,24 @@ test('POST /account/revoke revokes Auth0 grants via sealed subject cookie or ses
     await open.accounts.suspend(open.owner('auth0|alice-revoke'), 'synthetic');
     assert.equal((await open.form('approve', alice.cookie)).headers.get('location'), '/account');
 
-    // 4. When session.subject is populated (upgraded Foundry), it takes precedence over the sealed cookie
-    const config = readConfig(portalEnv), app = express();
-    const subjectCalls: string[] = [];
-    const customAccounts = new Accounts(f.db, 'open');
-    const carolOwner = open.owner('auth0|carol-session-subject');
-    await customAccounts.provision(carolOwner, emailDigest('carol-ss@example.test'));
-    await customAccounts.approve(carolOwner);
-    const carolSessionToken = await customAccounts.startSession(carolOwner, 'carol-ss@example.test', '');
-    const origSession = customAccounts.session.bind(customAccounts);
-    customAccounts.session = async tok => {
-      const s = await origSession(tok);
-      return s ? Object.assign(s, { subject: 'auth0|carol-from-db-session' }) : undefined;
-    };
-    mountAccountPortal(app, config, customAccounts, undefined, {
-      async resendVerification() {},
-      async revokeUserGrants(subject) { subjectCalls.push(subject); },
-    });
-    const base = await listen(t, app);
-    const staleCookie = '__Host-eigos-account-subject=' + seal(config.EIGOS_PORTAL_SECRET!, 'subject',
-      { owner: carolOwner, subject: 'auth0|carol-from-cookie' }, 60_000);
-    const res = await fetch(base + '/account/revoke', {
-      method: 'POST',
-      redirect: 'manual',
-      headers: { Origin: config.PUBLIC_URL, Cookie: `__Host-eigos-account=${carolSessionToken}; ${staleCookie}` },
-    });
-    assert.equal(res.headers.get('location'), '/account?status=revoked');
-    assert.deepEqual(subjectCalls, ['auth0|carol-from-db-session'], 'session.subject takes precedence over cookie fallback');
+    // 4. Pre-upgrade active browser session (member_sessions.subject IS NULL) gracefully falls back to owner-bound sealed subject cookie
+    const bobOwner = open.owner('auth0|bob-legacy');
+    const carolOwner = open.owner('auth0|carol-legacy');
+    await open.accounts.provision(bobOwner, emailDigest('bob-legacy@example.test'), undefined, { approvedAt: new Date() });
+    await open.accounts.provision(carolOwner, emailDigest('carol-legacy@example.test'), undefined, { approvedAt: new Date() });
+    const bobLegacySession = await open.accounts.startSession(bobOwner, 'bob-legacy@example.test', '');
+    const carolLegacySession = await open.accounts.startSession(carolOwner, 'carol-legacy@example.test', '');
+    assert.equal((await open.accounts.session(bobLegacySession))?.subject, undefined);
+    const carolSealedCookie = '__Host-eigos-account-subject=' + seal(open.config.EIGOS_PORTAL_SECRET!, 'subject',
+      { owner: carolOwner, subject: 'auth0|carol-legacy' }, 60_000);
+    revokedSubjects.length = 0;
+    // Foreign subject cookie bound to Carol must NOT revoke Carol's grants when sent with Bob's pre-upgrade session
+    const bobWithCarolCookie = await open.form('revoke', `__Host-eigos-account=${bobLegacySession}; ${carolSealedCookie}`);
+    assert.equal(bobWithCarolCookie.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(revokedSubjects, [], 'subject cookie owner mismatch must be ignored for pre-upgrade session');
+    // Carol's own owner-bound sealed cookie revokes Carol's Auth0 grants for her pre-upgrade session
+    const carolWithOwnCookie = await open.form('revoke', `__Host-eigos-account=${carolLegacySession}; ${carolSealedCookie}`);
+    assert.equal(carolWithOwnCookie.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(revokedSubjects, ['auth0|carol-legacy'], 'pre-upgrade session falls back to owner-bound sealed subject cookie');
   } finally { await open.close(); await invite.close(); await f.close(); }
 });

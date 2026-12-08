@@ -83,15 +83,20 @@ test('authorization gives a reason, revocation can be undone and suspension remo
     const accounts = new Accounts(f.db, 'open'), owner = 'e'.repeat(64), now = Math.floor(Date.now() / 1000);
     const grok = (extra: Partial<Principal> = {}): Principal =>
       ({ owner, scopes: ['tasks:read', 'tasks:write'], clientId: 'grok', memberAudience: true, issuedAt: now, ...extra });
-    assert.deepEqual(await accounts.authorize(grok(), 'grok', []), { kind: 'denied', reason: 'client_not_authorized' });
+    // Open sign-up auto-approves on first MCP OAuth request so clients work immediately without visiting /account.
+    assert.deepEqual(await accounts.authorize(grok(), 'grok', []), { kind: 'account' });
     assert.equal((await accounts.account(owner))?.status, 'active');
-    assert.equal(await accounts.approve(owner), true);
+    assert.ok((await accounts.account(owner))?.approved_at);
     // Kept as text with its microseconds: read as a JS Date it is cut to milliseconds, and an unchanged approval time would still compare as later.
     const first = (await f.db.query<{ at: string }>(`SELECT approved_at::text AS at FROM ${f.db.schema}.accounts WHERE owner=$1`, [owner])).rows[0]!.at;
     assert.deepEqual(await accounts.authorize(grok({ issuedAt: now + 5 }), 'grok', []), { kind: 'account' });
     assert.deepEqual(await accounts.authorize(grok({ issuedAt: now + 5, scopes: ['tasks:read'] }), 'grok', []), { kind: 'denied', reason: 'insufficient_scope' });
     assert.deepEqual(await accounts.authorize(grok({ issuedAt: now + 5, clientId: 'other' }), 'grok', []), { kind: 'denied', reason: 'client_not_allowed' });
     await accounts.revoke(owner);
+    assert.deepEqual(await accounts.authorize(grok({ issuedAt: now + 5 }), 'grok', []), { kind: 'denied', reason: 'client_not_authorized' });
+    // Minting a persistent agent token while revoked is refused and must not clear OAuth revoked_at.
+    assert.equal(await accounts.issueAgentToken(owner), undefined);
+    assert.ok((await accounts.account(owner))?.revoked_at);
     assert.deepEqual(await accounts.authorize(grok({ issuedAt: now + 5 }), 'grok', []), { kind: 'denied', reason: 'client_not_authorized' });
     assert.equal(await accounts.approve(owner), true);
     const again = (await accounts.account(owner))!;
@@ -166,7 +171,7 @@ test('activation, suspension, lookup and concurrent provisioning follow the stor
     assert.equal(await invite.account('5'.repeat(64)), undefined);
 
     const active = (who: string) => f.db.transaction(client => open.active(who, client));
-    assert.equal(await active(owner), false);
+    assert.equal(await active(owner), true, 'activate atomically sets approved_at so the account is immediately active');
     assert.equal(await open.approve(owner), true);
     assert.equal(await active(owner), true);
     await assert.rejects(open.suspend(owner, '   '), /Suspension reason/);
@@ -243,8 +248,48 @@ test('authorization reports the first failing check and only the account client 
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [], clientId: 'unlisted-client' }, 'grok', ['existing-client']), deny('client_not_allowed'));
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [] }, 'grok', ['existing-client']), deny('client_not_allowed'));
     assert.deepEqual(await accounts.authorize({ owner: operator, scopes: [], clientId: 'existing-client' }, 'grok', ['existing-client']), { kind: 'existing' });
-    assert.deepEqual(await accounts.authorize(token({ owner: operator, clientId: 'grok' }), 'grok', ['existing-client']), deny('client_not_authorized'));
+    assert.deepEqual(await accounts.authorize(token({ owner: operator, clientId: 'grok' }), 'grok', ['existing-client']), deny('insufficient_scope'));
     assert.equal((await accounts.account(operator))?.status, 'active');
+    assert.ok((await accounts.account(operator))?.approved_at);
+    const closedOperator = 'd'.repeat(64);
+    await setGrants(f.db, closedOperator, [{ resource: 'Eigos', permission: 'manage_definition' }]);
+    assert.deepEqual(await new Accounts(f.db, 'closed').authorize(token({ owner: closedOperator, clientId: 'grok' }), 'grok', ['existing-client']), deny('client_not_authorized'));
+  } finally { await f.close(); }
+});
+
+test('memberAccess consumer tokens do not leak operator security_memberships or organization memberships', async () => {
+  const f = await fixture();
+  try {
+    const owner = '9'.repeat(64);
+    const accounts = new Accounts(f.db, 'open');
+    await accounts.provision(owner, emailDigest('dual-role@example.test'), undefined, { approvedAt: new Date() });
+    await setGrants(f.db, 'group:' + accountGroup, [{ resource: 'Eigos', permission: 'view_definition' }]);
+    await setGrants(f.db, 'group:ops-admins', [{ resource: 'Eigos', permission: 'manage_definition' }]);
+    await f.db.query(
+      `INSERT INTO ${f.schema}.security_memberships(subject, kind, name) VALUES($1, 'group', 'ops-admins'), ($1, 'marking', 'secret-compartment')`,
+      [owner],
+    );
+    await f.db.query(
+      `INSERT INTO ${f.schema}.organizations(id, display_name, status, created_by) VALUES('org-ops', 'Ops Org', 'active', $1)`,
+      [owner],
+    );
+    await f.db.query(
+      `INSERT INTO ${f.schema}.organization_members(organization_id, member_owner, role, added_by) VALUES('org-ops', $1, 'admin', $1)`,
+      [owner],
+    );
+
+    const operatorAccess = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
+    assert.equal(operatorAccess.allows({ ontology: 'Eigos', permission: 'manage_definition', resource: 'Eigos' }), true);
+    assert.doesNotThrow(() => operatorAccess.requireDataClassification({ sensitivity: 'INTERNAL', compartments: ['secret-compartment'] }));
+    assert.equal(operatorAccess.organizationRole('org-ops'), 'admin');
+    assert.ok(operatorAccess.readableScopes.includes('org:org-ops'));
+
+    const consumerAccess = await Access.load(f.db, { owner, scopes: ['tasks:read', 'tasks:write'], memberAccess: true });
+    assert.equal(consumerAccess.allows({ ontology: 'Eigos', permission: 'manage_definition', resource: 'Eigos' }), false);
+    assert.throws(() => consumerAccess.requireDataClassification({ sensitivity: 'INTERNAL', compartments: ['secret-compartment'] }), /markings/);
+    assert.equal(consumerAccess.organizations.size, 0);
+    assert.equal(consumerAccess.organizationRole('org-ops'), undefined);
+    assert.equal(consumerAccess.readableScopes.includes('org:org-ops'), false);
   } finally { await f.close(); }
 });
 

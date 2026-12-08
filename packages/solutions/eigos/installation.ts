@@ -1,6 +1,9 @@
 import { backfillScheduleReservations } from '../../capabilities/scheduling/reservation-upgrade.js';
 import { upgradeDiningReservations } from '../../capabilities/dining/reservations.js';
-import { ensureAccountProviderCredentialsTable } from '../../capabilities/didi/account-credentials.js';
+import {
+  ensureAccountProviderCredentialsTable,
+  registerAccountCredentialsOwnerIsolation,
+} from '../../capabilities/didi/account-credentials.js';
 import { businessDefinition } from './definition.js';
 import { Ontology } from '../../ontology/model.js';
 import { configuredCapabilities } from '../../capabilities/index.js';
@@ -10,7 +13,10 @@ import { loadExtensions } from '../../runtime/extensions.js';
 import { syncAccountGrantsAfterActivation } from '../../runtime/access.js';
 import type { Installation } from '../../runtime/installation.js';
 
+registerAccountCredentialsOwnerIsolation();
+
 export async function eigosInstallation(): Promise<Installation> {
+  registerAccountCredentialsOwnerIsolation();
   const config = connectionConfigSchema.parse(process.env);
   const extensions = await loadExtensions(process.env.EIGOS_EXTENSION_MODULE);
   return {
