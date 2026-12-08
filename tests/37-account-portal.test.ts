@@ -296,7 +296,12 @@ test('the login attempt travels in a sealed five-minute cookie, and authorize re
     const params = (options: Parameters<typeof login.start>[1]) => Object.fromEntries(login.start(fixed, options).searchParams);
     assert.deepEqual(params({ signup: false }), base);
     assert.deepEqual(params({ signup: false, reauth: true }), { ...base, prompt: 'login' });
+    assert.deepEqual(params({ signup: false, switch: true }), { ...base, prompt: 'login' });
     assert.deepEqual(params({ signup: true }), { ...base, screen_hint: 'signup', prompt: 'login' });
+    assert.deepEqual(params({ signup: true, reauth: true }), { ...base, screen_hint: 'signup', prompt: 'login' },
+      'reauth must not strip screen_hint=signup when registering a new account');
+    assert.deepEqual(params({ signup: true, switch: true }), { ...base, screen_hint: 'signup', prompt: 'login' },
+      'switch=1 preserves screen_hint=signup when both are requested');
     assert.deepEqual(params({ signup: false, connection: 'google-oauth2', linking: true }), { ...base, connection: 'google-oauth2', prompt: 'login' });
     assert.deepEqual(params({ signup: true, connection: 'google-oauth2', linking: true }), { ...base, connection: 'google-oauth2', prompt: 'login' },
       'linking asks for a fresh login with the original method and never offers sign-up');
@@ -361,7 +366,9 @@ test('the account page shows where each account stands', async () => {
     assert.doesNotMatch(html, /退出登录/);
     const closedAnonymous = await fetch(closed.url + '/account');
     assert.doesNotMatch(closedAnonymous.headers.get('content-security-policy')!, /script-src/);
-    assert.match(await closedAnonymous.text(), /<a href="\/account\/login\?signup=1">注册<\/a> · <a href="\/account\/login">登录<\/a>/);
+    const closedHtml = await closedAnonymous.text();
+    assert.match(closedHtml, /<a [^>]*href="\/account\/login"[^>]*>登录<\/a>/);
+    assert.doesNotMatch(closedHtml, /signup=1|注册/, 'closed mode hides signup UI');
 
     const erin = await open.login('erin', 'erin@example.test');
     const session = erin.response.headers.getSetCookie().find(value => value.startsWith('__Host-eigos-account='))!;
@@ -566,14 +573,10 @@ test('form posts need the portal origin and a session, and activation reports op
     const olivia = await invite.login('olivia', 'olivia@example.test');
     assert.equal((await invite.form('activate', olivia.cookie, code)).headers.get('location'), '/account');
     assert.equal((await invite.accounts.account(invite.owner('olivia')))?.status, 'active');
-    const application = new URLSearchParams({ email: 'carol@example.test', purpose: 'Compare travel options' });
-    assert.equal((await invite.form('apply', '', application)).status, 401);
-    assert.equal((await invite.form('apply', carol.cookie, application, 'https://other.example')).status, 403);
-    assert.equal((await closed.form('apply', carol.cookie, application)).headers.get('location'), '/account?status=application');
-    assert.equal((await invite.form('apply', carol.cookie, new URLSearchParams({ email: 'other@example.test', purpose: 'Try Agent' })))
-      .headers.get('location'), '/account?status=application');
-    assert.equal((await invite.form('apply', carol.cookie, application)).headers.get('location'), '/account');
-    assert.equal((await invite.form('apply', carol.cookie, application)).headers.get('location'), '/account');
+    const removedApply = await invite.form('apply', carol.cookie, new URLSearchParams({ email: 'carol@example.test', purpose: 'Removed route' }));
+    const unknownForm = await invite.form('no-such-form', carol.cookie);
+    assert.equal(removedApply.status, unknownForm.status, 'dead POST /account/apply route is removed and falls through like any unknown route');
+    assert.equal(removedApply.headers.get('location'), null);
     assert.equal((await invite.accounts.applications()).length, 1);
     const accountPage = () => fetch(invite.url + '/account', { headers: { Cookie: carol.cookie } }).then(res => res.text());
     const pending = await accountPage();
@@ -1724,4 +1727,227 @@ test('the redesigned account portal and link interstitial stay self-contained un
     assert.match(linkHtml, /prefers-reduced-motion:\s*reduce/);
     assert.doesNotMatch(linkHtml, /@import|<link\b|https:\/\/fonts\.|background-image:\s*url\(/i);
   } finally { await invite.close(); await f.close(); }
+});
+
+test('switch account link appears on verify, waitlist, suspended, and connected views and reauth preserves signup=1', async () => {
+  const f = await fixture();
+  const invite = await accountGateway(f, { signup: 'invite' }), open = await accountGateway(f, { signup: 'open' });
+  const switchPattern = /<a [^>]*href="\/account\/login\?switch=1"[^>]*>切换其他账号登录<\/a>/;
+  try {
+    // 1. Verify screen
+    const verifyHtml = await (await fetch(invite.url + '/account?status=verify')).text();
+    assert.match(verifyHtml, switchPattern, 'verify screen offers switch account');
+    const resentHtml = await (await fetch(invite.url + '/account?status=resent')).text();
+    assert.match(resentHtml, switchPattern, 'resent screen offers switch account');
+
+    // 2. Waitlist screen
+    const carol = await invite.login('carol', 'carol@example.test');
+    assert.match(await invite.page(carol.cookie), switchPattern, 'waitlist screen offers switch account');
+
+    // 3. Connected screen
+    const alice = await open.login('alice', 'alice@example.test');
+    assert.match(await open.page(alice.cookie), switchPattern, 'connected screen offers switch account');
+
+    // 4. Suspended screen
+    await open.accounts.suspend(open.owner('alice'), 'synthetic');
+    assert.match(await open.page(alice.cookie), switchPattern, 'suspended screen offers switch account');
+
+    // 5. Reauth cookie + ?signup=1 preserves screen_hint=signup alongside prompt=login
+    const afterLogout = await fetch(open.url + '/account/login?signup=1', {
+      redirect: 'manual',
+      headers: { Cookie: '__Host-eigos-account-reauth=1' },
+    });
+    assert.equal(afterLogout.status, 303);
+    const authorizeAfterLogout = new URL(afterLogout.headers.get('location')!);
+    assert.equal(authorizeAfterLogout.searchParams.get('screen_hint'), 'signup');
+    assert.equal(authorizeAfterLogout.searchParams.get('prompt'), 'login');
+
+    const switchSignup = await fetch(open.url + '/account/login?switch=1&signup=1', { redirect: 'manual' });
+    const authorizeSwitchSignup = new URL(switchSignup.headers.get('location')!);
+    assert.equal(authorizeSwitchSignup.searchParams.get('screen_hint'), 'signup');
+    assert.equal(authorizeSwitchSignup.searchParams.get('prompt'), 'login');
+  } finally { await invite.close(); await open.close(); await f.close(); }
+});
+
+test('POST /account/logout clears verify, link, subject cookies and supports gated Auth0 federated logout', async () => {
+  const f = await fixture();
+  const local = await accountGateway(f, { signup: 'open' });
+  const federated = await accountGateway(f, { signup: 'open', env: { EIGOS_AUTH0_FEDERATED_LOGOUT: 'true' } });
+  try {
+    const user1 = await local.login('logout-local', 'logout-local@example.test');
+    const out1 = await local.form('logout', user1.cookie);
+    assert.equal(out1.status, 303);
+    assert.equal(out1.headers.get('location'), '/account');
+    const cleared1 = out1.headers.getSetCookie();
+    for (const name of [
+      '__Host-eigos-account=;',
+      '__Host-eigos-account-subject=;',
+      '__Host-eigos-account-token=;',
+      '__Host-eigos-account-verify=;',
+      '__Host-eigos-account-link=;',
+      '__Host-eigos-account-login=;',
+    ]) {
+      assert.ok(cleared1.some(c => c.startsWith(name)), 'logout clears ' + name);
+    }
+    assert.ok(cleared1.some(c => c.startsWith('__Host-eigos-account-reauth=1;')));
+
+    // With EIGOS_AUTH0_FEDERATED_LOGOUT=true, /account allows form-action to Auth0 and logout redirects to /v2/logout
+    const user2 = await federated.login('logout-fed', 'logout-fed@example.test');
+    const fedPage = await fetch(federated.url + '/account', { headers: { Cookie: user2.cookie } });
+    assert.match(fedPage.headers.get('content-security-policy')!, /form-action 'self' https:\/\/identity\.example;/);
+    const out2 = await federated.form('logout', user2.cookie);
+    assert.equal(out2.status, 303);
+    const target = new URL(out2.headers.get('location')!);
+    assert.equal(target.origin + target.pathname, 'https://identity.example/v2/logout');
+    assert.equal(target.searchParams.get('client_id'), 'portal');
+    assert.equal(target.searchParams.get('returnTo'), 'https://127.0.0.1/account');
+    assert.ok(out2.headers.getSetCookie().some(c => c.startsWith('__Host-eigos-account-verify=;')));
+    assert.ok(out2.headers.getSetCookie().some(c => c.startsWith('__Host-eigos-account-link=;')));
+    assert.ok(out2.headers.getSetCookie().some(c => c.startsWith('__Host-eigos-account-subject=;')));
+    assert.ok(out2.headers.getSetCookie().some(c => c.startsWith('__Host-eigos-account-reauth=1;')));
+  } finally { await local.close(); await federated.close(); await f.close(); }
+});
+
+test('Auth0 callback error parameter logs sanitized error codes and routes linking denials to status=link', async t => {
+  const f = await fixture(), g = await accountGateway(f, { signup: 'open' });
+  const secret = g.config.EIGOS_PORTAL_SECRET!;
+  const lines = captureErrors(t);
+  const sendError = (cookie: string | undefined, query: string) =>
+    fetch(g.url + '/account/callback?' + query, {
+      redirect: 'manual',
+      headers: cookie ? { Cookie: loginCookieName + cookie } : {},
+    });
+  try {
+    const baseAttempt = { state: 'err-state-1', nonce: 'n1', verifier: 'v'.repeat(43) };
+    const linkAttempt = {
+      ...baseAttempt,
+      state: 'err-state-link',
+      link: { auth0State: 'orig', subject: 'auth0|new', primary: 'google-oauth2|old' },
+    };
+    const expectAttempt = { ...baseAttempt, state: 'err-state-expect', expect: 'google-oauth2|old' };
+
+    // Normal login error: logs allowlisted code, drops error_description PII, redirects to status=login
+    lines.length = 0;
+    const normalRes = await sendError(
+      seal(secret, 'login', baseAttempt, 300_000),
+      'error=access_denied&error_description=sensitive-user%40example.test+token-xyz&state=err-state-1',
+    );
+    assert.equal(normalRes.headers.get('location'), '/account?status=login');
+    assert.deepEqual(lines, ['EIGOS account: identity provider returned error: access_denied']);
+    assert.doesNotMatch(lines.join('\n'), /sensitive-user|token-xyz/);
+
+    // Unknown error code: sanitized to unknown_oauth_error
+    lines.length = 0;
+    const unknownRes = await sendError(
+      seal(secret, 'login', baseAttempt, 300_000),
+      'error=leak%40example.test&state=err-state-1',
+    );
+    assert.equal(unknownRes.headers.get('location'), '/account?status=login');
+    assert.deepEqual(lines, ['EIGOS account: identity provider returned error: unknown_oauth_error']);
+    assert.doesNotMatch(lines.join('\n'), /leak/);
+
+    // Unauthenticated / mismatched state: does not log or route to status=link
+    lines.length = 0;
+    const forged = await sendError(seal(secret, 'login', linkAttempt, 300_000), 'error=access_denied&state=wrong-state');
+    assert.equal(forged.headers.get('location'), '/account?status=login');
+    assert.deepEqual(lines, []);
+
+    // Link verification or resumed merge denial routes to status=link
+    for (const [label, attempt] of [['attempt.link', linkAttempt], ['attempt.expect', expectAttempt]] as const) {
+      lines.length = 0;
+      const res = await sendError(
+        seal(secret, 'login', attempt, 300_000),
+        `error=access_denied&error_description=Action+denied+for+amy%40example.test&state=${attempt.state}`,
+      );
+      assert.equal(res.headers.get('location'), '/account?status=link', label);
+      assert.deepEqual(lines, ['EIGOS account: identity provider returned error: access_denied'], label);
+      assert.doesNotMatch(lines.join('\n'), /amy@example\.test/, label);
+    }
+  } finally { await g.close(); await f.close(); }
+});
+
+test('POST /account/revoke revokes Auth0 grants via sealed subject cookie or session.subject and checks DB return values on approve/revoke', async t => {
+  const revokedSubjects: string[] = [];
+  let shouldFailGrant = false;
+  const management: Auth0Management = {
+    async resendVerification() {},
+    async revokeUserGrants(subject) {
+      revokedSubjects.push(subject);
+      if (shouldFailGrant) throw new Error('Auth0 grant revocation request failed with status 502');
+    },
+  };
+  const f = await fixture();
+  const open = await accountGateway(f, { signup: 'open', management });
+  const invite = await accountGateway(f, { signup: 'invite', management });
+  const lines = captureErrors(t);
+  try {
+    // 1. Waitlisted user (no account) -> approve/revoke do NOT redirect to ?status=approved or ?status=revoked
+    const waiting = await invite.login('wait-user', 'wait-user@example.test');
+    const waitSubjectCookie = cookieAfter(waiting.response, '__Host-eigos-account-subject=');
+    assert.ok(waitSubjectCookie, 'callback seals subject cookie bound to owner');
+    assert.equal((await invite.form('approve', waiting.cookie)).headers.get('location'), '/account');
+    assert.equal((await invite.form('revoke', `${waiting.cookie}; ${pairOf(waitSubjectCookie)}`)).headers.get('location'), '/account');
+    assert.deepEqual(revokedSubjects, [], 'no Auth0 grant revocation when no approved account exists');
+
+    // 2. Active user -> POST /account/revoke invokes management.revokeUserGrants using sealed subject cookie
+    const alice = await open.login('auth0|alice-revoke', 'alice-revoke@example.test');
+    const aliceSubjectSet = cookieAfter(alice.response, '__Host-eigos-account-subject=');
+    assert.ok(aliceSubjectSet);
+    for (const flag of [/; Max-Age=28800(;|$)/, /; Path=\/(;|$)/, /; HttpOnly/, /; Secure/, /; SameSite=Lax/]) {
+      assert.match(aliceSubjectSet, flag);
+    }
+    const aliceSubjectCookie = pairOf(aliceSubjectSet);
+    const bob = await open.login('auth0|bob-revoke', 'bob-revoke@example.test');
+
+    // Foreign subject cookie bound to Alice must NOT revoke Alice's grants when sent with Bob's session
+    const bobRevokeWithAliceCookie = await open.form('revoke', `${bob.cookie}; ${aliceSubjectCookie}`);
+    assert.equal(bobRevokeWithAliceCookie.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(revokedSubjects, [], 'subject cookie owner mismatch must be ignored');
+
+    // Alice's own subject cookie revokes Alice's Auth0 grants
+    const aliceRevoke = await open.form('revoke', `${alice.cookie}; ${aliceSubjectCookie}`);
+    assert.equal(aliceRevoke.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(revokedSubjects, ['auth0|alice-revoke']);
+
+    // Failure from Auth0 grant revocation is logged cleanly without blocking EIGOS revocation
+    assert.equal((await open.form('approve', alice.cookie)).headers.get('location'), '/account?status=approved');
+    shouldFailGrant = true;
+    lines.length = 0;
+    const aliceRevokeFail = await open.form('revoke', `${alice.cookie}; ${aliceSubjectCookie}`);
+    assert.equal(aliceRevokeFail.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(lines, ['EIGOS account: Auth0 grant revocation failed: Auth0 grant revocation request failed with status 502']);
+    shouldFailGrant = false;
+
+    // 3. Suspended account -> POST /account/approve returns false and must NOT redirect to ?status=approved
+    await open.accounts.suspend(open.owner('auth0|alice-revoke'), 'synthetic');
+    assert.equal((await open.form('approve', alice.cookie)).headers.get('location'), '/account');
+
+    // 4. When session.subject is populated (upgraded Foundry), it takes precedence over the sealed cookie
+    const config = readConfig(portalEnv), app = express();
+    const subjectCalls: string[] = [];
+    const customAccounts = new Accounts(f.db, 'open');
+    const carolOwner = open.owner('auth0|carol-session-subject');
+    await customAccounts.provision(carolOwner, emailDigest('carol-ss@example.test'));
+    await customAccounts.approve(carolOwner);
+    const carolSessionToken = await customAccounts.startSession(carolOwner, 'carol-ss@example.test', '');
+    const origSession = customAccounts.session.bind(customAccounts);
+    customAccounts.session = async tok => {
+      const s = await origSession(tok);
+      return s ? Object.assign(s, { subject: 'auth0|carol-from-db-session' }) : undefined;
+    };
+    mountAccountPortal(app, config, customAccounts, undefined, {
+      async resendVerification() {},
+      async revokeUserGrants(subject) { subjectCalls.push(subject); },
+    });
+    const base = await listen(t, app);
+    const staleCookie = '__Host-eigos-account-subject=' + seal(config.EIGOS_PORTAL_SECRET!, 'subject',
+      { owner: carolOwner, subject: 'auth0|carol-from-cookie' }, 60_000);
+    const res = await fetch(base + '/account/revoke', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { Origin: config.PUBLIC_URL, Cookie: `__Host-eigos-account=${carolSessionToken}; ${staleCookie}` },
+    });
+    assert.equal(res.headers.get('location'), '/account?status=revoked');
+    assert.deepEqual(subjectCalls, ['auth0|carol-from-db-session'], 'session.subject takes precedence over cookie fallback');
+  } finally { await open.close(); await invite.close(); await f.close(); }
 });

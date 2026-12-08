@@ -589,7 +589,14 @@ const interstitialStyles = `
     letter-spacing: -0.025em;
   }
   .interstitial-card > p,
-  .interstitial-card > form { margin-top: 1rem; }
+  .interstitial-card > form,
+  .interstitial-card > .actions { margin-top: 1rem; }
+  .interstitial-card .actions {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem 1rem;
+    flex-wrap: wrap;
+  }
   .interstitial-card > p { color: var(--ink-secondary); }
   .interstitial-card [role="status"] {
     padding: 0.78rem 0.95rem;

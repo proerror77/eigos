@@ -31,7 +31,7 @@ import { configuredTravelNotifications } from './pa/travel-notifications.js';
 import { configuredAmap, configuredAmapRide } from './amap/client.js';
 import { amapRideFunctions } from './amap/ride.js';
 import { withDidiPAReads } from './didi/pa-read.js';
-import { DidiAccountCredentials } from './didi/account-credentials.js';
+import { configuredDidiAccountCredentials } from './didi/account-credentials.js';
 import { amapFunctions } from './amap/functions.js';
 import { amapObservationFunctions } from './amap/observations.js';
 import { configuredWeather } from './weather/functions.js';
@@ -100,14 +100,16 @@ const registerServices: RegisterServices = (register, db, metadata, actions) => 
       withdrawPublicPlaceSchema, true, (access, input) => publicPlaces.withdraw(access, input));
 };
 
-export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: string; EIGOS_PARTNER_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string }, extensions: RuntimeExtensions,
+export function configuredCapabilities(db: Database, config: ConnectionConfig & { EIGOS_AMAP_RIDE_CONNECTION_FILE?: string; EIGOS_PARTNER_RIDE_CONNECTION_FILE?: string; EIGOS_QWEATHER_CONNECTION_FILE?: string; EIGOS_ACCOUNT_CREDENTIALS_SECRET?: string; EIGOS_PORTAL_SECRET?: string }, extensions: RuntimeExtensions,
   source = configuredSource(config.EIGOS_DIDI_CONNECTION_FILE, config.EIGOS_DIDI_WATCH_SANDBOX_CONNECTION_FILE),
   { marketplaceFetch, ...fetchers }: ProviderFetch = {}) {
   const eligible = (owner: string) => hasBetaReadAccess(db, owner);
   const trialUntil = config.EIGOS_BETA_FLYAI_TRIAL_UNTIL;
-  const credentialSecret = process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? process.env.EIGOS_PORTAL_SECRET;
-  const accountCredentials = credentialSecret && credentialSecret.length >= 32
-    ? new DidiAccountCredentials(db, credentialSecret)
+  const accountCredentials = config.EIGOS_DIDI_PA_READS_ENABLED === 'true'
+    ? configuredDidiAccountCredentials(db, {
+        credentialsSecret: config.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET,
+        portalSecret: config.EIGOS_PORTAL_SECRET ?? process.env.EIGOS_PORTAL_SECRET,
+      })
     : undefined;
   const accountPortalUrl = config.PUBLIC_URL ? new URL('/account', config.PUBLIC_URL).href : undefined;
   const didi = config.EIGOS_DIDI_PA_READS_ENABLED === 'true'

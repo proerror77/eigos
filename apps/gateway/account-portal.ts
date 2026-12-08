@@ -41,6 +41,7 @@ const linkClaims = z.object({ sub: linkText, primary: linkText, connection: link
 const linkQuery = z.object({ session_token: z.string().min(1).max(4096), state: z.string().min(1).max(2000) });
 const linkSchema = z.strictObject({ auth0State: z.string().min(1).max(2000), subject: linkText, primary: linkText, connection: linkText });
 const verifySchema = z.strictObject({ subject: z.string().min(1) });
+const subjectSchema = z.strictObject({ owner: z.string().min(1), subject: z.string().min(1) });
 const tokenSchema = z.strictObject({ owner: z.string().min(1), token: z.string().min(1) });
 const ttl = 300_000;
 const verifyTtl = 600_000;
@@ -49,6 +50,7 @@ const reauthTtl = 3_600_000;
 const resumeSeconds = 300;
 const sessionAge = 8 * 60 * 60 * 1000;
 const sessionCookie = '__Host-eigos-account';
+const subjectCookie = '__Host-eigos-account-subject';
 const loginCookie = '__Host-eigos-account-login';
 const linkCookie = '__Host-eigos-account-link';
 const verifyCookie = '__Host-eigos-account-verify';
@@ -57,13 +59,31 @@ const reauthCookie = '__Host-eigos-account-reauth';
 const sessionShape = /^[A-Za-z0-9_-]{43}$/, sealedShape = /^[A-Za-z0-9_-]{1,4096}$/, reauthShape = /^1$/;
 const cookieOptions = { httpOnly: true, secure: true, sameSite: 'lax' as const, path: '/' };
 const portalPolicy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const knownOAuthErrors = new Set([
+  'access_denied',
+  'invalid_request',
+  'unauthorized_client',
+  'unsupported_response_type',
+  'invalid_scope',
+  'server_error',
+  'temporarily_unavailable',
+  'interaction_required',
+  'login_required',
+  'account_selection_required',
+  'consent_required',
+  'invalid_request_uri',
+  'invalid_request_object',
+  'request_not_supported',
+  'request_uri_not_supported',
+  'registration_not_supported',
+  'unauthorized',
+]);
 const statuses = {
   login: '登录没有完成，请重新登录。',
   verify: '请先打开 Auth0 发到你邮箱的验证邮件，验证后再重新登录。',
   tenant: '登录服务的配置不完整，缺少租户信息，请联系 EIGOS 支持。',
   closed: '目前暂停注册新账号。',
   invite: '邀请码无效、已过期，或与你的账号不匹配。',
-  application: '请填写已验证的登录邮箱和申请用途。',
   origin: '请回到账号页重新提交。',
   link: '合并没有完成，请用原来的方式重新登录。',
   resent: '验证邮件已重新发送，请查收后重新登录。',
@@ -298,14 +318,16 @@ export function auth0AccountLogin(config: Config, exchange: typeof fetch = fetch
   const redirectUri = config.PUBLIC_URL + '/account/callback';
   return {
     /** `signup` opens Auth0's sign-up screen. `linking` asks for a fresh login, never a sign-up, and `connection` pins the login method. */
-    start(attempt: LoginAttempt, options: { signup: boolean; connection?: string; linking?: boolean; reauth?: boolean }) {
+    start(attempt: LoginAttempt, options: { signup: boolean; connection?: string; linking?: boolean; reauth?: boolean; switch?: boolean }) {
+      const forceLogin = Boolean(options.linking || options.reauth || options.switch || options.signup);
       const url = new URL('authorize', issuer);
       url.search = new URLSearchParams({
         client_id: clientId, response_type: 'code', redirect_uri: redirectUri, scope: 'openid email',
         state: attempt.state, nonce: attempt.nonce, code_challenge_method: 'S256',
         code_challenge: createHash('sha256').update(attempt.verifier).digest('base64url'),
         ...(options.connection ? { connection: options.connection } : {}),
-        ...(options.linking || options.reauth ? { prompt: 'login' } : options.signup ? { screen_hint: 'signup', prompt: 'login' } : {}),
+        ...(options.signup && !options.linking ? { screen_hint: 'signup' } : {}),
+        ...(forceLogin ? { prompt: 'login' } : {}),
       }).toString();
       return url;
     },
@@ -332,9 +354,10 @@ export function auth0AccountLogin(config: Config, exchange: typeof fetch = fetch
   };
 }
 
-export function mountAccountPortal(app: express.Express, config: Config, accounts: Accounts, login = auth0AccountLogin(config),
+export function mountAccountPortal(app: express.Express, config: Config & { EIGOS_AUTH0_FEDERATED_LOGOUT?: string }, accounts: Accounts, login = auth0AccountLogin(config),
   management?: Auth0Management, didiCredentials?: Pick<DidiAccountCredentials, 'status' | 'save' | 'remove'>) {
   const secret = config.EIGOS_PORTAL_SECRET!;
+  const federatedLogout = (config.EIGOS_AUTH0_FEDERATED_LOGOUT ?? process.env.EIGOS_AUTH0_FEDERATED_LOGOUT) === 'true';
   // The Action and this portal share this secret to sign tokens. The cookies use the portal secret, which Auth0 never sees.
   const linkKey = new TextEncoder().encode(config.EIGOS_ACCOUNT_LINK_SECRET!);
   // One counter per group and client address: every login-flow GET shares one, every POST of the session forms shares the other.
@@ -377,12 +400,13 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     const pageMode = config.EIGOS_SIGNUP === 'open' ? 'open' : 'invite';
     let content: string, explains: keyof typeof statuses | undefined, step: BetaStep | undefined;
     let heading = 'EIGOS 账号';
+    const switchLink = '<a class="button" href="/account/login?switch=1">切换其他账号登录</a>';
     if (!session) {
       if (config.EIGOS_SIGNUP === 'invite' || config.EIGOS_SIGNUP === 'open') {
         step = 1;
         if (status === 'verify' || status === 'resent') {
           heading = '验证你的邮箱';
-          content = '<p class="actions"><a class="button primary" href="/account/login">已验证，继续登录</a></p>';
+          content = `<p class="actions"><a class="button primary" href="/account/login">已验证，继续登录</a>${switchLink}</p>`;
         } else {
           heading = '接入 EIGOS Beta';
           const note = config.EIGOS_SIGNUP === 'invite'
@@ -392,7 +416,12 @@ export function mountAccountPortal(app: express.Express, config: Config, account
             <p class="actions"><a class="button primary" href="/account/login">使用 Google 或邮箱登录 / 注册 <span aria-hidden="true">↗</span></a></p>
             <p class="lead">${note}</p>`;
         }
-      } else content = '<p><a href="/account/login?signup=1">注册</a> · <a href="/account/login">登录</a></p>';
+      } else if (status === 'verify' || status === 'resent') {
+        heading = '验证你的邮箱';
+        content = `<p class="actions"><a class="button primary" href="/account/login">已验证，继续登录</a>${switchLink}</p>`;
+      } else {
+        content = '<p class="actions"><a class="button primary" href="/account/login">登录</a></p>';
+      }
     } else if (!account) {
       if (config.EIGOS_SIGNUP === 'invite') {
         const application = await accounts.applicationStatus(session);
@@ -426,11 +455,16 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     // The verify status offers a new verification email when there is a Management API client to ask for it.
     const resend = status === 'verify' && management
       ? '<form method="post" action="/account/resend-verification"><button>重新发送验证邮件</button></form>' : '';
-    const footer = session ? '<form method="post" action="/account/logout"><button>退出登录</button></form>' : '';
+    const footer = session
+      ? `<div class="actions">${switchLink}<form method="post" action="/account/logout"><button>退出登录</button></form></div>`
+      : '';
     const isVerifyScreen = !session && (status === 'verify' || status === 'resent');
     const guide = (step === 1 && !isVerifyScreen) || step === 3 ? setupGuide(config.PUBLIC_URL) : '';
-    if (guide) {
-      res.set('Content-Security-Policy', `${portalPolicy}; script-src 'sha256-${copyPromptHash}'`);
+    const basePolicy = session && federatedLogout && config.OAUTH_ISSUER
+      ? portalPolicy.replace("form-action 'self'", `form-action 'self' ${new URL(config.OAUTH_ISSUER).origin}`)
+      : portalPolicy;
+    if (guide || basePolicy !== portalPolicy) {
+      res.set('Content-Security-Policy', guide ? `${basePolicy}; script-src 'sha256-${copyPromptHash}'` : basePolicy);
     }
     // Browser form navigation must preserve Origin for the POST checks. The OIDC callback remains no-referrer.
     const body = banner + content + resend;
@@ -441,9 +475,10 @@ export function mountAccountPortal(app: express.Express, config: Config, account
   app.get('/account/login', flowLimit, (req, res) => {
     // The attempt travels in a sealed cookie, so any Gateway replica can finish the login.
     const attempt: LoginAttempt = { state: newAccountSecret(), nonce: newAccountSecret(), verifier: newAccountSecret() };
-    const reauth = req.query.switch === '1' || cookie(req, reauthCookie, reauthShape) === '1';
+    const switchAccount = req.query.switch === '1';
+    const reauth = cookie(req, reauthCookie, reauthShape) === '1';
     res.cookie(loginCookie, seal(secret, 'login', attempt, ttl), { ...cookieOptions, maxAge: ttl });
-    res.redirect(303, login.start(attempt, { signup: req.query.signup === '1', reauth }).href);
+    res.redirect(303, login.start(attempt, { signup: req.query.signup === '1', reauth, switch: switchAccount }).href);
   });
   // Auth0 pauses a login whose verified email already belongs to an older account and sends the browser here. The page keeps
   // that context in a sealed cookie and asks for a second login with the original method. The address carries a token, so the
@@ -471,6 +506,15 @@ export function mountAccountPortal(app: express.Express, config: Config, account
   app.get('/account/callback', flowLimit, async (req, res) => {
     const attempt = unseal(secret, 'login', cookie(req, loginCookie, sealedShape), attemptSchema);
     res.clearCookie(loginCookie, cookieOptions);
+    if (attempt && req.query.state === attempt.state && req.query.error !== undefined) {
+      const rawError = typeof req.query.error === 'string' ? req.query.error : '';
+      const oauthError = knownOAuthErrors.has(rawError) ? rawError : 'unknown_oauth_error';
+      console.error(`EIGOS account: identity provider returned error: ${oauthError}`);
+      const linkDenied = (attempt.link || attempt.expect !== undefined)
+        && (oauthError === 'access_denied' || oauthError === 'unauthorized');
+      redirect(res, linkDenied ? 'link' : 'login');
+      return;
+    }
     const code = z.string().min(1).max(3000).safeParse(req.query.code);
     if (!attempt || req.query.state !== attempt.state || !code.success) { redirect(res, 'login'); return; }
     let result: LoginResult;
@@ -518,6 +562,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     if (result.kind === 'unverified') {
       if (previous) await accounts.endSession(previous);
       res.clearCookie(sessionCookie, cookieOptions);
+      res.clearCookie(subjectCookie, cookieOptions);
       // The browser has no session to name this user, so a sealed cookie holds the Auth0 user for the resend on the verify page.
       res.cookie(verifyCookie, seal(secret, 'verify', { subject: result.subject }, verifyTtl), { ...cookieOptions, maxAge: verifyTtl });
       redirect(res, 'verify'); return;
@@ -531,6 +576,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
     }
     const session = await accounts.startSession(result.owner, result.email, previous);
     res.cookie(sessionCookie, session, { ...cookieOptions, maxAge: sessionAge });
+    res.cookie(subjectCookie, seal(secret, 'subject', { owner: result.owner, subject: result.subject }, sessionAge), { ...cookieOptions, maxAge: sessionAge });
     res.clearCookie(reauthCookie, cookieOptions);
     // Return to the page with the waitlist state or active account controls.
     redirect(res, opened === 'signup_closed' ? 'closed' : undefined);
@@ -549,7 +595,7 @@ export function mountAccountPortal(app: express.Express, config: Config, account
       redirect(res, 'resent');
     });
   }
-  app.post(['/account/apply', '/account/activate', '/account/agent-token', '/account/approve', '/account/revoke', '/account/didi-key', '/account/didi-key/delete', '/account/logout'], postLimit, sameOrigin, async (req, res) => {
+  app.post(['/account/activate', '/account/agent-token', '/account/approve', '/account/revoke', '/account/didi-key', '/account/didi-key/delete', '/account/logout'], postLimit, sameOrigin, async (req, res) => {
     const token = cookie(req, sessionCookie, sessionShape), session = await accounts.session(token);
     if (!session) { res.sendStatus(401); return; }
     if (req.path === '/account/didi-key' || req.path === '/account/didi-key/delete') {
@@ -567,11 +613,6 @@ export function mountAccountPortal(app: express.Express, config: Config, account
       redirect(res, 'didi_removed');
       return;
     }
-    if (req.path === '/account/apply') {
-      const application = z.object({ email: z.string().trim().max(254).pipe(z.email()), purpose: z.string().trim().min(1).max(300) }).safeParse(req.body);
-      const submitted = application.success && await accounts.apply(session, application.data.email, application.data.purpose);
-      redirect(res, submitted ? undefined : 'application'); return;
-    }
     if (req.path === '/account/activate') {
       const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/).safeParse(req.body?.code);
       const outcome = code.success ? await accounts.activate(session, code.data) : 'invalid';
@@ -586,20 +627,50 @@ export function mountAccountPortal(app: express.Express, config: Config, account
       return;
     }
     if (req.path === '/account/approve') {
-      await accounts.approve(session.owner);
-      redirect(res, 'approved');
+      const approved = await accounts.approve(session.owner);
+      redirect(res, approved ? 'approved' : undefined);
       return;
     }
     if (req.path === '/account/revoke') {
-      await accounts.revoke(session.owner);
+      const revokeOutcome: boolean | void = await accounts.revoke(session.owner);
+      const revoked = typeof revokeOutcome === 'boolean'
+        ? revokeOutcome
+        : Boolean((await accounts.account(session.owner))?.revoked_at);
       res.clearCookie(tokenCookie, cookieOptions);
-      redirect(res, 'revoked');
+      if (revoked && management?.revokeUserGrants) {
+        const sessionSubject = (session as { subject?: unknown }).subject;
+        const sealedSubject = unseal(secret, 'subject', cookie(req, subjectCookie, sealedShape), subjectSchema);
+        const subject = typeof sessionSubject === 'string' && sessionSubject.length > 0
+          ? sessionSubject
+          : sealedSubject && sealedSubject.owner === session.owner
+            ? sealedSubject.subject
+            : undefined;
+        if (subject) {
+          try { await management.revokeUserGrants(subject); } catch (error) {
+            logFailure('Auth0 grant revocation failed', error);
+          }
+        }
+      }
+      redirect(res, revoked ? 'revoked' : undefined);
       return;
     }
     await accounts.endSession(token);
     res.clearCookie(sessionCookie, cookieOptions);
+    res.clearCookie(subjectCookie, cookieOptions);
     res.clearCookie(tokenCookie, cookieOptions);
+    res.clearCookie(verifyCookie, cookieOptions);
+    res.clearCookie(linkCookie, cookieOptions);
+    res.clearCookie(loginCookie, cookieOptions);
     res.cookie(reauthCookie, '1', { ...cookieOptions, maxAge: reauthTtl });
+    if (federatedLogout && config.OAUTH_ISSUER && config.OAUTH_MEMBER_CLIENT_ID) {
+      const logoutUrl = new URL('v2/logout', config.OAUTH_ISSUER);
+      logoutUrl.search = new URLSearchParams({
+        client_id: config.OAUTH_MEMBER_CLIENT_ID,
+        returnTo: new URL('/account', config.PUBLIC_URL).href,
+      }).toString();
+      res.redirect(303, logoutUrl.href);
+      return;
+    }
     redirect(res);
   });
   // The portal used to live at /members.

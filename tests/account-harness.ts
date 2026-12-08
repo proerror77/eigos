@@ -96,6 +96,8 @@ export async function accountGateway(f: Fixture, options: { signup?: SignupMode;
   const config = {
     ...readConfig({ ...portalEnv, ...(options.signup ? { EIGOS_SIGNUP: options.signup } : {}), ...options.env }),
     ...(options.env?.EIGOS_AMAP_RIDE_CONNECTION_FILE ? { EIGOS_AMAP_RIDE_CONNECTION_FILE: options.env.EIGOS_AMAP_RIDE_CONNECTION_FILE } : {}),
+    ...(options.env?.EIGOS_ACCOUNT_CREDENTIALS_SECRET ? { EIGOS_ACCOUNT_CREDENTIALS_SECRET: options.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET } : {}),
+    ...(options.env?.EIGOS_AUTH0_FEDERATED_LOGOUT ? { EIGOS_AUTH0_FEDERATED_LOGOUT: options.env.EIGOS_AUTH0_FEDERATED_LOGOUT } : {}),
   };
   const issuer = config.OAUTH_ISSUER!, publicUrl = config.PUBLIC_URL, audience = publicUrl + '/mcp';
   const identity = options.identity ?? await fakeIdentityProvider(config), { tenant, jwks, sign, codes } = identity;

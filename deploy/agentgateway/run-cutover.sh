@@ -7,7 +7,7 @@ set -euo pipefail
 old=$1
 target=$2
 shift 3
-base=/Users/proerror/.local/share/eigos/primary
+base=${EIGOS_HANDOFF_DIR:-${HOME}/.local/share/eigos/primary}
 socket=/run/eigos-origin-handoff/control.sock
 connector=com.eigos.primary.frontend.service
 

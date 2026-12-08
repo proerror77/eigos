@@ -128,7 +128,7 @@ test('MCP and A2A complete through the origin handoff during a 33-second applica
     if (proxyBinary) {
       const path = join(directory, 'agentgateway.yaml');
       const baseline = (await readFile('deploy/agentgateway/config.yaml', 'utf8'))
-        .replace('eigos.mandonothing.com', host)
+        .replaceAll('eigos.mandonothing.com', host)
         .replace('port: 13212', `port: ${edgePort}`)
         .replace('host: 127.0.0.1:3212', `host: 127.0.0.1:${originPort}`)
         .replaceAll(/127\.0\.0\.1:1512[01]/g, '"off"');

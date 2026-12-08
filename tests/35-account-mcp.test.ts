@@ -84,9 +84,6 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     const bob = await g.login('bob', 'bob@example.test');
     assert.match(alice.cookie, /^__Host-eigos-account=.{43}$/);
     assert.equal((await fetch(g.url + '/mcp', { headers: { Cookie: alice.cookie } })).status, 401);
-    const apply = (cookie: string, email: string) => g.form('apply', cookie, new URLSearchParams({ email, purpose: 'Read flight details' }));
-    assert.equal((await apply(alice.cookie, 'alice@example.test')).status, 303);
-    assert.equal((await apply(bob.cookie, 'bob@example.test')).status, 303);
     const aliceCode = await g.accounts.invite('Alice@example.test', 24);
     assert.equal((await g.form('activate', bob.cookie, new URLSearchParams({ code: aliceCode }))).headers.get('location'), '/account?status=invite');
     assert.equal((await g.form('activate', alice.cookie, new URLSearchParams({ code: aliceCode }), 'https://other.example')).status, 403);
@@ -380,7 +377,6 @@ test('member restaurant search uses the original account source and exposes no g
     await syncAccountGrants(f.db, f.model);
     const approved = async (sub: string) => {
       const email = sub + '@example.test', session = await g.login(sub, email);
-      assert.equal((await g.form('apply', session.cookie, new URLSearchParams({ email, purpose: 'Search restaurant listings' }))).status, 303);
       const code = await g.accounts.invite(email, 24);
       assert.equal((await g.form('activate', session.cookie, new URLSearchParams({ code }))).headers.get('location'), '/account');
       assert.equal((await g.form('approve', session.cookie)).status, 303);

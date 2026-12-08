@@ -15,6 +15,7 @@ import { OntologyAgent, type AgentDriver } from '../packages/runtime/agent.js';
 import { FixtureAgent } from './agent-driver.js';
 import { Worker } from '../apps/worker/worker.js';
 import { developmentPrincipal } from '../apps/gateway/auth.js';
+import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import { DidiMcpConnector } from '../packages/capabilities/didi/connector.js';
 import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
 import type { DidiSource } from '../packages/capabilities/didi/functions.js';
@@ -95,6 +96,7 @@ export async function fixture(driver: AgentDriver = new FixtureAgent(),services?
   if (!url || new URL(url).hostname !== '127.0.0.1' || new URL(url).password !== 'synthetic-only') throw new Error('Use npm test to provision the isolated test database');
   const schema = 'eigos_test_' + randomUUID().replaceAll('-', ''), db = new Database(url, schema, undefined, undefined, undefined, agentOptions?.sandbox === true);
   await db.initialize();
+  await ensureAccountProviderCredentialsTable(db);
   const metadata = new Metadata(db), tasks = new Tasks(db, metadata), p = await provider();
   await setGrants(db, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
   const publisher = await Access.load(db, { owner: 'deployment', scopes: [] });
