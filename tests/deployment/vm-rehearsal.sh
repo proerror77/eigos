@@ -146,7 +146,9 @@ failed=$(plan "$archive" "$candidate")
 sudo touch /etc/eigos/fail-candidate-health
 must_fail controller apply "$failed"
 must_fail controller status dev
-[[ $(sudo readlink -f /opt/eigos/current) == "/opt/eigos/releases/$candidate" ]]
+# MDN-Apollo v0.9.0 mdn-rollout automatically reverts /opt/eigos/current to baseline on health-check failure.
+[[ $(sudo readlink -f /opt/eigos/current) == "/opt/eigos/releases/$baseline" ]]
+[[ -d "/opt/eigos/releases/$candidate" ]]
 sudo systemctl stop "${units[@]}"
 backup=/var/lib/vm-rehearsal-backup
 sudo cat "$backup/db.dump" | docker exec -i "$POSTGRES_CONTAINER" pg_restore -U postgres --exit-on-error --clean --if-exists --create -d postgres
