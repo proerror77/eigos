@@ -8,6 +8,7 @@ import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
 import { configuredDidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
 import type { SourceResolver } from '../../packages/capabilities/didi/functions.js';
+import { PeerA2AService } from '../../packages/capabilities/peer-a2a/index.js';
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
@@ -19,7 +20,7 @@ import { Tasks, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerS
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { mountWorkbench } from './workbench.js';
 import { mountWorkbenchLiveStream } from './workbench-live.js';
-import { mountAccountPortal, type auth0AccountLogin } from './account-portal.js';
+import { mountAccountPortal, type AccountPortalPeerA2A, type auth0AccountLogin } from './account-portal.js';
 import { auth0Management, type Auth0Management } from './auth0-management.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { createHostApp, type BusinessAdapter, type HostAppOptions } from './host.js';
@@ -107,7 +108,25 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
             remove: (owner: string) => db.withOwner(owner, () => rawDidiCredentials.remove(owner)),
           }
         : undefined;
-      return mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config), didiCredentials);
+      const rawPeerA2A = new PeerA2AService(db, {
+        publicUrl: config.PUBLIC_URL,
+        allowLoopbackHttp: db.sandboxEnabled,
+      });
+      const peerA2A: AccountPortalPeerA2A = {
+        getPeerProfile: (owner) => db.withOwner(owner, () => rawPeerA2A.getPeerProfile(owner)),
+        upsertPeerProfile: (owner, input) => db.withOwner(owner, () => rawPeerA2A.upsertPeerProfile(owner, input)),
+        createPeerInvite: (owner, input) => db.withOwner(owner, () => rawPeerA2A.createPeerInvite(owner, input)),
+        acceptPeerInvite: (owner, input) => db.withOwner(owner, () => rawPeerA2A.acceptPeerInvite(owner, input)),
+        requestPeerConnection: (owner, input) => db.withOwner(owner, () => rawPeerA2A.requestPeerConnection(owner, input)),
+        respondPeerConnection: (owner, input) => db.withOwner(owner, () => rawPeerA2A.respondPeerConnection(owner, input)),
+        listPeerConnections: (owner) => db.withOwner(owner, () => rawPeerA2A.listPeerConnections(owner)),
+        listPendingCoordinations: (owner) => db.withOwner(owner, () => rawPeerA2A.listPendingCoordinations(owner)),
+        getCoordinationSession: (owner, sessionId) => db.withOwner(owner, () => rawPeerA2A.getCoordinationSession(owner, sessionId)),
+        readGuestCoordinationByToken: (token) => rawPeerA2A.readGuestCoordinationByToken(token),
+        submitGuestCoordinationResponse: (token, input) => rawPeerA2A.submitGuestCoordinationResponse(token, input),
+        confirmGuestCoordinationProposal: (token, input) => rawPeerA2A.confirmGuestCoordinationProposal(token, input),
+      };
+      return mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config), didiCredentials, peerA2A);
     },
     mountWorkbench: app => mountWorkbench(app, config, verify),
     submitDescription: 'Submit a natural-language goal. To batch rapid messages, pass the same conversationId from your chat host and a distinct, stable requestId per message. Set learnHotelWorkflow when asked to learn and save a hotel itinerary, or replayHotelWorkflow with a saved ID and new date when asked to reuse one. Forward the goal without proposing tool steps. PA information requests resume on the original task.',

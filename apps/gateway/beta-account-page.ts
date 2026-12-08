@@ -1,4 +1,4 @@
-const sharedTokens = `
+export const sharedTokens = `
   :root {
     color-scheme: light;
     --ground: #f6f6f3;
@@ -166,7 +166,7 @@ const sharedTokens = `
     background: var(--emerald-soft);
     color: var(--emerald);
   }
-  input, textarea {
+  input, textarea, select {
     width: 100%;
     min-width: 0;
     padding: 0.625rem 0.75rem;
@@ -178,7 +178,7 @@ const sharedTokens = `
     font: inherit;
     transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
   }
-  input:focus, textarea:focus { border-color: var(--cobalt); }
+  input:focus, textarea:focus, select:focus { border-color: var(--cobalt); }
   textarea { resize: vertical; }
   @media (max-width: 44rem) {
     .brand-divider, .brand-tagline { display: none; }
@@ -542,6 +542,92 @@ const styles = `
   }
   .prompt .actions { margin-top: 0.8rem; }
   .copy-status { color: var(--emerald); font-size: 0.84rem; font-weight: 600; }
+  .peer-section { margin-top: clamp(2rem, 4.5vw, 3rem); }
+  .peer-section .guide-grid { align-items: start; }
+  .peer-flash {
+    margin-top: 1.15rem;
+    padding: 1.25rem;
+    border: 1px solid var(--cobalt-line);
+    border-radius: var(--radius-lg);
+    background: var(--cobalt-soft);
+    color: var(--ink);
+  }
+  .peer-flash h3 { font-size: 1rem; font-weight: 680; color: var(--cobalt-ink); }
+  .peer-flash > p { margin-top: 0.35rem; color: var(--ink-secondary); font-size: 0.89rem; }
+  .peer-flash .token-field label { color: var(--ink); }
+  .peer-flash .token-field :is(input, textarea) { background: var(--surface); color: var(--ink); }
+  .peer-form { display: grid; gap: 0.85rem; margin-top: 0.9rem; }
+  .peer-form label { display: block; font-weight: 620; font-size: 0.875rem; color: var(--ink); }
+  .peer-form :is(input, textarea, select) { margin-top: 0.35rem; }
+  .peer-form .peer-hint { display: block; margin-top: 0.3rem; font-weight: 450; font-size: 0.8125rem; color: var(--ink-muted); line-height: 1.5; }
+  .peer-form button { justify-self: start; }
+  .peer-divider { margin-top: 1.25rem; padding-top: 1.15rem; border-top: 1px solid var(--line); }
+  .peer-subhead { font-size: 0.9rem; font-weight: 660; color: var(--ink); margin-top: 1rem; }
+  .peer-list { list-style: none; padding: 0; margin: 0.65rem 0 0; display: grid; gap: 0.65rem; }
+  .peer-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem 1rem;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--ground);
+  }
+  .peer-item-main { min-width: 0; display: grid; gap: 0.15rem; }
+  .peer-item-title { font-weight: 640; font-size: 0.91rem; color: var(--ink); overflow-wrap: anywhere; }
+  .peer-item-meta { font-size: 0.8125rem; color: var(--ink-muted); overflow-wrap: anywhere; }
+  .peer-inline-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+  .peer-inline-actions form { margin: 0; }
+  .peer-inline-actions button, .peer-inline-actions .button {
+    min-height: 2.1rem;
+    padding: 0.3rem 0.72rem;
+    font-size: 0.8125rem;
+  }
+  .peer-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    font-size: 0.75rem;
+    font-weight: 620;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .peer-badge[data-tone="emerald"] {
+    border-color: #a9dec1;
+    background: var(--emerald-soft);
+    color: var(--emerald);
+  }
+  .peer-badge[data-tone="cobalt"] {
+    border-color: var(--cobalt-line);
+    background: var(--cobalt-soft);
+    color: var(--cobalt-ink);
+  }
+  .peer-coord-card { margin-top: 1rem; }
+  .peer-coord-grid { display: grid; gap: 0.85rem; margin-top: 0.85rem; }
+  .peer-coord-item {
+    padding: 1rem 1.1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--ground);
+    display: grid;
+    gap: 0.55rem;
+  }
+  .peer-coord-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.85rem;
+  }
+  .peer-coord-header h4 { margin: 0; font-size: 0.96rem; font-weight: 680; color: var(--ink); }
+  .peer-coord-meta { font-size: 0.84rem; color: var(--ink-secondary); line-height: 1.55; }
+  .peer-empty { margin-top: 0.55rem; color: var(--ink-muted); font-size: 0.875rem; }
   .portal-footer {
     margin-top: 2.25rem;
     padding-top: 1.25rem;
@@ -631,7 +717,7 @@ const interstitialStyles = `
 `;
 
 // Minimalist continuous double-loop mark (S / 8 / infinity curve) per docs/brand-brief.md.
-const brandMarkSvg = `<svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+export const brandMarkSvg = `<svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
   <rect x="1" y="1" width="22" height="22" rx="5" fill="#111214"/>
   <path d="M15.4 7.8C15.4 6.1 13.9 5 12 5C10.1 5 8.7 6.1 8.7 7.6C8.7 9.4 10.6 10.2 12.1 11.1C13.8 12.1 15.5 13 15.5 15.1C15.5 17.2 13.9 18.6 11.9 18.6C9.9 18.6 8.4 17.3 8.4 15.6C8.4 13.8 10 12.9 11.9 11.9C13.7 10.9 15.4 9.7 15.4 7.8Z" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>`;
