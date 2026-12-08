@@ -7,7 +7,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 export function createViewer(container, onPick) {
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#f3f5f4');
+  scene.background = new THREE.Color('#f4f4f1');
   const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100000);
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -15,10 +15,13 @@ export function createViewer(container, onPick) {
   container.append(renderer.domElement);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x7b877f, 2));
-  const light = new THREE.DirectionalLight(0xffffff, 2.4);
-  light.position.set(4, 8, 5);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x9aa4b2, 1.8));
+  const light = new THREE.DirectionalLight(0xffffff, 2.0);
+  light.position.set(6, 10, 7);
   scene.add(light);
+  const fillLight = new THREE.DirectionalLight(0xeef4ff, 1.15);
+  fillLight.position.set(-7, 5, -5);
+  scene.add(fillLight);
   const manager = new THREE.LoadingManager();
   manager.setURLModifier((url) => {
     if (url.startsWith('data:') || url.startsWith('blob:')) return url;
@@ -35,6 +38,11 @@ export function createViewer(container, onPick) {
     points = [];
   const markers = new THREE.Group();
   scene.add(markers);
+  let groundGrid = new THREE.GridHelper(16, 16, 0xc7c9c2, 0xe1e3dc);
+  scene.add(groundGrid);
+  camera.position.set(8, 6, 9);
+  controls.target.set(0, 0, 0);
+  controls.update();
   const resize = () => {
     const width = container.clientWidth || 600,
       height = container.clientHeight || 500;
@@ -107,8 +115,9 @@ export function createViewer(container, onPick) {
       if(child.isMesh){
         for(const old of Array.isArray(child.material)?child.material:[child.material]){if(old){for(const value of Object.values(old))if(value?.isTexture)value.dispose();old.dispose();}}
         child.material = new THREE.MeshStandardMaterial({
-          color: 0xc5d4cc,
-          roughness: 0.7,
+          color: 0xd0dbe8,
+          roughness: 0.52,
+          metalness: 0.08,
           side: THREE.DoubleSide,
         });
       }
@@ -120,6 +129,15 @@ export function createViewer(container, onPick) {
     }
     model = next;
     scene.add(model);
+    if (groundGrid) {
+      scene.remove(groundGrid);
+      groundGrid.geometry?.dispose();
+      groundGrid.material?.dispose();
+    }
+    const center = box.getCenter(new THREE.Vector3());
+    groundGrid = new THREE.GridHelper(Math.max(size * 2.2, 2), 16, 0xbec2ba, 0xe0e2dc);
+    groundGrid.position.set(center.x, box.min.y - size * 0.004, center.z);
+    scene.add(groundGrid);
     disposeObject(markers);markers.clear();
     points = [];
     reset();
@@ -142,7 +160,7 @@ export function createViewer(container, onPick) {
     points.push(hit.point.toArray());
     const marker = new THREE.Mesh(
       new THREE.SphereGeometry(size / 150, 12, 8),
-      new THREE.MeshBasicMaterial({ color: 0x173c2d }),
+      new THREE.MeshBasicMaterial({ color: 0x1b5cff }),
     );
     marker.position.copy(hit.point);
     markers.add(marker);
@@ -183,6 +201,10 @@ export function createViewer(container, onPick) {
       observer.disconnect();
       controls.dispose();
       if (model) disposeObject(model);
+      if (groundGrid) {
+        groundGrid.geometry?.dispose();
+        groundGrid.material?.dispose();
+      }
       disposeObject(markers);
       renderer.dispose();
       renderer.domElement.remove();
