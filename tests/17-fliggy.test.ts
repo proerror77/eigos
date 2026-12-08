@@ -53,8 +53,7 @@ test('only an active invited account without an override receives the default Fl
     await assert.rejects(resolve(owner, 'Fliggy'), /no owner connection/);
     assert.equal(await accounts.apply(session, email, 'Read-only trial'), true);
     assert.equal(await accounts.activate(session, await accounts.invite(email, 1)), 'activated');
-    await assert.rejects(resolve(owner, 'Fliggy'), /no owner connection/);
-    assert.equal(await accounts.approve(owner), true);
+    // Foundry v0.19.0 sets approved_at atomically in activate(), enabling the default FlyAI trial immediately.
     const source = await resolve(owner, 'Fliggy');
     for (const input of [flight, hotel]) {
       const result = await source.read(input, AbortSignal.timeout(2000));

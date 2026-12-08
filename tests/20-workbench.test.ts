@@ -9,7 +9,8 @@ import {Scenarios} from '../packages/runtime/scenarios.js';
 import {setGrants,businessGrants,Access} from '../packages/runtime/access.js';
 import {OntologyClient} from '../packages/sdk/client.js';
 import { readFile } from 'node:fs/promises';
-import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { constants as vmConstants, runInNewContext } from 'node:vm';
 import express from 'express';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { jwtVerifier } from '../apps/gateway/auth.js';
@@ -21,13 +22,18 @@ async function workbenchScripts() {
   return (await Promise.all(assets.map(path => readFile(new URL(path, import.meta.url), 'utf8')))).join('\n');
 }
 
+const workbenchVmOptions = {
+  filename: fileURLToPath(new URL('../apps/ontology-workbench/core.js', import.meta.url)),
+  importModuleDynamically: vmConstants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+};
+
 test('workbench renders relationship conflicts, manages Scenario reviews and scopes queries', async () => {
   const buttons = new Map<string, () => Promise<void>>();
   const controls: { value: string; placeholder?: string }[] = [];
   const tables: { headers: string[]; rows: unknown[][]; click?: (index: number) => Promise<void> }[] = [];
   const requests: { path: string; input: Record<string, unknown> }[] = [];
   const rendered: string[] = [];
-  const node = () => ({ append() {}, replaceChildren() {}, close() {} });
+  const node = () => ({ isConnected: true, dataset: {}, append() {}, replaceChildren() {}, close() {}, addEventListener() {} });
   const scenarioId = 'scenario-ui-fixture';
   let decisionMemory: unknown;
   let scenarioRevision = 2;
@@ -35,6 +41,10 @@ test('workbench renders relationship conflicts, manages Scenario reviews and sco
   const processRule = { id: 'process-rule-fixture', revision: 2, name: 'Late trip', enabled: true,
     process: { type: 'EventTripStateLog', to: 'authorized', dwellSeconds: 7200 }, workflow: 'workflow-fixture' };
   const context = {
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
     document: { querySelector: (selector: string) => selector === '#ontology-name' ? { ...node(), value: 'Eigos' } : node(), querySelectorAll: () => [] },
     sessionStorage: { getItem: () => null },
     window: { addEventListener() {} },
@@ -93,9 +103,10 @@ test('workbench renders relationship conflicts, manages Scenario reviews and sco
     table = uiTable;
     surface = heading = field = empty = modal = uiNode;
     notice = () => {};
+    rawFetchJson = uiRequest;
     request = uiRequest;
     ({ state, renderScenarios, renderObjects, semanticDialog, renderRules, renderProcesses });
-  `, context);
+  `, context, workbenchVmOptions);
   workbench.state.model = {
     objectTypes: [{ apiName: 'Route', displayName: 'Route', primaryKey: 'id', titleProperty: 'name',
       properties: { id: { schema: { type: 'string' } }, name: { schema: { type: 'string' } } } }],
@@ -426,11 +437,15 @@ test('workbench pages large relationships through the authorized Link query', as
   const buttons = new Map<string, () => Promise<void>>();
   const tables: { headers: string[]; rows: unknown[][] }[] = [];
   const requests: { path: string; input: Record<string, unknown> }[] = [];
-  const node = () => ({ append() {}, replaceChildren() {}, close() {} });
+  const node = () => ({ isConnected: true, dataset: {}, append() {}, replaceChildren() {}, close() {}, addEventListener() {} });
   const activity = (index: number) => ({ ref: { type: 'ScheduledActivity', id: 'activity-' + String(index).padStart(3, '0') },
     revision: 1, properties: { name: 'Activity ' + index } });
   const page = (start: number, length: number) => Array.from({ length }, (_, index) => activity(start + index));
   const context = {
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
     document: { querySelector: (selector: string) => selector === '#ontology-name' ? { ...node(), value: 'Eigos' } : node(), querySelectorAll: () => [] },
     sessionStorage: { getItem: () => null },
     window: { addEventListener() {} },
@@ -457,9 +472,10 @@ test('workbench pages large relationships through the authorized Link query', as
     button = uiButton;
     table = uiTable;
     surface = heading = field = empty = modal = uiNode;
+    rawFetchJson = uiRequest;
     request = uiRequest;
     ({ state, showObject });
-  `, context);
+  `, context, workbenchVmOptions);
   workbench.state.ontology = 'Eigos';
   workbench.state.model = {
     objectTypes: ['ScheduleResource', 'ScheduledActivity'].map(apiName =>
@@ -498,7 +514,7 @@ test('workbench explains blocked historical drafts and creates an empty recovery
     }};
   const workbench=runInNewContext(source+`
     element=uiElement;button=uiButton;table=uiTable;surface=heading=field=empty=modal=uiNode;
-    notice=()=>{};request=uiRequest;({state,renderScenarios});`,context);
+    notice=()=>{};rawFetchJson=uiRequest;request=uiRequest;({state,renderScenarios});`,context,workbenchVmOptions);
   workbench.state.model={objectTypes:[],actionTypes:[]};
   await workbench.renderScenarios();await buttons.get('接续方案')!();
   const choices=tables.find(table=>table.headers[0]==='草稿')!;
@@ -600,6 +616,72 @@ test('workbench live stream serves studio modules and emits real-time arrivals o
   } finally {
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await f.close();
+  }
+});
+
+test('workbench /workbench/login/start enforces per-IP rate limiting and DoS protection', async () => {
+  const f = await fixture();
+  const issuerApp = express();
+  let deviceRequests = 0;
+  issuerApp.post('/oauth/device/code', (_req, res) => {
+    deviceRequests++;
+    res.json({
+      device_code: `dev-${deviceRequests}`,
+      user_code: `CODE-${deviceRequests}`,
+      verification_uri_complete: `${issuerBase}/activate?user_code=CODE-${deviceRequests}`,
+      expires_in: 600,
+      interval: 5,
+    });
+  });
+  const issuerServer = issuerApp.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => issuerServer.once('listening', resolve));
+  const issuerAddr = issuerServer.address();
+  assert(issuerAddr && typeof issuerAddr !== 'string');
+  const issuerBase = `http://127.0.0.1:${issuerAddr.port}`;
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL,
+    EIGOS_AUTH_MODE: 'jwt',
+    PUBLIC_URL: 'http://127.0.0.1:3000',
+    OAUTH_ISSUER: `${issuerBase}/`,
+    OAUTH_AUDIENCE: 'https://eigos.example',
+    OAUTH_JWKS_URL: `${issuerBase}/.well-known/jwks.json`,
+    OAUTH_WORKBENCH_CLIENT_ID: 'workbench-client',
+    EIGOS_TRUST_PROXY: '1',
+  });
+  const server = createApp(config, f.db, f.source, async () => { throw new Error('unused'); }).app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  try {
+    const statuses: number[] = [];
+    let retryAfter: string | null = null;
+    for (let i = 0; i < 11; i++) {
+      const res = await fetch(`${base}/workbench/login/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.77' },
+        body: '{}',
+      });
+      statuses.push(res.status);
+      if (res.status === 429) retryAfter = res.headers.get('retry-after');
+    }
+    assert.deepEqual(statuses.slice(0, 10), Array(10).fill(200), 'first 10 login starts succeed within per-IP window');
+    assert.equal(statuses[10], 429, '11th login start from same IP is rate limited with 429');
+    assert.ok(retryAfter && Number(retryAfter) >= 1, '429 response includes Retry-After header');
+    assert.equal(deviceRequests, 10, 'rate-limited request does not reach upstream OAuth device endpoint');
+
+    const otherIp = await fetch(`${base}/workbench/login/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.88' },
+      body: '{}',
+    });
+    assert.equal(otherIp.status, 200, 'per-IP rate limit does not block a different client IP');
+  } finally {
+    server.closeAllConnections?.();
+    issuerServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => issuerServer.close(() => resolve()));
     await f.close();
   }
 });

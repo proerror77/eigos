@@ -16,6 +16,7 @@ import {
 } from '../packages/runtime/online-migration.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import { businessDefinition } from '../packages/solutions/eigos/definition.js';
 import { eigosInstallation } from '../packages/solutions/eigos/installation.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
@@ -37,6 +38,7 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
 
   await db.query(`CREATE SCHEMA "${schema}"`);
   await db.initialize();
+  await ensureAccountProviderCredentialsTable(db);
 
   const installation = await eigosInstallation();
   const metadata = new Metadata(db, installation.model.document.id);
@@ -44,7 +46,8 @@ test('EIGOS online zero-downtime migration: live Eigos Ontology concurrent lock 
   await setGrants(db, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
   const access = await Access.load(db, { owner: 'deployment', scopes: [] });
   const v1 = await metadata.publish(businessDefinition, bindings, access);
-  await installOwnerIsolation(db);
+  const initialRls = await installOwnerIsolation(db);
+  assert.ok(initialRls.tables.includes('account_provider_credentials'));
 
   // Verify release mode auto-assessment on live Eigos businessDefinition
   const additiveDoc = structuredClone(businessDefinition);

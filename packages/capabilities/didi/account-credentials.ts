@@ -1,11 +1,20 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import type { Database, Sql } from '../../runtime/database.js';
+import { registerStrictPrivateTable } from '../../runtime/owner-isolation.js';
 import { didiTokenPattern, validateDidiCredential } from './connector.js';
 
+export const ACCOUNT_PROVIDER_CREDENTIALS_TABLE = 'account_provider_credentials';
 const provider = 'didi';
 const salt = 'eigos-account-provider-credentials-v1';
 const ivLength = 12;
 const tagLength = 16;
+
+/** Registers `account_provider_credentials` for strict `owner = current_owner` PostgreSQL RLS. */
+export function registerAccountCredentialsOwnerIsolation(): void {
+  registerStrictPrivateTable(ACCOUNT_PROVIDER_CREDENTIALS_TABLE);
+}
+
+registerAccountCredentialsOwnerIsolation();
 
 export interface DidiAccountCredentialStatus {
   configured: boolean;
@@ -83,6 +92,7 @@ export function unsealAccountDidiToken(secret: string, owner: string, sealed: st
 }
 
 export async function ensureAccountProviderCredentialsTable(db: Database, client?: Sql): Promise<void> {
+  registerAccountCredentialsOwnerIsolation();
   await db.query(`
     CREATE TABLE IF NOT EXISTS ${db.schema}.account_provider_credentials (
       owner text NOT NULL REFERENCES ${db.schema}.accounts(owner) ON DELETE CASCADE,

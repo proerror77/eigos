@@ -2005,14 +2005,32 @@ test('a productive rule scan wakes an idle workflow runner',async()=>{
   }finally{controller.abort();await dispatch;}
 });
 
-test('a failing workflow runner stops rule scans and reports its error',async()=>{
-  const controller=new AbortController(),failure=new Error('runner failed');let scans=0;
-  await assert.rejects(dispatchAutomation({
+test('a failing workflow runner isolates transient errors with backoff without crashing rule scans and recovers',async()=>{
+  const controller=new AbortController(),failure=new Error('runner failed');
+  let scans=0,attempts=0,recovered!:()=>void;
+  const done=new Promise<void>(resolve=>{recovered=resolve;});
+  const errors:string[]=[];
+  const origError=console.error;
+  console.error=(...args:unknown[])=>{errors.push(args.map(String).join(' '));};
+  const dispatch=dispatchAutomation({
     cleanup:async()=>({more:false}),
-    scans:[async()=>{scans++;await delay(1);return true;}],
-    run:async()=>{await delay(20);throw failure;},
-  },controller.signal,5),failure);
-  const stopped=scans;await delay(30);assert.equal(scans,stopped);
+    scans:[async()=>{scans++;await delay(10);return false;}],
+    run:async()=>{
+      attempts++;
+      if(attempts===1)throw failure;
+      recovered();
+      return false;
+    },
+  },controller.signal,5);
+  try{
+    await Promise.race([done,delay(2000).then(()=>{throw new Error('Runner did not recover after transient error');})]);
+    assert.ok(scans>=2,'rule scans continued during runner backoff');
+    assert.ok(errors.some(line=>line.includes('"event":"automation_run_error"')&&line.includes('"backoffMs":250')));
+  }finally{
+    console.error=origError;
+    controller.abort();
+    await dispatch;
+  }
 });
 
 test('aborting dispatch ends idle scan and run loops promptly',async()=>{

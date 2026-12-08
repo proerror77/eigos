@@ -49,6 +49,17 @@ if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
   if (args[0] === 'check' && installation.model.document.id === 'Eigos') {
     assertOntologyGovernance(installation.model.document, installation.model);
   }
+  if (args[0] === 'enable-owner-isolation' && installation.model.document.id === 'Eigos') {
+    const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL ?? process.env.DATABASE_URL;
+    if (adminUrl) {
+      const adminDb = new Database(adminUrl, process.env.EIGOS_PG_SCHEMA, undefined, undefined, false);
+      try {
+        await ensureAccountProviderCredentialsTable(adminDb);
+      } finally {
+        await adminDb.close();
+      }
+    }
+  }
   await manageInstallation(installation, args);
   if (args[0] === 'initialize' && installation.model.document.id === 'Eigos') {
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? process.env.EIGOS_ADMIN_DATABASE_URL ?? process.env.DATABASE_URL;

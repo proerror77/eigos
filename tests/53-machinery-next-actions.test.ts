@@ -158,7 +158,7 @@ test('commit windows replan only the affected journey, wake once and revisit its
     assert.equal(evaluations.mock.callCount(),0);
     await graph.edit(hotel,1,{state:'ready'});
     // Fail after schedule reevaluation. The cursor, notification and schedule must all roll back.
-    const send = t.mock.method(f.tasks,'submit',async () => { throw new Error('simulated delivery interruption'); });
+    const send = t.mock.method(f.tasks,'submitChangeWake',async () => { throw new Error('simulated delivery interruption'); });
     await f.db.query(`UPDATE ${s}.change_subscriptions SET last_scan=CASE WHEN id=$1 THEN NULL ELSE now()+interval '1 hour' END`,[first.id]);
     await assert.rejects(subscriptions.scanOne(), /simulated delivery interruption/);
     assert.deepEqual(await events(),[]);

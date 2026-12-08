@@ -9,13 +9,22 @@ import { z } from 'zod';
 import { Worker } from '../apps/worker/worker.js';
 import { createCapabilities } from '../packages/capabilities/index.js';
 import { didiMcpConsole, didiPAAuthorizeCapability, withDidiPAReads } from '../packages/capabilities/didi/pa-read.js';
-import { configuredDidiAccountCredentials, DidiAccountCredentials, ensureAccountProviderCredentialsTable, sealAccountDidiToken, unsealAccountDidiToken } from '../packages/capabilities/didi/account-credentials.js';
+import {
+  ACCOUNT_PROVIDER_CREDENTIALS_TABLE,
+  configuredDidiAccountCredentials,
+  DidiAccountCredentials,
+  ensureAccountProviderCredentialsTable,
+  sealAccountDidiToken,
+  unsealAccountDidiToken,
+} from '../packages/capabilities/didi/account-credentials.js';
 import { didiPAOrderAccountResources, didiPAAccountResources } from '../packages/ontology/didi-pa-access.js';
 import { reconcileImmediateRideAction } from '../packages/ontology/didi-immediate-ride.js';
 import { didiToolInputs } from '../packages/capabilities/didi/contracts.js';
 import { DidiPA } from '../packages/sdk/didi-pa.js';
 import { Access, businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
-import { accountActionsGroup } from '../packages/runtime/accounts.js';
+import { Accounts, accountActionsGroup, emailDigest } from '../packages/runtime/accounts.js';
+import { Database } from '../packages/runtime/database.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { OntologyAgent } from '../packages/runtime/agent.js';
 import { PARequests } from '../packages/runtime/pa.js';
 import { accountGateway } from './account-harness.js';
@@ -641,6 +650,104 @@ test('DidiAccountCredentials forbids runtime DDL fallback and decouples encrypti
     await upgradedStore.save(owner, rotatedToken);
     assert.equal((await upgradedStore.read(owner))?.token, rotatedToken);
   } finally {
+    await f.close();
+  }
+});
+
+test('account_provider_credentials enforces strict PostgreSQL owner RLS across tenants under EIGOS_ENFORCE_OWNER_RLS=true', async () => {
+  const f = await fixture();
+  const role = 'eigos_cred_rls_' + f.schema.slice(-24);
+  const secret = 'c'.repeat(48);
+  let restricted: Database | undefined;
+  let gateway: Awaited<ReturnType<typeof accountGateway>> | undefined;
+  try {
+    const installed = await installOwnerIsolation(f.db);
+    assert.ok(
+      installed.tables.includes(ACCOUNT_PROVIDER_CREDENTIALS_TABLE),
+      'installOwnerIsolation must protect account_provider_credentials via strictPrivateTables registration',
+    );
+    await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only';
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
+      GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${role}";
+      GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}"`);
+    const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+    url.username = role;
+    restricted = new Database(url.href, f.schema, f.db.runtimeId, url.href, true);
+    await assertOwnerIsolation(restricted);
+
+    const accounts = new Accounts(f.db, 'open');
+    const tenantA = 'a'.repeat(64);
+    const tenantB = 'b'.repeat(64);
+    await accounts.provision(tenantA, emailDigest('tenant-a@example.test'), undefined, { approvedAt: new Date() });
+    await accounts.provision(tenantB, emailDigest('tenant-b@example.test'), undefined, { approvedAt: new Date() });
+
+    const creds = new DidiAccountCredentials(restricted, secret);
+    const tokenA = 'didi_rls_tenant_a_token_1234567890';
+    const tokenB = 'didi_rls_tenant_b_token_0987654321';
+
+    // Without an owner context, strict RLS denies reads and writes.
+    assert.equal(await creds.read(tenantA), undefined);
+    await assert.rejects(() => creds.save(tenantA, tokenA), /row-level security/);
+
+    // Each tenant can save, read, and check status for its own row under db.withOwner().
+    await restricted.withOwner(tenantA, () => creds.save(tenantA, tokenA));
+    await restricted.withOwner(tenantB, () => creds.save(tenantB, tokenB));
+
+    assert.equal((await restricted.withOwner(tenantA, () => creds.read(tenantA)))?.token, tokenA);
+    assert.equal((await restricted.withOwner(tenantB, () => creds.read(tenantB)))?.token, tokenB);
+
+    // Tenant A cannot read, update, delete, or insert Tenant B's credential rows.
+    assert.equal(await restricted.withOwner(tenantA, () => creds.read(tenantB)), undefined);
+    assert.deepEqual(await restricted.withOwner(tenantA, () => creds.status(tenantB)), { configured: false });
+    const crossRead = await restricted.withOwner(tenantA, () =>
+      restricted!.query(`SELECT owner FROM ${restricted!.schema}.account_provider_credentials`),
+    );
+    assert.deepEqual(crossRead.rows.map(r => r.owner), [tenantA]);
+    const crossUpdate = await restricted.withOwner(tenantA, () =>
+      restricted!.query(
+        `UPDATE ${restricted!.schema}.account_provider_credentials SET key_hint = 'tampered' WHERE owner = $1`,
+        [tenantB],
+      ),
+    );
+    assert.equal(crossUpdate.rowCount, 0);
+    await restricted.withOwner(tenantA, () => creds.remove(tenantB));
+    assert.equal((await restricted.withOwner(tenantB, () => creds.read(tenantB)))?.token, tokenB, 'tenant A cannot delete tenant B row');
+    await assert.rejects(
+      () => restricted!.withOwner(tenantA, () => creds.save(tenantB, tokenA)),
+      /row-level security/,
+    );
+
+    // Portal /account/didi-key routes work end-to-end against the RLS-restricted database role.
+    gateway = await accountGateway({ ...f, db: restricted }, {
+      signup: 'open',
+      env: { EIGOS_ACCOUNT_CREDENTIALS_SECRET: secret },
+    });
+    const alice = await gateway.login('rls-portal-alice', 'rls-portal-alice@example.test');
+    const portalToken = 'didi_portal_rls_verified_token_9876';
+    const saveRes = await fetch(gateway.url + '/account/didi-key', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        Origin: gateway.config.PUBLIC_URL,
+        Cookie: alice.cookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ token: portalToken }).toString(),
+    });
+    assert.equal(saveRes.headers.get('location'), '/account?status=didi_saved');
+    const pageHtml = await gateway.page(alice.cookie);
+    assert.match(pageHtml, /••••9876/);
+    const delRes = await fetch(gateway.url + '/account/didi-key/delete', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { Origin: gateway.config.PUBLIC_URL, Cookie: alice.cookie },
+    });
+    assert.equal(delRes.headers.get('location'), '/account?status=didi_removed');
+    assert.equal(await restricted.withOwner(gateway.owner('rls-portal-alice'), () => creds.read(gateway!.owner('rls-portal-alice'))), undefined);
+  } finally {
+    await gateway?.close();
+    await restricted?.close();
+    await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`).catch(() => {});
     await f.close();
   }
 });

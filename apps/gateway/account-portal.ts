@@ -250,17 +250,18 @@ function renderConnectedContent(config: Config, account: Account, issuedToken?: 
     ? `<details><summary>重新生成接入令牌</summary>
       <p>重新生成后，当前显示的接入令牌会立即失效。</p>
       <form method="post" action="/account/agent-token"><button>重新生成接入令牌</button></form></details>`
-    : (() => {
-      const connection = account.has_agent_token
-        ? '<p>重新生成后，旧的接入令牌立即失效。</p><button>重新生成接入令牌</button>'
-        : '<button class="primary">生成永久接入令牌</button>';
-      const a2aFields = !account.revoked_at
-        ? `${copyableField('a2a-endpoint', 'A2A 地址', a2aUrl)}${copyableField('agent-card-url', 'Agent Card', agentCardUrl)}`
-        : '';
-      return `<section><h3>永久接入令牌（适用所有 MCP / A2A 客户端）</h3>
+    : account.revoked_at
+      ? `<section><h3>永久接入令牌（适用所有 MCP / A2A 客户端）</h3>
+        <p>Agent 接入已撤销。请先在下方重新启用 Agent 接入，再生成新的永久接入令牌。</p></section>`
+      : (() => {
+        const connection = account.has_agent_token
+          ? '<p>重新生成后，旧的接入令牌立即失效。</p><button>重新生成接入令牌</button>'
+          : '<button class="primary">生成永久接入令牌</button>';
+        const a2aFields = `${copyableField('a2a-endpoint', 'A2A 地址', a2aUrl)}${copyableField('agent-card-url', 'Agent Card', agentCardUrl)}`;
+        return `<section><h3>永久接入令牌（适用所有 MCP / A2A 客户端）</h3>
         <p>把接入令牌保存到自己 Agent 的客户端凭据设置。A2A 客户端请使用永久接入令牌（<code>eigos_agent_*</code>），暂不支持 MCP OAuth。</p>
         <form method="post" action="/account/agent-token">${connection}</form>${a2aFields}</section>`;
-    })();
+      })();
   const oauthBody = account.revoked_at
     ? '<p>已撤销 Agent 接入。重新启用后，需要重新生成永久令牌或在 OAuth 客户端重新连接。</p><form method="post" action="/account/approve"><button class="primary">重新启用 Agent 接入</button></form>'
     : account.approved_at ? `<p>在支持 MCP OAuth 的客户端（如 Grok）添加远程 HTTPS MCP，使用 EIGOS 账号完成登录。A2A 客户端请使用上方永久接入令牌（<code>eigos_agent_*</code>）。</p>
@@ -383,8 +384,8 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
     let account = session ? await ensureApproved(accounts, session.owner) : undefined;
     // A verified session created before operator onboarding can resume on refresh.
     if (session && !account && await accounts.isOperator(session.owner)) {
-      const opened = await accounts.provision(session.owner, session.email_hash);
-      if (typeof opened === 'object') account = await ensureApproved(accounts, session.owner, opened);
+      const opened = await accounts.provision(session.owner, session.email_hash, undefined, { approvedAt: new Date() });
+      if (typeof opened === 'object') account = opened;
     }
     const rawTokenCookie = cookie(req, tokenCookie, sealedShape);
     let issuedToken: string | undefined;
@@ -568,15 +569,13 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       redirect(res, 'verify'); return;
     }
     const emailHash = emailDigest(result.email);
-    const opened = await accounts.provision(result.owner, emailHash);
+    const opened = await accounts.provision(result.owner, emailHash, undefined, { approvedAt: new Date() });
     if (opened === 'invite_required') {
       await accounts.apply({ owner: result.owner, email_hash: emailHash }, result.email, '');
-    } else if (typeof opened === 'object') {
-      await ensureApproved(accounts, result.owner, opened);
     }
-    const session = await accounts.startSession(result.owner, result.email, previous);
+    const session = await accounts.startSession(result.owner, result.email, previous, result.subject);
     res.cookie(sessionCookie, session, { ...cookieOptions, maxAge: sessionAge });
-    res.cookie(subjectCookie, seal(secret, 'subject', { owner: result.owner, subject: result.subject }, sessionAge), { ...cookieOptions, maxAge: sessionAge });
+    res.clearCookie(subjectCookie, cookieOptions);
     res.clearCookie(reauthCookie, cookieOptions);
     // Return to the page with the waitlist state or active account controls.
     redirect(res, opened === 'signup_closed' ? 'closed' : undefined);
@@ -616,7 +615,6 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
     if (req.path === '/account/activate') {
       const code = z.string().regex(/^[A-Za-z0-9_-]{43}$/).safeParse(req.body?.code);
       const outcome = code.success ? await accounts.activate(session, code.data) : 'invalid';
-      if (outcome === 'activated') await ensureApproved(accounts, session.owner);
       redirect(res, outcome === 'activated' ? undefined : config.EIGOS_SIGNUP === 'closed' ? 'closed' : 'invite'); return;
     }
     if (req.path === '/account/agent-token') {
@@ -632,19 +630,18 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       return;
     }
     if (req.path === '/account/revoke') {
-      const revokeOutcome: boolean | void = await accounts.revoke(session.owner);
-      const revoked = typeof revokeOutcome === 'boolean'
-        ? revokeOutcome
-        : Boolean((await accounts.account(session.owner))?.revoked_at);
+      await accounts.revoke(session.owner);
+      const revoked = Boolean((await accounts.account(session.owner))?.revoked_at);
       res.clearCookie(tokenCookie, cookieOptions);
       if (revoked && management?.revokeUserGrants) {
-        const sessionSubject = (session as { subject?: unknown }).subject;
-        const sealedSubject = unseal(secret, 'subject', cookie(req, subjectCookie, sealedShape), subjectSchema);
-        const subject = typeof sessionSubject === 'string' && sessionSubject.length > 0
-          ? sessionSubject
-          : sealedSubject && sealedSubject.owner === session.owner
-            ? sealedSubject.subject
-            : undefined;
+        // Prefer durable PostgreSQL `member_sessions.subject`; fall back to the owner-bound
+        // sealed `__Host-` subject cookie only for already-active pre-upgrade browser sessions.
+        const sealedSubject = session.subject
+          ? undefined
+          : unseal(secret, 'subject', cookie(req, subjectCookie, sealedShape), subjectSchema);
+        const subject = session.subject || (sealedSubject && sealedSubject.owner === session.owner
+          ? sealedSubject.subject
+          : undefined);
         if (subject) {
           try { await management.revokeUserGrants(subject); } catch (error) {
             logFailure('Auth0 grant revocation failed', error);

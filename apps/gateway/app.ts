@@ -96,10 +96,17 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
       app.get(SHOPIFY_AGENT_PROFILE_PATH, (_req, res) => res.json(shopifyCatalogProfile()));
     },
     mountPortal: (app, members) => {
-      const didiCredentials = configuredDidiAccountCredentials(db, {
+      const rawDidiCredentials = configuredDidiAccountCredentials(db, {
         credentialsSecret: config.EIGOS_ACCOUNT_CREDENTIALS_SECRET ?? process.env.EIGOS_ACCOUNT_CREDENTIALS_SECRET,
         portalSecret: config.EIGOS_PORTAL_SECRET ?? process.env.EIGOS_PORTAL_SECRET,
       });
+      const didiCredentials = rawDidiCredentials
+        ? {
+            status: (owner: string) => db.withOwner(owner, () => rawDidiCredentials.status(owner)),
+            save: (owner: string, rawToken: string) => db.withOwner(owner, () => rawDidiCredentials.save(owner, rawToken)),
+            remove: (owner: string) => db.withOwner(owner, () => rawDidiCredentials.remove(owner)),
+          }
+        : undefined;
       return mountAccountPortal(app, config, members, accountLogin, management ?? auth0Management(config), didiCredentials);
     },
     mountWorkbench: app => mountWorkbench(app, config, verify),
