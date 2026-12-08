@@ -515,3 +515,91 @@ test('workbench explains blocked historical drafts and creates an empty recovery
   assert.equal(Object.hasOwn(created.input,'objects'),false);assert.equal(Object.hasOwn(created.input,'reviewers'),false);
   assert.equal(workbench.state.scenario,'new-proposal');
 });
+
+test('workbench live stream serves studio modules and emits real-time arrivals on task submission', async () => {
+  const f = await fixture(), token = 'workbench-live-token-'.repeat(3);
+  const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token });
+  const server = createApp(config, f.db, f.source).app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  try {
+    const htmlRes = await fetch(`${base}/workbench/`);
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers.get('content-security-policy') ?? '';
+    assert(csp.includes("default-src 'self'"), 'expected strict default-src CSP');
+    assert(!csp.includes('unsafe-eval'), 'CSP must not allow unsafe-eval');
+    const scriptDirective = csp.split(';').map(part => part.trim()).find(part => part.startsWith('script-src')) ?? '';
+    assert(!scriptDirective.includes('unsafe-inline'), 'script-src must not allow unsafe-inline');
+    const html = await htmlRes.text();
+    const versionedApp = /src="(\/workbench\/build\/[^"]+\/app\.js)"/.exec(html)?.[1];
+    assert(versionedApp, 'expected versioned workbench asset root in HTML');
+    const versionedBase = versionedApp.replace(/\/app\.js$/, '');
+
+    for (const asset of ['studio.js', 'command-center.js', 'graph-studio.js', 'schema-graph.js', 'map-studio.js', 'live-engine.js', 'icons.js', 'solution.css']) {
+      assert.equal((await fetch(`${base}/workbench/${asset}`)).status, 200);
+      assert.equal((await fetch(`${base}${versionedBase}/${asset}`)).status, 200);
+    }
+    assert.equal((await fetch(`${base}/workbench/tiles/unknown-layer/12/3429/1673`)).status, 400);
+    assert.equal((await fetch(`${base}/workbench/tiles/amap-road/25/0/0`)).status, 400);
+    assert.equal((await fetch(`${base}/workbench/tiles/amap-road/2/99/0`)).status, 400);
+    assert.equal((await fetch(`${base}/workbench/tiles/amap-road/1e1/0/0`)).status, 400);
+    assert.equal((await fetch(`${base}/workbench/tiles/amap-road/12/3429/1673`, { headers: { Origin: 'https://evil.example' } })).status, 403);
+    assert.equal((await fetch(`${base}/workbench/live-snapshot`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    assert.equal((await fetch(`${base}/workbench/live-stream`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    assert.equal((await fetch(`${base}/workbench/live-snapshot`, { method: 'POST', headers: { ...headers, Origin: 'https://evil.example' }, body: '{}' })).status, 403);
+    assert.equal((await fetch(`${base}/workbench/live-stream`, { method: 'POST', headers: { ...headers, Origin: 'https://evil.example' }, body: '{}' })).status, 403);
+    const snapRes = await fetch(`${base}/workbench/live-snapshot`, { method: 'POST', headers, body: JSON.stringify({ ontology: 'Eigos' }) });
+    assert.equal(snapRes.status, 200);
+    const snap = (await snapRes.json()) as { ontology: string; commit: string; counts: { tasks: number }; events: unknown[] };
+    assert.equal(snap.ontology, 'Eigos');
+    assert.equal(typeof snap.commit, 'string');
+    assert.equal(Array.isArray(snap.events), true);
+
+    const abort = new AbortController();
+    const streamRes = await fetch(`${base}/workbench/live-stream`, {
+      method: 'POST',
+      headers: { ...headers, Accept: 'text/event-stream' },
+      body: JSON.stringify({ ontology: 'Eigos' }),
+      signal: abort.signal,
+    });
+    assert.equal(streamRes.status, 200);
+    assert(streamRes.headers.get('content-type')?.includes('text/event-stream'));
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const readUntil = async (needle: string, timeoutMs = 6000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!buffer.includes(needle) && Date.now() < deadline) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<{ value: undefined; done: true }>((resolve) => setTimeout(() => resolve({ value: undefined, done: true }), Math.max(50, deadline - Date.now()))),
+        ]);
+        if (chunk.done || !chunk.value) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+      return buffer;
+    };
+
+    await readUntil('event: snapshot');
+    assert(buffer.includes('event: snapshot'));
+
+    const submitRes = await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ requestId: 'live-stream-task-1', message: '查询实时路况与价格' }),
+    });
+    assert.equal(submitRes.status, 200);
+
+    await readUntil('event: arrival');
+    assert(buffer.includes('event: arrival'));
+    abort.abort();
+    await reader.cancel().catch(() => {});
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await f.close();
+  }
+});

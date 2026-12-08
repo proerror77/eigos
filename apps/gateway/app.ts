@@ -18,6 +18,7 @@ import type { Database } from '../../packages/runtime/database.js';
 import { Tasks, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, submitSchema, routeInputSchema } from '../../packages/runtime/tasks.js';
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { mountWorkbench } from './workbench.js';
+import { mountWorkbenchLiveStream } from './workbench-live.js';
 import { mountAccountPortal, type auth0AccountLogin } from './account-portal.js';
 import { auth0Management, type Auth0Management } from './auth0-management.js';
 import { verifier, type VerifyToken } from './auth.js';
@@ -114,6 +115,7 @@ function buildEigosApp(config: Config, db: Database, capabilities: import('../..
         res.json(publicTask(await tasks.answerInput(principal(req), String(req.params.id), req.body))));
       app.post('/tasks/:id/place-amendment', async (req, res) =>
         res.json(publicTask(await amendPlace(tasks, metadata, principal(req), String(req.params.id), req.body))));
+      mountWorkbenchLiveStream(app, db, metadata, tasks, capabilities, principal, publicTask);
       mountBuilderMcp(app, config, db, metadata, capabilities, principal);
     },
     registerTools({ server, tasks, metadata, p, member, quoteOnly, response, publicTask, authorize, completeQuote }) {

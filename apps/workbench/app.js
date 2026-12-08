@@ -1,3 +1,13 @@
+const workbenchAssetBase = (() => {
+  try {
+    const src = typeof document !== 'undefined' && document.currentScript?.src;
+    if (src) return new URL('./', src).pathname;
+  } catch {
+    // Fall back to unversioned workbench mount when executed outside a script element (e.g. VM tests).
+  }
+  return '/workbench/';
+})();
+
 async function renderSchedule() {
   const page = await query({ type: 'SchedulePlan', limit: 100 });
   const plans = page.items,
@@ -110,19 +120,25 @@ async function renderSchedule() {
   }
   const start = Date.parse(data.plan.properties.start),
     end = Date.parse(data.plan.properties.end),
-    duration = end - start;
+    duration = Math.max(1, end - start);
   const grid = element('div', { class: 'calendar-grid' });
+  const rulerTicks = Array.from({ length: 6 }, (_, i) => {
+    const t = new Date(start + (duration * i) / 5);
+    return element('span', {}, t.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
+  });
   grid.append(
-    element('div', { class: 'calendar-label' }, new Date(start).toLocaleDateString()),
-    element(
-      'div',
-      { class: 'calendar-label' },
-      new Date(start).toLocaleTimeString() + ' — ' + new Date(end).toLocaleString(),
-    ),
+    element('div', { class: 'calendar-label' }, new Date(start).toLocaleDateString('zh-CN')),
+    element('div', { class: 'wb-cal-ruler' }, ...rulerTicks),
   );
   for (const activity of data.activities) {
     const timeline = element('div', { class: 'timeline' }),
-      block = element('button', { class: 'activity', title: '拖动以在方案中调整时间' }, titleOf(activity));
+      actStart = new Date(activity.properties.start).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+      actEnd = new Date(activity.properties.end).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+      block = element(
+        'button',
+        { class: 'activity', title: `${titleOf(activity)} (${actStart}–${actEnd}) · 拖动以在方案中调整时间` },
+        `${titleOf(activity)} · ${actStart}–${actEnd}`,
+      );
     block.style.left = Math.max(0, ((Date.parse(activity.properties.start) - start) / duration) * 100) + '%';
     block.style.width =
       Math.max(
@@ -304,19 +320,76 @@ async function renderMap() {
   );
   const type = select(
       types.map((type) => [type.apiName, type.displayName]),
-      types[0]?.apiName,
+      types.some((t) => t.apiName === 'Place') ? 'Place' : types[0]?.apiName,
     ),
     property = element('input', { value: 'coordinates', placeholder: '坐标属性' }),
-    canvas = element('canvas'),
-    panel = element('div', { class: 'diagram' }, canvas),
+    panel = element('div', { class: 'wb-map-host' }),
     listing = element('div');
+
+  const mapMod = await import(workbenchAssetBase + 'map-studio.js');
+  const mapCtrl = mapMod.createMapStudio(panel, {
+    titleOf,
+    onSelectPoint: (point) => {
+      if (window.__eigosStudio?.inspectObject) {
+        void window.__eigosStudio.inspectObject(point);
+      } else {
+        state.graphRoot = point.ref;
+        navigate('graph');
+      }
+    },
+    onOpenGraph: (point) => {
+      state.graphRoot = point.ref;
+      navigate('graph');
+    },
+  });
+
+  async function loadGeospatialRoutes(pointsList) {
+    if (type.value !== 'Place') return [];
+    try {
+      const byId = new Map(pointsList.map((p) => [p.ref.id, p]));
+      const routePage = await query({ type: 'Route', limit: 25 });
+      const arcs = [];
+      for (const route of routePage.items ?? []) {
+        const [origins, dests] = await Promise.all([
+          relatedObjects(route.ref, 'origin').catch(() => ({ items: [] })),
+          relatedObjects(route.ref, 'destination').catch(() => ({ items: [] })),
+        ]);
+        const o = origins.items?.[0];
+        const d = dests.items?.[0];
+        const oPt = o ? byId.get(o.ref.id) : null;
+        const dPt = d ? byId.get(d.ref.id) : null;
+        const oCoord = oPt
+          ? { lat: oPt.latitude, lon: oPt.longitude, crs: oPt.coordinateSystem }
+          : o?.properties?.coordinates?.lat != null
+            ? { lat: o.properties.coordinates.lat, lon: o.properties.coordinates.lng, crs: o.properties.coordinateSystem ?? 'gcj02' }
+            : null;
+        const dCoord = dPt
+          ? { lat: dPt.latitude, lon: dPt.longitude, crs: dPt.coordinateSystem }
+          : d?.properties?.coordinates?.lat != null
+            ? { lat: d.properties.coordinates.lat, lon: d.properties.coordinates.lng, crs: d.properties.coordinateSystem ?? 'gcj02' }
+            : null;
+        if (oCoord && dCoord) {
+          const km = route.properties?.distanceMeters ? `${(route.properties.distanceMeters / 1000).toFixed(1)}km` : '';
+          const mins = route.properties?.durationSeconds ? `${Math.max(1, Math.round(route.properties.durationSeconds / 60))}m` : '';
+          const label = [km, mins].filter(Boolean).join(' · ') || titleOf(route);
+          arcs.push({ id: route.ref.id, route, from: oCoord, to: dCoord, label });
+        }
+      }
+      return arcs;
+    } catch {
+      return [];
+    }
+  }
+
   const draw = async () => {
     const result = await service('map_objects', {
       query: { type: type.value, limit: 100 },
       property: property.value,
       ...(state.scenario ? { scenarioId: state.scenario } : {}),
     });
-    const points = result.items;
+    const points = result.items ?? [];
+    const routes = await loadGeospatialRoutes(points);
+    mapCtrl.setData(points, routes);
     listing.replaceChildren(
       points.length
         ? table(
@@ -327,74 +400,68 @@ async function renderMap() {
               point.longitude.toFixed(6),
               point.coordinateSystem,
             ]),
+            (index) => {
+              mapCtrl.focusPoint(points[index]);
+              void window.__eigosStudio?.inspectObject?.(points[index]);
+            },
           )
         : empty('当前页没有可读取的坐标。'),
     );
-    const width = panel.clientWidth,
-      height = 500,
-      ratio = devicePixelRatio || 1;
-    canvas.width = width * ratio;
-    canvas.height = height * ratio;
-    const context = canvas.getContext('2d');
-    context.scale(ratio, ratio);
-    if (!points.length) return;
-    const longitudes = points.map((point) => point.longitude),
-      latitudes = points.map((point) => point.latitude);
-    const minX = Math.min(...longitudes) - 0.005,
-      maxX = Math.max(...longitudes) + 0.005,
-      minY = Math.min(...latitudes) - 0.005,
-      maxY = Math.max(...latitudes) + 0.005;
-    context.fillStyle = '#f7faf8';
-    context.fillRect(0, 0, width, height);
-    context.strokeStyle = '#dbe7df';
-    context.font = '11px Inter, sans-serif';
-    for (let index = 0; index < 6; index++) {
-      const x = 35 + (index / 5) * (width - 70),
-        y = 35 + (index / 5) * (height - 70);
-      context.beginPath();
-      context.moveTo(x, 30);
-      context.lineTo(x, height - 30);
-      context.moveTo(30, y);
-      context.lineTo(width - 30, y);
-      context.stroke();
-      context.fillStyle = '#779084';
-      context.fillText((minX + (index / 5) * (maxX - minX)).toFixed(3) + '°', x - 20, height - 12);
-      context.fillText((maxY - (index / 5) * (maxY - minY)).toFixed(3) + '°', 5, y - 5);
-    }
-    const positions = points.map((point) => ({
-      point,
-      x: 35 + ((point.longitude - minX) / (maxX - minX)) * (width - 70),
-      y: 35 + ((maxY - point.latitude) / (maxY - minY)) * (height - 70),
-    }));
-    for (const point of positions) {
-      context.beginPath();
-      context.arc(point.x, point.y, 5, 0, Math.PI * 2);
-      context.fillStyle = '#315f4f';
-      context.fill();
-      context.fillStyle = '#234337';
-      context.fillText(titleOf(point.point), point.x + 8, point.y - 7);
-    }
-    canvas.onclick = (event) => {
-      const rect = canvas.getBoundingClientRect(),
-        x = event.clientX - rect.left,
-        y = event.clientY - rect.top;
-      const selected = positions.find((point) => Math.hypot(x - point.x, y - point.y) < 18);
-      if (selected) {
-        state.graphRoot = selected.point.ref;
-        navigate('graph');
-      }
-    };
     if (result.cursor)
       listing.append(element('p', { class: 'subtle' }, '当前显示前 100 个对象，请在对象探索中进一步筛选。'));
   };
+
+  window.__eigosStudio?.registerMapPulse?.(() => mapCtrl.pulse());
+  cleanup = () => mapCtrl.dispose();
+
   $('#main').replaceChildren(
-    heading('地图', '按来源坐标查看对象分布。坐标系保持原始声明，点击地点可查看关联。'),
-    element('div', { class: 'toolbar' }, type, property, button('显示地点', draw, 'primary')),
+    heading('地理空间地图', '加载高德道路/卫星与极简浅暗底图，自动对齐 GCJ-02 与 WGS84 坐标，并叠加本体关联航线与实时脉冲。'),
+    element('div', { class: 'toolbar' }, type, property, button('刷新图层', draw, 'primary')),
     surface(panel),
-    surface(listing),
+    element('div', { class: 'section' }, surface(listing)),
   );
   if (types.length) await draw();
 }
+function createSampleDigitalTwinStl() {
+  // Pure procedural ASCII STL architectural facility twin (podium + hall + tower + sensor mast)
+  const boxes = [
+    [-5.0, 0.0, -3.5, 10.0, 0.7, 7.0], // Site base platform
+    [-4.2, 0.7, -2.6, 5.4, 2.2, 5.2], // Main operations hall
+    [1.6, 0.7, -2.2, 2.8, 5.6, 3.8], // Dispatch control tower
+    [2.3, 6.3, -1.0, 1.4, 1.1, 1.4], // Roof telemetry enclosure
+    [-3.4, 2.9, -1.8, 3.8, 0.5, 3.6], // Hall mezzanine skylight
+    [-1.2, 0.7, -0.7, 2.8, 1.5, 1.4], // Skybridge connector
+  ];
+  const lines = ['solid eigos_campus_twin_synthetic'];
+  const addQuad = (a, b, c, d, n) => {
+    for (const [p1, p2, p3] of [
+      [a, b, c],
+      [a, c, d],
+    ]) {
+      lines.push(
+        `facet normal ${n[0]} ${n[1]} ${n[2]}`,
+        'outer loop',
+        `vertex ${p1[0]} ${p1[1]} ${p1[2]}`,
+        `vertex ${p2[0]} ${p2[1]} ${p2[2]}`,
+        `vertex ${p3[0]} ${p3[1]} ${p3[2]}`,
+        'endloop',
+        'endfacet',
+      );
+    }
+  };
+  for (const [x, y, z, w, h, d] of boxes) {
+    const x1 = x + w, y1 = y + h, z1 = z + d;
+    addQuad([x, y1, z], [x1, y1, z], [x1, y1, z1], [x, y1, z1], [0, 1, 0]);
+    addQuad([x, y, z1], [x1, y, z1], [x1, y, z], [x, y, z], [0, -1, 0]);
+    addQuad([x, y, z1], [x, y1, z1], [x1, y1, z1], [x1, y, z1], [0, 0, 1]);
+    addQuad([x1, y, z], [x1, y1, z], [x, y1, z], [x, y, z], [0, 0, -1]);
+    addQuad([x1, y, z1], [x1, y1, z1], [x1, y1, z], [x1, y, z], [1, 0, 0]);
+    addQuad([x, y, z], [x, y1, z], [x, y1, z1], [x, y, z1], [-1, 0, 0]);
+  }
+  lines.push('endsolid eigos_campus_twin_synthetic');
+  return new TextEncoder().encode(lines.join('\n')).buffer;
+}
+
 async function renderGeometry() {
   const models = await query({ type: 'GeometryAsset', limit: 100 });
   const picker = select(
@@ -404,20 +471,20 @@ async function renderGeometry() {
   const canvas = element('div', { class: 'geometry' }),
     information = element('div', { class: 'detail' }),
     files = element('input', { type: 'file', accept: '.glb,.gltf,.obj,.stl,.ply' });
-  let modelUnits='file units';
+  let modelUnits='m';
   const units=element('input',{value:modelUnits,placeholder:'模型坐标单位'});units.oninput=()=>modelUnits=units.value;
   const viewer = await import('./model-viewer.js');
   const scene = viewer.createViewer(canvas, (points, distance) => {
     information.replaceChildren(
-      element('h3', {}, points.length === 2 ? '测量' : '选中位置'),
+      element('h3', {}, points.length === 2 ? '空间距离测量' : '选中空间坐标'),
       element(
         'p',
         { class: 'code' },
         points.map((point) => point.map((value) => value.toFixed(4)).join(', ')).join(' → '),
       ),
-      ...(points.length === 2 ? [element('p', {}, '距离 ' + distance.toFixed(4)+' '+modelUnits)] : []),
-      button('保存标注', () => {
-        if (!state.assetId) throw new Error('请先保存模型，再保存关联标注');
+      ...(points.length === 2 ? [element('p', {}, '直线距离：' + distance.toFixed(4) + ' ' + modelUnits)] : []),
+      button('保存标注到本体', () => {
+        if (!state.assetId) throw new Error('请先点击「保存模型」注册为 GeometryAsset，再保存关联标注');
         const name = element('input', { value: points.length === 2 ? '距离测量' : '模型标注' }),
           note = element('textarea');
         modal(
@@ -459,9 +526,23 @@ async function renderGeometry() {
     loaded = { bytes, name };
     information.replaceChildren(
       element('h3', {}, name),
-      element('p', {}, '拖动旋转，滚轮缩放。开启测量后点击两个模型位置。'),
+      element('p', {}, '已加载三维数字孪生几何体。左键拖动旋转、右键平移、滚轮缩放；拖动「剖切位置」可横向切开查看内部结构，点击「测量两点」后可在模型表面拾取两点距离并写回本体。'),
     );
   };
+  const showEmptyGuide = () => {
+    information.replaceChildren(
+      element('div', { class: 'wb-geo-guide' },
+        element('h3', {}, '三维模型（数字孪生资产）用途'),
+        element('p', {}, '对应 Palantir Foundry 的 3D 资产与空间标注能力：把建筑、场馆、设备或点云文件（GLB / GLTF / OBJ / STL / PLY）注册为本体里的 GeometryAsset 对象，使空间资产也能与地点、工单和流程关联。'),
+        element('ul', { class: 'wb-geo-steps' },
+          element('li', {}, '上传本地 3D 文件，或点击「载入示例模型 (合成)」立即预览三维视图。'),
+          element('li', {}, '通过剖切滑块沿垂直轴切开结构，或开启「测量两点」量取精确空间距离。'),
+          element('li', {}, '点击「保存模型」与「保存标注」，结果会作为 GeometryAnnotation 写入本体。'),
+        ),
+      ),
+    );
+  };
+  showEmptyGuide();
   files.onchange = () => {
     if (files.files[0]) {
       state.assetId = null;
@@ -487,17 +568,24 @@ async function renderGeometry() {
     }
   };
   $('#main').replaceChildren(
-    heading('三维模型', '查看网格与点云，测量位置，并把标注保存为本体对象。'),
+    heading('三维模型 · 数字孪生', '查看与本体对象绑定的 3D 网格/点云资产（GeometryAsset），执行剖切与两点测距，并将空间标注（GeometryAnnotation）写回本体。'),
     element(
       'div',
       { class: 'toolbar' },
       picker,
       files,
       units,
+      button('载入示例模型 (合成)', async () => {
+        state.assetId = null;
+        modelUnits = 'm';
+        units.value = 'm';
+        await load(createSampleDigitalTwinStl(), 'eigos-campus-twin-synthetic.stl');
+        notice('已载入合成园区数字孪生示例模型');
+      }),
       button(
         '保存模型',
         async () => {
-          if (!loaded) throw new Error('请先选择模型文件');
+          if (!loaded) throw new Error('请先选择或载入模型文件');
           const format = loaded.name.split('.').at(-1).toLowerCase(),
             response = await fetch('/ontology/media?ontology=' + state.ontology, {
               method: 'POST',
@@ -513,7 +601,7 @@ async function renderGeometry() {
           const result = await response.json();
           if (!response.ok) throw new Error(result.error);
           state.assetId = result.id;
-          notice('模型已保存');
+          notice('模型已保存为 GeometryAsset 本体对象');
         },
         'primary',
       ),
@@ -528,14 +616,22 @@ async function renderGeometry() {
       { class: 'toolbar' },
       field(
         '剖切位置',
-        element('input', {
-          type: 'range',
-          min: '-1',
-          max: '1',
-          step: '.01',
-          value: '1',
-          oninput: (event) => scene.section(Number(event.target.value)),
-        }),
+        (() => {
+          const valLabel = element('span', { class: 'wb-range-val' }, '1.00');
+          const slider = element('input', {
+            type: 'range',
+            min: '-1',
+            max: '1',
+            step: '.01',
+            value: '1',
+            oninput: (event) => {
+              const v = Number(event.target.value);
+              valLabel.textContent = v.toFixed(2);
+              scene.section(v);
+            },
+          });
+          return element('div', { class: 'wb-range-wrap' }, slider, valLabel);
+        })(),
       ),
       button('保存剖切平面',async()=>{if(!state.assetId)throw new Error('先保存模型');await applyAction('AnnotateGeometry',{id:crypto.randomUUID(),asset:{type:'GeometryAsset',id:state.assetId},name:'剖切平面',note:'',kind:'section',points:scene.sectionState()},null);notice('剖切平面已保存');}),
       button('查看已保存标注', async () => {
@@ -822,3 +918,17 @@ startWorkbench({
   workflowLabel: workflow => workflow.kind === 'learned-hotel-itinerary' ? '酒店行程 · 每次模拟前审批' : undefined,
   isMergeAction: action => action.apiName === 'CommitSchedulePlan',
 });
+
+if (typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body && typeof window !== 'undefined' && window.location) {
+  import(workbenchAssetBase + 'studio.js')
+    .then(({ initStudio }) =>
+      initStudio({
+        state, pages, element, button, select, field, empty, surface, modal, table, notice,
+        request, service, query, titleOf, displayProperty, stringify, relatedObjects,
+        actionDialog, identityDialog, jsonSchemaForm, heading, navigate, render,
+      }),
+    )
+    .catch((err) => {
+      console.error('[EIGOS studio]', err);
+    });
+}
