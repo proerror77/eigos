@@ -28,7 +28,7 @@ import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import pg from 'pg';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
 import { FunctionHostClient } from '../packages/function-host/client.js';
-import { eigosInstallation } from '../packages/solutions/eigos/installation.js';
+import { assertEigosStartupIsolation, eigosInstallation } from '../packages/solutions/eigos/installation.js';
 import { eigosApp } from './gateway/app.js';
 import { startGateway } from './gateway/start.js';
 import { startIndexer } from './indexer/start.js';
@@ -1062,6 +1062,7 @@ try {
         await reader.end();
       }
     }
+    await assertEigosStartupIsolation(db);
     await checkInstallation(installation, metadata, installation.assemble(db));
     if (command === 'verify') {
       if (native) {

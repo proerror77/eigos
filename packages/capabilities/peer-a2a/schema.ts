@@ -395,25 +395,28 @@ export async function installPeerA2ARlsPolicies(db: Database, client?: Sql): Pro
 export async function assertPeerA2AIsolation(db: Database): Promise<void> {
   if (!db.ownerIsolation) return;
   const schemaName = db.schema.replace(/^"|"$/g, '').replaceAll('""', '"');
-  const result = await db.pool.query<{ safe: boolean }>(
-    `
-    SELECT (
-      SELECT count(*)
-      FROM pg_class rel
-      JOIN pg_namespace ns ON ns.oid = rel.relnamespace
-      WHERE ns.nspname = $1
-        AND rel.relname = ANY($2::text[])
-        AND rel.relrowsecurity
-        AND rel.relforcerowsecurity
-        AND EXISTS (
-          SELECT 1 FROM pg_policy p
-          WHERE p.polrelid = rel.oid AND NOT p.polpermissive
-        )
-    ) = $3::int AS safe
-    `,
-    [schemaName, [...PEER_A2A_TABLES], PEER_A2A_TABLES.length],
-  );
-  if (!result.rows[0]?.safe) {
-    throw new Error('Peer A2A coordination tables require ENABLE + FORCE ROW LEVEL SECURITY and restrictive policies');
+  for (const pool of [db.pool, db.queryPool]) {
+    if (!pool) continue;
+    const result = await pool.query<{ safe: boolean }>(
+      `
+      SELECT (
+        SELECT count(*)
+        FROM pg_class rel
+        JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+        WHERE ns.nspname = $1
+          AND rel.relname = ANY($2::text[])
+          AND rel.relrowsecurity
+          AND rel.relforcerowsecurity
+          AND EXISTS (
+            SELECT 1 FROM pg_policy p
+            WHERE p.polrelid = rel.oid AND NOT p.polpermissive
+          )
+      ) = $3::int AS safe
+      `,
+      [schemaName, [...PEER_A2A_TABLES], PEER_A2A_TABLES.length],
+    );
+    if (!result.rows[0]?.safe) {
+      throw new Error('Peer A2A coordination tables require ENABLE + FORCE ROW LEVEL SECURITY and restrictive policies');
+    }
   }
 }

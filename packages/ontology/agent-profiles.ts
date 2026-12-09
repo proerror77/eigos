@@ -63,7 +63,7 @@ export const businessAgentProfiles: AgentProfile[] = [
   {
     apiName: 'RideQuote',
     terms: ['打车', '滴滴', '估价', '车费', '车价', '询价', '出租车', 'didi', 'taxi', 'ride quote', 'fare only', 'fare estimate', '打车链接', '滴滴跳转', '滴滴小程序', 'ride link',
-      '叫车', '叫个车', '叫辆车', '打个车', '打辆车', '网约车', '专车', '快车', '用车'],
+      '叫个车', '打个车', '叫车估价', '叫车多少钱', '叫车费用', '网约车', '专车', '快车', '用车'],
     objects: ['RideRequest', 'Route', 'Place', 'RideEstimate', personalPlaceType],
     interfaces: ['RideInquiry', 'RideInquiryWithPlaceClues', 'RideEstimatable'],
     actions: ['EstimateRide', 'EstimateRideWithPlaceClues', estimateWithEndpoints],
@@ -92,7 +92,7 @@ export const businessAgentProfiles: AgentProfile[] = [
   },
   {
     apiName: 'DidiImmediateBooking',
-    terms: ['叫车', '叫个车', '叫一辆车', '叫辆车', '打个车', '打一辆车', '打辆车', '现在打车', '现在下单', 'book a ride', 'call a taxi'],
+    terms: ['帮我叫车', '立即叫车', '马上叫车', '现在叫车', '下单叫车', '叫一辆车', '叫辆车', '打一辆车', '打辆车', '现在打车', '现在下单', 'book a ride', 'call a taxi'],
     objects: [immediateRideType, 'DidiRideOrder', 'Route', personalPlaceType],
     interfaces: [immediateRideInterface],
     actions: [bookImmediateRideAction, bookWithEndpoints],

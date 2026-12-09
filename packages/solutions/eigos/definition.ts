@@ -211,7 +211,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '64',
+    version: '65',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -1559,6 +1559,227 @@ for (const iface of businessDefinition.interfaceTypes) {
         ? 'decision'
         : 'provider_neutral';
   iface.typeClasses = mergeTypeClasses(iface.typeClasses, [{ kind: 'contract', name: contractName }]);
+}
+
+export type ActionEffectClass =
+  | 'payment'
+  | 'cancellation'
+  | 'external_mutation'
+  | 'external_read'
+  | 'irreversible_commit'
+  | 'internal_destructive'
+  | 'internal_state';
+
+const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
+  payment: [
+    'PayTaobaoInstantDeliveryOrder',
+    'ConfirmFliggyHotelPayment',
+    'PayFliggyFlightBooking',
+    'PaySyntheticPartnerRide',
+  ],
+  cancellation: [
+    'CancelFliggyHotelBooking',
+    'CloseFliggyFlightBooking',
+    'CancelDiningTestReservation',
+    'CancelTableCheckReservation',
+    'CancelMerchantAgentBooking',
+    'CancelDidiRideOrder',
+    'CancelSyntheticPartnerRide',
+  ],
+  external_mutation: [
+    'ExecuteEventTrip',
+    'ExecuteHotelDependentTrip',
+    'ExecuteEventRegistration',
+    'CreateStripeSandboxOrder',
+    'SubmitLuckinPickup',
+    'ClaimMcDonaldsCoupons',
+    'SubmitMcDonaldsDelivery',
+    'ChangeLocalDeliveryCart',
+    'SubmitLocalDeliveryOrder',
+    'SelectHemaDeliveryWindow',
+    'CreateFliggyHotelBooking',
+    'CreateFliggyFlightBooking',
+    'SubmitDiningTestReservation',
+    'ConfirmTableCheckReservation',
+    'HoldMerchantAgentBooking',
+    'ConfirmMerchantAgentBooking',
+    'VerifyMerchantAgentAdmission',
+    'RecordPetRideReceipt',
+    'BookDidiImmediateRide',
+    'BookDidiRideWithEndpoints',
+    'BookSyntheticPartnerRide',
+  ],
+  external_read: [
+    'EstimateRide',
+    'EstimateRideWithPlaceClues',
+    'EstimateRideWithEndpoints',
+    'EstimateAmapRide',
+    'PrepareSchedulePlan',
+    'CheckCalendarJourney',
+    'SearchLumaEvents',
+    'SearchRollingGoHotels',
+    'SearchShopifyProducts',
+    'ObserveDidiDrivingTime',
+    'RefreshEventRegistration',
+    'RefreshDidiRideOrder',
+    'RefreshDidiRideOrderStatus',
+    'ReconcileDidiImmediateRide',
+    'StartDidiRideWatch',
+    'CheckDidiRideWatch',
+    'StartBookedFlightWatch',
+    'StartFlightWatch',
+    'CheckFlightWatch',
+    'RefreshFlightWatch',
+    'RecoverStripeSandboxOrder',
+    'PrepareStripeLinkPayment',
+    'HandoffStripeLinkPayment',
+    'RefreshStripeLinkPayment',
+    'PreviewLuckinPickup',
+    'RefreshLuckinPickupStatus',
+    'PreviewMcDonaldsDelivery',
+    'RefreshMcDonaldsDeliveryStatus',
+    'PlanAmapRoute',
+    'MeasureAmapDistances',
+    'InspectAmapTraffic',
+    'ResolveAmapAddress',
+    'ObserveAmapDrivingTime',
+    'SearchFliggyHotels',
+    'SearchFliggyFlights',
+    'SearchTravelOffers',
+    'SearchTaobaoProducts',
+    'SearchJdProducts',
+    'PrepareTaobaoPurchase',
+    'PrepareJdPurchase',
+    'CompareMarketplaceProducts',
+    'SearchLocalDelivery',
+    'SearchLocalDeliveryAtAddress',
+    'BindTaobaoInstantDeliveryAddress',
+    'BindHemaDeliveryAddress',
+    'PreviewLocalDeliveryCheckout',
+    'PrepareLocalDeliveryPayment',
+    'RefreshLocalDeliveryOrder',
+    'PrepareFliggyTravelHandoff',
+    'PrepareFliggyHotelBooking',
+    'RefreshFliggyHotelBooking',
+    'ReviewTripHotelDependency',
+    'PrepareFliggyFlightBooking',
+    'RefreshFliggyFlightBooking',
+    'PrepareDiningTestReservation',
+    'PrepareDiningMiniProgramTestReservation',
+    'RefreshDiningTestReservation',
+    'FindRestaurants',
+    'ReviewRestaurantVisit',
+    'PrepareTableCheckReservation',
+    'ReconcileTableCheckReservation',
+    'ReconcileMerchantAgentBooking',
+    'PreparePetRideHandoff',
+    'ReviewHotelTransferOutcome',
+    'PreparePartnerRideQuote',
+    'PreparePartnerRideHandoff',
+    'CreateSyntheticPartnerRideQuote',
+    'ObserveSyntheticPartnerRide',
+  ],
+  irreversible_commit: [
+    'CommitSchedulePlan',
+    'ApproveAndMergeScenarioReview',
+  ],
+  internal_destructive: [
+    'RemoveScheduleActivity',
+    'CancelMultiLegTrip',
+    'CancelEventTrip',
+    'CancelCalendarJourney',
+    'CancelFlightWatch',
+    'StopDidiRideWatch',
+    'StopItineraryContinuity',
+    'StopLocalDeliveryOrderObservation',
+    'ExpireTableCheckReservation',
+    'ExpireSyntheticPartnerRideQuote',
+    'RejectScenarioReview',
+  ],
+  internal_state: [
+    'SaveScheduleActivity',
+    'AttachPlanService',
+    'PlanEventTrip',
+    'AuthorizeEventTrip',
+    'PrepareEventRegistration',
+    'AuthorizeEventRegistration',
+    'StartCalendarJourney',
+    'StageCalendarJourneyPolicyReview',
+    'RegisterGeometry',
+    'AnnotateGeometry',
+    'RegisterSchedulePlanDocument',
+    'SubmitScenarioReview',
+    'ApproveScenarioReview',
+    'SubmitScenarioReviewForMerge',
+    'AttachCalendarJourneyToPlan',
+    'StartItineraryContinuity',
+    'CheckItineraryContinuity',
+    'ReportItineraryObservations',
+    'EnableItineraryAutomation',
+    'ApplyItineraryTransferProposal',
+    'BindItinerarySource',
+    'SetItineraryTransferRoute',
+    'AcknowledgeItineraryHandoff',
+    'CreateMultiLegTrip',
+    'UpsertTripLeg',
+    'ApplyTripReplanProposal',
+    'StageScheduleRecommendation',
+    'StageDiningActivity',
+    'SavePersonalPlace',
+    'AttachPersonalPlaceLocation',
+    'BindTripHotelBooking',
+    'ReplanTripHotelDependency',
+    'RegisterMerchantAgent',
+    'PrepareMerchantAgentBooking',
+  ],
+};
+
+/**
+ * Scheduled Actions whose serialized ActionType contract is hashed into in-flight
+ * `scheduled_actions.body.contract` rows across Ontology releases (for example v15
+ * `CheckFlightWatch`). Their ActionType JSON stays contract-pinned while their
+ * effect classification lives in `ACTION_EFFECT_BY_NAME` for consumer MCP safety hints.
+ */
+export const CONTRACT_PINNED_SCHEDULED_ACTIONS: ReadonlySet<string> = new Set([
+  'CheckFlightWatch',
+  'CheckCalendarJourney',
+  'CheckDidiRideWatch',
+  'ExecuteEventTrip',
+  'ExecuteHotelDependentTrip',
+  'ExecuteEventRegistration',
+  'CheckItineraryContinuity',
+  'ExpireTableCheckReservation',
+  'RefreshLocalDeliveryOrder',
+  'RefreshFliggyHotelBooking',
+  'RefreshFliggyFlightBooking',
+  'ReconcileDidiImmediateRide',
+]);
+
+const actionEffectByApiName = new Map<string, ActionEffectClass>();
+for (const [effectClass, apiNames] of Object.entries(actionEffectGroups) as [ActionEffectClass, readonly string[]][]) {
+  for (const apiName of apiNames) {
+    if (actionEffectByApiName.has(apiName)) {
+      throw new Error(`Duplicate Action effect classification for ${apiName}`);
+    }
+    actionEffectByApiName.set(apiName, effectClass);
+  }
+}
+
+export const ACTION_EFFECT_BY_NAME: ReadonlyMap<string, ActionEffectClass> = actionEffectByApiName;
+
+for (const action of businessDefinition.actionTypes) {
+  const effectClass = actionEffectByApiName.get(action.apiName);
+  if (!effectClass) {
+    throw new Error(`Missing explicit effect TypeClass classification for Action ${action.apiName}`);
+  }
+  if (!CONTRACT_PINNED_SCHEDULED_ACTIONS.has(action.apiName)) {
+    action.typeClasses = mergeTypeClasses(action.typeClasses, [{ kind: 'effect', name: effectClass }]);
+  }
+}
+
+const comparedWeatherFn = businessDefinition.functionTypes.find(fn => fn.apiName === 'readComparedWeather');
+if (comparedWeatherFn) {
+  comparedWeatherFn.typeClasses = mergeTypeClasses(comparedWeatherFn.typeClasses, [{ kind: 'effect', name: 'external_read' }]);
 }
 
 const diningProfile = businessDefinition.agentProfiles!.find(profile => profile.apiName === 'Dining')!;
