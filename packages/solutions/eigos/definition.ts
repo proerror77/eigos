@@ -221,7 +221,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '66',
+    version: '67',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -1345,6 +1345,11 @@ const hiddenProvenanceProperties = new Set<string>([
   'approvalDigest',
   'profileDigest',
   'addressDigest',
+  'lastComputeInvocationId',
+  'lastModelArtifactDigest',
+  'lastModelName',
+  'lastModelVersion',
+  'lastModelBindingId',
 ]);
 
 const inferSemanticPropertyTypeClasses = (
@@ -1929,6 +1934,7 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'CreateMultiLegTrip',
     'UpsertTripLeg',
     'ApplyTripReplanProposal',
+    'RecordTripReplanOutcome',
     'StageScheduleRecommendation',
     'StageDiningActivity',
     approveHotelSimulationAction,

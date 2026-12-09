@@ -339,6 +339,7 @@ export const businessAgentProfiles: AgentProfile[] = [
     functions: [
       multiLegTripFunctionNames.validate,
       multiLegTripFunctionNames.simulateDelay,
+      multiLegTripFunctionNames.rankReplans,
       multiLegTripFunctionNames.exportIcs,
       multiLegTripFunctionNames.buildHandoffs,
     ],
@@ -351,7 +352,12 @@ export const businessAgentProfiles: AgentProfile[] = [
       {
         action: multiLegTripActions.applyReplanProposal,
         function: multiLegTripFunctionNames.simulateDelay,
-        text: 'Simulate cascading delay or cancellation impacts first with simulateMultiLegTripDelay to obtain the canonical SHA-256 termsDigest. Present per-leg remediations to the user and apply only the exact verified termsDigest and revision through ApplyTripReplanProposal.',
+        text: 'Simulate cascading delay or cancellation impacts first with simulateMultiLegTripDelay (or rank multi-strategy candidates with rankMultiLegTripReplans) to obtain the canonical SHA-256 termsDigest. Present per-leg remediations to the user and apply only the exact verified termsDigest and revision through ApplyTripReplanProposal.',
+      },
+      {
+        action: multiLegTripActions.recordReplanOutcome,
+        function: multiLegTripFunctionNames.rankReplans,
+        text: 'Use rankMultiLegTripReplans to generate and ML-rank up to 5 feasible replanning strategies with full model provenance, and record post-trip actual outcomes via RecordTripReplanOutcome to support closed-loop model evaluation.',
       },
       {
         function: multiLegTripFunctionNames.exportIcs,

@@ -503,10 +503,12 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
   const healthV10 = (await healthV10Res.json()) as Record<string, unknown>;
   assert.equal(healthV10.status, 'ok');
   assert.equal(healthV10.ok, true);
+  assert.equal(healthV10.healthy, true);
   assert.equal(healthV10.modelVersion, '1.0.0');
   assert.equal(healthV10.artifactDigest, v10Summary.artifactDigest);
   assert.equal(healthV10.modelArtifactDigest, v10Summary.artifactDigest);
   assert.equal(healthV10.activeArtifactDigest, v10Summary.artifactDigest);
+  assert.equal(healthV10.active_artifact_digest, v10Summary.artifactDigest);
   assert.equal(healthV10.active_model_digest, v10Summary.artifactDigest);
   assert.equal(healthV10.active_candidate_digest, v10Summary.artifactDigest);
   assert.equal(healthV10.featureSpecDigest, REPLAN_FEATURE_SPEC_DIGEST);
@@ -629,7 +631,7 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
   );
   assert.equal(envelopeBody.rankedCandidates[0]!.features.is_cancellation_recovery, 1);
 
-  // 8. Fail closed 409 when x-mdn-model-artifact-digest mismatches active model
+  // 8. Fail closed 409 when x-mdn-model-artifact-digest header OR body modelArtifactDigest mismatches active model
   const driftRes = await fetch(`${proc.baseUrl}/v1/models/multileg-replan-ranker/predict`, {
     method: 'POST',
     headers: {
@@ -642,6 +644,21 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
   assert.equal(driftRes.status, 409);
   const driftBody = (await driftRes.json()) as { error: string };
   assert.equal(driftBody.error, 'model_artifact_digest_mismatch');
+
+  const bodyDriftRes = await fetch(`${proc.baseUrl}/v1/models/multileg-replan-ranker/predict`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${authToken}`,
+    },
+    body: JSON.stringify({
+      modelArtifactDigest: 'e'.repeat(64),
+      input: { trip, disruption },
+    }),
+  });
+  assert.equal(bodyDriftRes.status, 409);
+  const bodyDriftJson = (await bodyDriftRes.json()) as { error: string };
+  assert.equal(bodyDriftJson.error, 'model_artifact_digest_mismatch');
 
   // 9. Oversized payload > 512KB -> 413
   const oversizeRes = await fetch(`${proc.baseUrl}/v1/models/multileg-replan-ranker/predict`, {
@@ -815,6 +832,7 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
       endpointRid: 'ri.foundry.main.compute-endpoint.eigos-multileg-replan-ranker',
       endpointId: 'ep-eigos-multileg-replan-ranker',
       endpointName: 'eigos-multileg-replan-ranker',
+      endpointVersion: '1.0.0',
       modelArtifactRid: 'ri.foundry.main.model-artifact.eigos-replan-v1-1-0',
       artifactDigest: v11Summary.artifactDigest,
       modelName: DEFAULT_REPLAN_MODEL_NAME,
@@ -822,20 +840,27 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
       artifactUri: pathToFileURL(v11Path).href,
       bundleDigest,
       apolloDeliveryId: 'apollo-delivery-tokyo-20261209-01',
-      transition: 'bind_endpoint_model',
+      transition: 'promote',
       idempotencyKey: reloadIdempotencyKey,
+      expectedBindingId: null,
+      expectedBindingSequence: 1,
+      transitionLeaseId: 'lease-tokyo-v1-1-0',
     }),
   });
   assert.equal(reloadV11Res.status, 200);
   assert.equal(reloadV11Res.headers.get('x-mdn-active-model-digest'), v11Summary.artifactDigest);
   const reloadV11Body = (await reloadV11Res.json()) as Record<string, unknown>;
+  assert.equal(reloadV11Body.ok, true);
+  assert.equal(reloadV11Body.healthy, true);
+  assert.equal(reloadV11Body.status, 'reloaded');
   assert.equal(reloadV11Body.activeArtifactDigest, v11Summary.artifactDigest);
+  assert.equal(reloadV11Body.active_artifact_digest, v11Summary.artifactDigest);
   assert.equal(reloadV11Body.active_model_digest, v11Summary.artifactDigest);
   assert.equal(reloadV11Body.loaded_model_digest, v11Summary.artifactDigest);
   assert.equal(reloadV11Body.artifactDigest, v11Summary.artifactDigest);
   assert.equal(reloadV11Body.modelName, DEFAULT_REPLAN_MODEL_NAME);
   assert.equal(reloadV11Body.modelVersion, '1.1.0');
-  assert.equal(reloadV11Body.transition, 'bind_endpoint_model');
+  assert.equal(reloadV11Body.transition, 'promote');
   assert.equal(reloadV11Body.idempotencyKey, reloadIdempotencyKey);
 
   // 14. Verify GET /healthz and POST /predict immediately reflect v1.1.0 digest + PR B headers

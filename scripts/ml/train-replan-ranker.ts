@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   DEFAULT_REPLAN_MODEL_NAME,
+  convertFoundryOutcomesToReplanSamples,
   generateBootstrapReplanDataset,
   mergeOutcomesIntoTrainingSamples,
   trainReplanRankerModel,
@@ -128,10 +129,14 @@ function parseArgs(argv: readonly string[]): CliArgs {
 function loadOutcomeRecords(filePath: string): unknown[] {
   const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
   if (Array.isArray(parsed)) return parsed;
-  if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { outcomes?: unknown }).outcomes)) {
-    return (parsed as { outcomes: unknown[] }).outcomes;
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as { outcomes?: unknown; items?: unknown };
+    if (Array.isArray(rec.outcomes)) return rec.outcomes;
+    if (Array.isArray(rec.items)) return rec.items;
   }
-  throw new Error(`Outcomes file ${filePath} must be a JSON array or an object with an 'outcomes' array`);
+  throw new Error(
+    `Outcomes file ${filePath} must be a JSON array or an object with an 'outcomes' or 'items' array`,
+  );
 }
 
 function main(): void {
@@ -144,7 +149,8 @@ function main(): void {
 
   if (args.fromOutcomesPath) {
     const rawOutcomes = loadOutcomeRecords(args.fromOutcomesPath);
-    const merged = mergeOutcomesIntoTrainingSamples(bootstrap.samples, rawOutcomes, args.outcomeWeight);
+    const { samples: converted } = convertFoundryOutcomesToReplanSamples(rawOutcomes);
+    const merged = mergeOutcomesIntoTrainingSamples(bootstrap.samples, converted, args.outcomeWeight);
     trainingSamples = merged.samples;
     outcomeScenariosAdded = merged.outcomeScenariosAdded;
     deduplicatedOutcomes = merged.deduplicatedCount;

@@ -72,20 +72,24 @@ class HttpRouteError extends Error {
 }
 
 const reloadRequestSchema = z.strictObject({
-  endpointRid: trimmedText(256).optional(),
-  endpointId: trimmedText(128).optional(),
-  endpointName: trimmedText(128).optional(),
-  modelArtifactRid: trimmedText(256).optional(),
-  artifactDigest: sha256Digest.optional(),
-  expectedDigest: sha256Digest.optional(),
-  modelName: trimmedText(120).optional(),
-  modelVersion: trimmedText(64).optional(),
-  artifactUri: trimmedText(2048).optional(),
-  artifactPath: trimmedText(2048).optional(),
-  bundleDigest: sha256Digest.optional(),
-  apolloDeliveryId: trimmedText(256).optional(),
-  transition: trimmedText(64).optional(),
-  idempotencyKey: trimmedText(128).optional(),
+  endpointRid: trimmedText(256).nullable().optional(),
+  endpointId: trimmedText(128).nullable().optional(),
+  endpointName: trimmedText(128).nullable().optional(),
+  endpointVersion: trimmedText(64).nullable().optional(),
+  modelArtifactRid: trimmedText(256).nullable().optional(),
+  artifactDigest: sha256Digest.nullable().optional(),
+  expectedDigest: sha256Digest.nullable().optional(),
+  modelName: trimmedText(120).nullable().optional(),
+  modelVersion: trimmedText(64).nullable().optional(),
+  artifactUri: trimmedText(2048).nullable().optional(),
+  artifactPath: trimmedText(2048).nullable().optional(),
+  bundleDigest: sha256Digest.nullable().optional(),
+  apolloDeliveryId: trimmedText(256).nullable().optional(),
+  transition: trimmedText(64).nullable().optional(),
+  idempotencyKey: trimmedText(128).nullable().optional(),
+  expectedBindingId: trimmedText(128).nullable().optional(),
+  expectedBindingSequence: z.number().int().nonnegative().nullable().optional(),
+  transitionLeaseId: trimmedText(128).nullable().optional(),
 });
 
 function sha256Buffer(value: string): Buffer {
@@ -280,7 +284,7 @@ function writeJson(
 function unwrapPredictPayload(
   rawBody: unknown,
   req: IncomingMessage,
-): { payload: unknown; invocationId: string | null } {
+): { payload: unknown; invocationId: string | null; bodyModelArtifactDigest: string | null } {
   const headerInvocationId =
     typeof req.headers['x-mdn-compute-invocation-id'] === 'string' &&
     req.headers['x-mdn-compute-invocation-id'].trim().length > 0
@@ -292,6 +296,10 @@ function unwrapPredictPayload(
     const bodyInvocationId =
       typeof record.invocationId === 'string' && record.invocationId.trim().length > 0
         ? record.invocationId.trim()
+        : null;
+    const bodyModelArtifactDigest =
+      typeof record.modelArtifactDigest === 'string' && record.modelArtifactDigest.trim().length > 0
+        ? record.modelArtifactDigest.trim()
         : null;
 
     // Seamless Foundry ComputeRegistry envelope unwrap: { invocationId, ontology, endpointRid, input: { ... } }
@@ -306,16 +314,18 @@ function unwrapPredictPayload(
       return {
         payload: record.input,
         invocationId: bodyInvocationId ?? headerInvocationId,
+        bodyModelArtifactDigest,
       };
     }
 
     return {
       payload: rawBody,
       invocationId: bodyInvocationId ?? headerInvocationId,
+      bodyModelArtifactDigest,
     };
   }
 
-  return { payload: rawBody, invocationId: headerInvocationId };
+  return { payload: rawBody, invocationId: headerInvocationId, bodyModelArtifactDigest: null };
 }
 
 /**
@@ -392,15 +402,17 @@ export async function startComputeMlServer(
             res,
             200,
             {
-              status: 'ok',
               ok: true,
-              modelName: active.artifact.modelName,
-              modelVersion: active.artifact.modelVersion,
-              modelArtifactDigest: digestHex,
-              artifactDigest: digestHex,
+              healthy: true,
+              status: 'ok',
               activeArtifactDigest: digestHex,
+              active_artifact_digest: digestHex,
               active_model_digest: digestHex,
               active_candidate_digest: digestHex,
+              modelArtifactDigest: digestHex,
+              artifactDigest: digestHex,
+              modelName: active.artifact.modelName,
+              modelVersion: active.artifact.modelVersion,
               featureSpecDigest: active.artifact.featureSpecDigest,
               loadedAt: active.loadedAt,
               requestCount: state.requestCount,
@@ -448,7 +460,24 @@ export async function startComputeMlServer(
           }
 
           const rawBody = await readJsonBody(req, maxBodyBytes);
-          const { payload, invocationId } = unwrapPredictPayload(rawBody, req);
+          const { payload, invocationId, bodyModelArtifactDigest } = unwrapPredictPayload(rawBody, req);
+          if (bodyModelArtifactDigest !== null && !timingSafeHexEquals(bodyModelArtifactDigest, activeDigest)) {
+            throw new HttpRouteError(
+              409,
+              'model_artifact_digest_mismatch',
+              `Body modelArtifactDigest '${bodyModelArtifactDigest}' does not match active artifact '${activeDigest}'`,
+              {
+                details: {
+                  expectedDigest: bodyModelArtifactDigest,
+                  activeArtifactDigest: activeDigest,
+                },
+                extraHeaders: {
+                  'x-mdn-active-model-digest': activeDigest,
+                },
+              },
+            );
+          }
+
           const parsedReq = replanScoreRequestSchema.safeParse(payload);
           if (!parsedReq.success) {
             throw new HttpRouteError(400, 'invalid_predict_request', 'Invalid prediction request payload', {
@@ -457,6 +486,17 @@ export async function startComputeMlServer(
           }
 
           const scoreReq = parsedReq.data;
+          if (
+            'featureSpecDigest' in scoreReq &&
+            scoreReq.featureSpecDigest !== undefined &&
+            !timingSafeHexEquals(scoreReq.featureSpecDigest, active.artifact.featureSpecDigest)
+          ) {
+            throw new HttpRouteError(
+              409,
+              'feature_spec_digest_mismatch',
+              `Request featureSpecDigest '${scoreReq.featureSpecDigest}' does not match active model '${active.artifact.featureSpecDigest}'`,
+            );
+          }
           const candidates =
             'trip' in scoreReq
               ? generateMultiLegReplanCandidates(scoreReq.trip, scoreReq.disruption)
@@ -502,7 +542,7 @@ export async function startComputeMlServer(
           }
 
           const body = parsedReload.data;
-          const pathOrUri = body.artifactPath ?? body.artifactUri;
+          const pathOrUri = body.artifactPath ?? body.artifactUri ?? undefined;
           if (!pathOrUri) {
             throw new HttpRouteError(
               400,
@@ -511,10 +551,18 @@ export async function startComputeMlServer(
             );
           }
 
+          const bodyArtifactDigest = body.artifactDigest ?? undefined;
+          const bodyExpectedDigest = body.expectedDigest ?? undefined;
+          const headerDigestRaw = req.headers['x-mdn-model-artifact-digest'];
+          const headerDigest =
+            typeof headerDigestRaw === 'string' && headerDigestRaw.trim().length > 0
+              ? headerDigestRaw.trim()
+              : undefined;
+
           if (
-            body.artifactDigest &&
-            body.expectedDigest &&
-            !timingSafeHexEquals(body.artifactDigest, body.expectedDigest)
+            bodyArtifactDigest &&
+            bodyExpectedDigest &&
+            !timingSafeHexEquals(bodyArtifactDigest, bodyExpectedDigest)
           ) {
             throw new HttpRouteError(
               400,
@@ -522,7 +570,18 @@ export async function startComputeMlServer(
               'artifactDigest and expectedDigest both supplied with different values',
             );
           }
-          const expectedDigest = body.expectedDigest ?? body.artifactDigest;
+          const expectedDigest = bodyExpectedDigest ?? bodyArtifactDigest ?? headerDigest;
+          if (
+            headerDigest &&
+            expectedDigest &&
+            !timingSafeHexEquals(headerDigest, expectedDigest)
+          ) {
+            throw new HttpRouteError(
+              409,
+              'conflicting_expected_digests',
+              'Header x-mdn-model-artifact-digest does not match reload payload artifactDigest',
+            );
+          }
 
           // Validate completely BEFORE mutating state.active (fail closed, preserve prior active artifact!)
           const loaded = loadVerifiedArtifactFromDisk(
@@ -560,25 +619,33 @@ export async function startComputeMlServer(
             res,
             200,
             {
-              status: 'reloaded',
               ok: true,
-              modelName: loaded.artifact.modelName,
-              modelVersion: loaded.artifact.modelVersion,
-              artifactDigest: newDigest,
-              modelArtifactDigest: newDigest,
+              healthy: true,
+              status: 'reloaded',
               activeArtifactDigest: newDigest,
+              active_artifact_digest: newDigest,
               active_model_digest: newDigest,
               loaded_model_digest: newDigest,
+              artifactDigest: newDigest,
+              modelArtifactDigest: newDigest,
+              modelName: loaded.artifact.modelName,
+              modelVersion: loaded.artifact.modelVersion,
               featureSpecDigest: loaded.artifact.featureSpecDigest,
               loadedAt,
               transition: body.transition ?? null,
               idempotencyKey: body.idempotencyKey ?? null,
-              ...(body.endpointRid !== undefined ? { endpointRid: body.endpointRid } : {}),
-              ...(body.endpointId !== undefined ? { endpointId: body.endpointId } : {}),
-              ...(body.endpointName !== undefined ? { endpointName: body.endpointName } : {}),
-              ...(body.modelArtifactRid !== undefined ? { modelArtifactRid: body.modelArtifactRid } : {}),
-              ...(body.bundleDigest !== undefined ? { bundleDigest: body.bundleDigest } : {}),
-              ...(body.apolloDeliveryId !== undefined ? { apolloDeliveryId: body.apolloDeliveryId } : {}),
+              ...(body.endpointRid ? { endpointRid: body.endpointRid } : {}),
+              ...(body.endpointId ? { endpointId: body.endpointId } : {}),
+              ...(body.endpointName ? { endpointName: body.endpointName } : {}),
+              ...(body.endpointVersion ? { endpointVersion: body.endpointVersion } : {}),
+              ...(body.modelArtifactRid ? { modelArtifactRid: body.modelArtifactRid } : {}),
+              ...(body.bundleDigest ? { bundleDigest: body.bundleDigest } : {}),
+              ...(body.apolloDeliveryId ? { apolloDeliveryId: body.apolloDeliveryId } : {}),
+              ...(body.expectedBindingId !== undefined ? { expectedBindingId: body.expectedBindingId } : {}),
+              ...(body.expectedBindingSequence !== undefined
+                ? { expectedBindingSequence: body.expectedBindingSequence }
+                : {}),
+              ...(body.transitionLeaseId !== undefined ? { transitionLeaseId: body.transitionLeaseId } : {}),
             },
             {
               'x-mdn-active-model-digest': newDigest,

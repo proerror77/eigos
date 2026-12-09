@@ -2,18 +2,26 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, digest } from '../../core/identity.js';
 import {
   DEFAULT_MIN_BUFFER_AFTER_MINUTES,
+  REPLAN_FEATURE_NAMES,
+  alternativeFlightOfferSchema,
   legIdSchema,
   multiLegTripStatusSchema,
+  replanCandidateAnalysisSchema,
+  replanHandoffActionSchema,
+  replanStrategyKindSchema,
+  replanUserPreferencesSchema,
   tripIdSchema,
-  tripLegHandoffSchema,
   tripLegInputSchema,
-  tripLegKindSchema,
-  tripLegSchema,
-  tripRemediationActionSchema,
   tripReplanProposalSchema,
-  tripWarningSchema,
+  type AlternativeFlightOffer,
   type DidiRideEstimateHandoff,
   type MultiLegTripRecord,
+  type ReplanCandidateAnalysis,
+  type ReplanFeatureName,
+  type ReplanFeatureVector,
+  type ReplanHandoffAction,
+  type ReplanStrategyKind,
+  type ReplanUserPreferences,
   type TripLeg,
   type TripLegHandoff,
   type TripLegInput,
@@ -21,7 +29,7 @@ import {
   type TripReplanProposal,
   type TripWarning,
 } from '../../ontology/multi-leg-trip.js';
-import { isoDate, isoTimestamp, localTime, sha256Digest, trimmedText } from '../../ontology/primitives.js';
+import { isoDate, isoTimestamp, localTime, trimmedText } from '../../ontology/primitives.js';
 import {
   analyzeMultiLegTrip,
   assertValidTimeZone,
@@ -34,7 +42,7 @@ import {
   simulateTripLegShift,
   sortTripLegs,
   type TripAnalysis,
-} from './multi-leg-trip.js';
+} from './multi-leg-trip-core.js';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -124,36 +132,21 @@ function updateTransferHandoffTimes(
   return buildTransferRideHandoff({ ...leg, startAt: pickupAt, endAt: targetArrivalAt });
 }
 
-export const replanStrategyKindSchema = z.enum([
-  'cascade_shift_preserve_bookings',
-  'buffer_compress_protect_anchor',
-  'rebook_flight_handoff',
-  'defer_flexible_leg',
-  'hybrid_rebook_and_shift',
-]);
-export type ReplanStrategyKind = z.infer<typeof replanStrategyKindSchema>;
-
-export const alternativeFlightOfferSchema = z.strictObject({
-  flightNumber: trimmedText(32).optional(),
-  carrier: trimmedText(60).optional(),
-  departureAirport: trimmedText(16).optional(),
-  arrivalAirport: trimmedText(16).optional(),
-  startAt: isoTimestamp,
-  endAt: isoTimestamp,
-  priceCny: z.number().nonnegative().finite().optional(),
-  incrementalCostCny: z.number().nonnegative().finite().optional(),
-  bookingUrl: z.string().max(2000).optional(),
-});
-export type AlternativeFlightOffer = z.infer<typeof alternativeFlightOfferSchema>;
-
-export const replanUserPreferencesSchema = z.strictObject({
-  protectPeerA2ADinner: z.boolean().optional(),
-  maxIncrementalCostCny: z.number().nonnegative().finite().optional(),
-  preferAvoidRebooking: z.boolean().optional(),
-  allowBufferCompression: z.boolean().optional(),
-  allowDeferFlexibleLegs: z.boolean().optional(),
-});
-export type ReplanUserPreferences = z.infer<typeof replanUserPreferencesSchema>;
+export {
+  REPLAN_FEATURE_NAMES,
+  alternativeFlightOfferSchema,
+  replanCandidateAnalysisSchema,
+  replanHandoffActionSchema,
+  replanStrategyKindSchema,
+  replanUserPreferencesSchema,
+  type AlternativeFlightOffer,
+  type ReplanCandidateAnalysis,
+  type ReplanFeatureName,
+  type ReplanFeatureVector,
+  type ReplanHandoffAction,
+  type ReplanStrategyKind,
+  type ReplanUserPreferences,
+};
 
 export const replanDisruptionInputSchema = z.strictObject({
   legId: legIdSchema,
@@ -184,24 +177,6 @@ export type ReplanTripInput =
   | Pick<MultiLegTripRecord, 'id' | 'homeTimeZone' | 'startDate' | 'endDate' | 'legs'>
   | z.input<typeof replanTripInputSchema>;
 
-export const REPLAN_FEATURE_NAMES = [
-  'hard_error_count',
-  'warning_count',
-  'total_displacement_hours',
-  'impacted_leg_ratio',
-  'booked_leg_disruption_ratio',
-  'a2a_dinner_impacted',
-  'hotel_late_checkin_breach_hours',
-  'min_post_flight_slack_ratio',
-  'incremental_cost_ratio',
-  'handoff_action_count',
-  'is_cancellation_recovery',
-  'delay_severity_norm',
-] as const;
-
-export type ReplanFeatureName = (typeof REPLAN_FEATURE_NAMES)[number];
-export type ReplanFeatureVector = Record<ReplanFeatureName, number>;
-
 export const REPLAN_FEATURE_SPEC = {
   version: 1,
   name: 'eigos-multileg-replan-features-v1',
@@ -222,31 +197,6 @@ export const REPLAN_FEATURE_SPEC = {
 } as const;
 
 export const REPLAN_FEATURE_SPEC_DIGEST: string = digest(REPLAN_FEATURE_SPEC);
-
-export const replanHandoffActionSchema = z.strictObject({
-  legId: legIdSchema,
-  legKind: tripLegKindSchema,
-  action: tripRemediationActionSchema,
-  summary: trimmedText(400),
-  handoff: tripLegHandoffSchema.optional(),
-  estimatedCostCny: z.number().nonnegative().finite().optional(),
-});
-export type ReplanHandoffAction = z.infer<typeof replanHandoffActionSchema>;
-
-export const replanCandidateAnalysisSchema = z.strictObject({
-  valid: z.boolean(),
-  errorCount: z.number().int().nonnegative(),
-  warningCount: z.number().int().nonnegative(),
-  infoCount: z.number().int().nonnegative(),
-  legCount: z.number().int().nonnegative(),
-  activeLegCount: z.number().int().nonnegative(),
-  citiesVisited: z.array(trimmedText(100)),
-  errors: z.array(tripWarningSchema),
-  warnings: z.array(tripWarningSchema),
-  minPostFlightSlackMinutes: z.number().finite().nullable(),
-  hotelLateCheckInBreachMinutes: z.number().nonnegative().finite(),
-});
-export type ReplanCandidateAnalysis = z.infer<typeof replanCandidateAnalysisSchema>;
 
 export interface MultiLegReplanCandidate {
   strategyKind: ReplanStrategyKind;

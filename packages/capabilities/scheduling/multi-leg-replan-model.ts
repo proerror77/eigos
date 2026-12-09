@@ -1,7 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, digest } from '../../core/identity.js';
-import { tripReplanProposalSchema, type TripLegInput } from '../../ontology/multi-leg-trip.js';
+import {
+  replanContributorSchema,
+  replanFeatureVectorSchema,
+  tripReplanProposalSchema,
+  type ReplanContributor,
+  type TripLegInput,
+} from '../../ontology/multi-leg-trip.js';
 import { isoTimestamp, sha256Digest, trimmedText } from '../../ontology/primitives.js';
 import {
   REPLAN_FEATURE_NAMES,
@@ -53,20 +59,7 @@ export function canonicalizeJson(value: unknown): string {
   return JSON.stringify(normalize(value));
 }
 
-export const replanFeatureVectorSchema = z.strictObject({
-  hard_error_count: z.number().finite(),
-  warning_count: z.number().finite(),
-  total_displacement_hours: z.number().finite(),
-  impacted_leg_ratio: z.number().finite(),
-  booked_leg_disruption_ratio: z.number().finite(),
-  a2a_dinner_impacted: z.number().finite(),
-  hotel_late_checkin_breach_hours: z.number().finite(),
-  min_post_flight_slack_ratio: z.number().finite(),
-  incremental_cost_ratio: z.number().finite(),
-  handoff_action_count: z.number().finite(),
-  is_cancellation_recovery: z.number().finite(),
-  delay_severity_norm: z.number().finite(),
-});
+export { replanContributorSchema, replanFeatureVectorSchema, type ReplanContributor };
 
 export const replanRankerMetricsSchema = z.strictObject({
   logLoss: z.number().nonnegative().finite(),
@@ -131,26 +124,33 @@ export const replanCandidateScoreInputSchema = z.strictObject({
 });
 export type ReplanCandidateScoreInput = z.infer<typeof replanCandidateScoreInputSchema>;
 
+export const replanTripSummarySchema = z.strictObject({
+  tripId: trimmedText(128),
+  homeTimeZone: trimmedText(64),
+  startDate: trimmedText(32),
+  endDate: trimmedText(32),
+  legCount: z.number().int().positive(),
+  disruptionLegId: trimmedText(80),
+  canceled: z.boolean(),
+  reason: trimmedText(300),
+});
+export type ReplanTripSummary = z.infer<typeof replanTripSummarySchema>;
+
 export const replanScoreRequestSchema = z.union([
   z.strictObject({
     trip: replanTripInputSchema,
     disruption: replanDisruptionInputSchema,
     invocationId: trimmedText(128).optional(),
+    featureSpecDigest: sha256Digest.optional(),
   }),
   z.strictObject({
     candidates: z.array(replanCandidateScoreInputSchema).min(1).max(20),
     invocationId: trimmedText(128).optional(),
+    featureSpecDigest: sha256Digest.optional(),
+    tripSummary: replanTripSummarySchema.optional(),
   }),
 ]);
 export type ReplanScoreRequest = z.infer<typeof replanScoreRequestSchema>;
-
-export const replanContributorSchema = z.strictObject({
-  feature: z.enum(REPLAN_FEATURE_NAMES),
-  rawValue: z.number().finite(),
-  contribution: z.number().finite(),
-  direction: z.enum(['positive', 'negative']),
-});
-export type ReplanContributor = z.infer<typeof replanContributorSchema>;
 
 export const rankedReplanCandidateSchema = z.strictObject({
   rank: z.number().int().positive(),
@@ -1489,4 +1489,128 @@ export function mergeOutcomesIntoTrainingSamples(
     outcomeScenariosAdded,
     deduplicatedCount,
   };
+}
+
+/**
+ * Computes the Euclidean L2 norm between the weight vectors of two immutable ReplanRankerArtifact versions.
+ */
+export function computeWeightDeltaL2(
+  left: Pick<ReplanRankerArtifact, 'weights'>,
+  right: Pick<ReplanRankerArtifact, 'weights'>,
+): number {
+  let sumSq = 0;
+  for (let i = 0; i < FEATURE_COUNT; i++) {
+    const diff = (right.weights[i] ?? 0) - (left.weights[i] ?? 0);
+    sumSq += diff * diff;
+  }
+  return Math.round(Math.sqrt(sumSq) * 1_000_000) / 1_000_000;
+}
+
+const CHOICE_OUTCOME_LABELS = new Set<string>(replanOutcomeTypeSchema.options);
+const POST_TRIP_OUTCOME_LABELS = new Set<string>([
+  'replan_succeeded_on_time',
+  'replan_succeeded_late',
+  'replan_failed',
+]);
+
+/**
+ * Converts persisted Foundry `ml_prediction_outcomes` (`PredictionOutcomeRecord`) rows
+ * — as well as direct `ReplanOutcomeSample` objects — into validated `ReplanOutcomeSample[]`
+ * ready for `mergeOutcomesIntoTrainingSamples`.
+ * Non-ranking post-trip outcome labels (such as `replan_succeeded_on_time`) are skipped cleanly;
+ * malformed or unrecognized records fail closed with `InvalidInput`.
+ */
+export function convertFoundryOutcomesToReplanSamples(rawRecords: readonly unknown[]): {
+  samples: ReplanOutcomeSample[];
+  skippedNonChoiceCount: number;
+} {
+  const samples: ReplanOutcomeSample[] = [];
+  let skippedNonChoiceCount = 0;
+
+  for (let idx = 0; idx < rawRecords.length; idx++) {
+    const raw = rawRecords[idx];
+    const direct = replanOutcomeSampleSchema.safeParse(raw);
+    if (direct.success) {
+      samples.push(direct.data);
+      continue;
+    }
+
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new InvalidInput(`Malformed Foundry outcome record at index ${idx}: expected JSON object`);
+    }
+    const rec = raw as Record<string, unknown>;
+    const outcomeLabel = typeof rec.outcomeLabel === 'string' ? rec.outcomeLabel.trim() : '';
+    if (POST_TRIP_OUTCOME_LABELS.has(outcomeLabel)) {
+      skippedNonChoiceCount += 1;
+      continue;
+    }
+    if (!CHOICE_OUTCOME_LABELS.has(outcomeLabel)) {
+      throw new InvalidInput(
+        `Malformed outcome record at index ${idx}: unrecognized outcomeLabel '${outcomeLabel || '(missing)'}'`,
+      );
+    }
+
+    const predictedResult =
+      rec.predictedResult && typeof rec.predictedResult === 'object' && !Array.isArray(rec.predictedResult)
+        ? (rec.predictedResult as Record<string, unknown>)
+        : null;
+    const rawRanked = predictedResult && Array.isArray(predictedResult.rankedCandidates)
+      ? predictedResult.rankedCandidates
+      : null;
+    if (!rawRanked || rawRanked.length === 0) {
+      throw new InvalidInput(
+        `Foundry outcome record at index ${idx} (${outcomeLabel}) is missing predictedResult.rankedCandidates`,
+      );
+    }
+
+    const actualValue =
+      rec.actualValue && typeof rec.actualValue === 'object' && !Array.isArray(rec.actualValue)
+        ? (rec.actualValue as Record<string, unknown>)
+        : {};
+    const tripId =
+      (typeof actualValue.tripId === 'string' && actualValue.tripId.trim()) ||
+      (typeof rec.linkedObjectId === 'string' && rec.linkedObjectId.trim()) ||
+      '';
+    if (!tripId) {
+      throw new InvalidInput(`Foundry outcome record at index ${idx} is missing tripId / linkedObjectId`);
+    }
+
+    const candidates = rawRanked.map((entry) => {
+      const item = entry as Record<string, unknown>;
+      return {
+        strategyKind: item.strategyKind,
+        ...(typeof item.termsDigest === 'string' ? { termsDigest: item.termsDigest } : {}),
+        features: item.features,
+        ...(typeof item.rank === 'number' ? { rank: item.rank } : {}),
+      };
+    });
+
+    const chosenStrategyKind =
+      typeof actualValue.strategyKind === 'string'
+        ? actualValue.strategyKind
+        : typeof actualValue.chosenStrategyKind === 'string'
+          ? actualValue.chosenStrategyKind
+          : undefined;
+    const chosenTermsDigest =
+      typeof actualValue.termsDigest === 'string'
+        ? actualValue.termsDigest
+        : typeof actualValue.chosenTermsDigest === 'string'
+          ? actualValue.chosenTermsDigest
+          : undefined;
+
+    const converted = replanOutcomeSampleSchema.parse({
+      ...(typeof rec.id === 'string' ? { outcomeId: rec.id } : {}),
+      ...(typeof rec.idempotencyKey === 'string' ? { idempotencyKey: rec.idempotencyKey } : {}),
+      ...(typeof rec.invocationId === 'string' ? { invocationId: rec.invocationId } : {}),
+      tripId,
+      outcomeType: outcomeLabel,
+      ...(chosenStrategyKind ? { chosenStrategyKind } : {}),
+      ...(chosenTermsDigest ? { chosenTermsDigest } : {}),
+      candidates,
+      ...(typeof rec.observedAt === 'string' ? { recordedAt: rec.observedAt } : {}),
+    });
+    samples.push(converted);
+  }
+
+  return { samples, skippedNonChoiceCount };
 }

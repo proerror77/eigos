@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
 import { foundryEnv } from '../../packages/core/env-compat.js';
-import type { OntologyDocument } from '../../packages/ontology/schema.js';
+import { ontologyName, type OntologyDocument } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
 import { discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
@@ -687,6 +687,20 @@ async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise
 }
 
 /**
+ * Resolves the target Ontology service map for `/mcp/builder`, validating `_ontology`
+ * against the canonical `ontologyName` pattern (`/^[A-Za-z][A-Za-z0-9]*$/`, max 80)
+ * BEFORE calling `serviceCache.get(...)` so malformed inputs never churn `OntologyServiceCache`.
+ */
+export function resolveBuilderServiceNamespace<T>(
+  serviceCache: { get(name: string): T },
+  defaultServices: T,
+  rawOntology: unknown,
+): T {
+  if (rawOntology === undefined) return defaultServices;
+  return serviceCache.get(ontologyName.parse(rawOntology));
+}
+
+/**
  * Mounts `/mcp/builder` for first-party operator modeling & Ontology administration.
  * Rejects Beta / member tokens (`memberAccess` or `memberAudience`) with 403 and
  * exposes only builder/modeling `ontology_*` services plus read-only `describe_ontology`.
@@ -792,9 +806,7 @@ export function mountBuilderMcp(
           _organization?: unknown;
           [key: string]: unknown;
         };
-        const selected = _ontology !== undefined
-          ? serviceCache.get(z.string().parse(_ontology))
-          : services;
+        const selected = resolveBuilderServiceNamespace(serviceCache, services, _ontology);
         const org = _organization !== undefined ? organizationIdSchema.parse(_organization) : undefined;
         const operation = selected.get(name);
         if (!operation) throw new NotFound('Ontology service is unavailable');

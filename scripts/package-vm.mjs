@@ -143,5 +143,6 @@ const release = {
 await writeFile(join(root, 'release.json'), JSON.stringify(release, null, 2) + '\n');
 await cp('deploy/vm/install.mjs', join(root, 'install.mjs'));
 await cp('deploy/vm/eigos@.service', join(root, 'eigos@.service'));
+await cp('deploy/vm/eigos-ml-compute.service', join(root, 'eigos-ml-compute.service'));
 await cp('docs/guides/installed-engine.md', join(root, 'INSTALL.md'));
 console.log(JSON.stringify(release));

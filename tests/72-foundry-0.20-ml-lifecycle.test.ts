@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { BUILDER_SERVICE_NAMES } from '../apps/gateway/mcp-consumer.js';
+import { BUILDER_SERVICE_NAMES, resolveBuilderServiceNamespace } from '../apps/gateway/mcp-consumer.js';
 import { publicError } from '../apps/gateway/public-error.js';
 import { Conflict } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
@@ -853,6 +853,35 @@ test('FunctionContext.compute.invoke + ExecutionTrace(kind=compute) + Builder MC
   });
   assert.equal(mcpProbe.isError, undefined, JSON.stringify(mcpProbe));
   assert.equal((parseToolJson(mcpProbe) as { healthy: boolean }).healthy, true);
+
+  // PR #372 P2 #1: malformed _ontology must be rejected BEFORE touching OntologyServiceCache
+  let cacheGets = 0;
+  const mockCache = {
+    get(name: string) {
+      cacheGets += 1;
+      return new Map([[name, true]]);
+    },
+  };
+  const defaultMap = new Map([['Eigos', true]]);
+  assert.equal(resolveBuilderServiceNamespace(mockCache, defaultMap, undefined), defaultMap);
+  assert.equal(cacheGets, 0);
+  for (const invalidOntology of ['../evil', 'bad ontology!', '1startsWithDigit', 'Eigos/sub', 'a'.repeat(81), '']) {
+    assert.throws(
+      () => resolveBuilderServiceNamespace(mockCache, defaultMap, invalidOntology),
+      (err: unknown) => err instanceof Error && err.name === 'ZodError',
+      `Expected malformed _ontology ${JSON.stringify(invalidOntology)} to be rejected`,
+    );
+  }
+  assert.equal(cacheGets, 0, 'Malformed _ontology must never call serviceCache.get(...)');
+  const resolvedValid = resolveBuilderServiceNamespace(mockCache, defaultMap, 'CustomOntology2');
+  assert.equal(cacheGets, 1);
+  assert.equal(resolvedValid.get('CustomOntology2'), true);
+
+  const malformedOntologyMcp = await builderClient.callTool({
+    name: 'ontology_list_training_runs',
+    arguments: { _ontology: '../evil' },
+  });
+  assert.equal(malformedOntologyMcp.isError, true, 'Live /mcp/builder must reject malformed _ontology');
 
   // Beta member token on /mcp sees ZERO Compute/ML builder tools and is rejected with 403 on /mcp/builder
   const beta = await gateway.login('f020-beta-member', 'f020-beta@example.test');
