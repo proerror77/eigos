@@ -1,0 +1,34 @@
+[Unit]
+Description=EIGOS MultiLegTrip ML Compute Service (replan ranker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eigos
+Group=eigos
+WorkingDirectory=/opt/eigos/current
+EnvironmentFile=/etc/eigos/ml-compute.env
+# Installed VM layout (deploy/vm/install.mjs merges solution/apps/** into /opt/eigos/current/apps/**).
+# For a direct git-checkout build on the host, point ExecStart at /opt/eigos/current/dist/apps/compute-ml/main.js.
+ExecStart=/usr/bin/node /opt/eigos/current/apps/compute-ml/main.js
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/eigos/ml-artifacts
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

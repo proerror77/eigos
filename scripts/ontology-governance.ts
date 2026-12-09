@@ -221,6 +221,11 @@ export const HIDDEN_PROVENANCE_PROPERTIES = new Set<string>([
   'approvalDigest',
   'profileDigest',
   'addressDigest',
+  'lastComputeInvocationId',
+  'lastModelArtifactDigest',
+  'lastModelName',
+  'lastModelVersion',
+  'lastModelBindingId',
 ]);
 
 const REQUIRED_INTERFACE_IMPLEMENTATIONS: ReadonlyArray<{ objectType: string; interfaceType: string }> = [
