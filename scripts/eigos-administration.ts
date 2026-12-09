@@ -20,6 +20,7 @@ import { ontologyName } from '../packages/ontology/schema.js';
 import { accountCommand } from './account-command.js';
 import { amapRideAccountResources } from '../packages/ontology/amap-ride.js';
 import { amapObservationAccountResources } from '../packages/ontology/amap-observations.js';
+import { multiLegTripAccountResources } from '../packages/ontology/multi-leg-trip.js';
 
 const command = process.argv[2];
 const document = businessDefinition;
@@ -51,6 +52,20 @@ const signupMode = () => z.enum(['open', 'invite', 'closed']).default('invite').
         await db.query(`INSERT INTO ${db.schema}.resource_grants(subject,resource,permission)
           SELECT $1,resource,permission FROM jsonb_to_recordset($2::jsonb) AS g(resource text,permission text)
           ON CONFLICT DO NOTHING`, ['group:' + accountActionsGroup, JSON.stringify(grants)]);
+        console.log(JSON.stringify({ release: active.release, grants: grants.length }));
+      } else if (args[0] === 'grant-multi-leg-trip') {
+        const active = await metadata.active('Eigos');
+        const grants = businessGrants(active).filter(grant => multiLegTripAccountResources.has(grant.resource));
+        if (grants.length !== multiLegTripAccountResources.size) throw new Error('The published MultiLegTrip Action contract is incomplete');
+        let subject = 'group:' + accountActionsGroup;
+        if (args[1]) {
+          const account = await new Accounts(db, signupMode()).find(z.union([z.email(), z.string().regex(/^[a-f0-9]{64}$/)]).parse(args[1]));
+          if (account?.status !== 'active') throw new Error('An active Beta account is required');
+          subject = 'account-actions:' + account.owner;
+        }
+        await db.query(`INSERT INTO ${db.schema}.resource_grants(subject,resource,permission)
+          SELECT $1,resource,permission FROM jsonb_to_recordset($2::jsonb) AS g(resource text,permission text)
+          ON CONFLICT DO NOTHING`, [subject, JSON.stringify(grants)]);
         console.log(JSON.stringify({ release: active.release, grants: grants.length }));
       } else if (args[0] === 'applications') {
         const offset = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).parse(args[1] ?? 0);

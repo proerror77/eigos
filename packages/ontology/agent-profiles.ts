@@ -19,6 +19,12 @@ import {
   amapDrivingEstimateType, amapObservations, amapPointType, observeAmapDrivingAction,
 } from './amap-observations.js';
 import { partnerRideServices } from './partner-rides.js';
+import {
+  multiLegTripActions,
+  multiLegTripFunctionNames,
+  multiLegTripStatusLogType,
+  multiLegTripType,
+} from './multi-leg-trip.js';
 import type { OntologyDocument } from './schema.js';
 
 export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
@@ -320,6 +326,41 @@ export const businessAgentProfiles: AgentProfile[] = [
     functions: ['readCalendarJourney', 'readFlightWatch', 'readDidiRideWatch'],
     instructions: [
       { function: 'readCalendarJourney', text: 'Use the original journey reference to read the current reminder. Starting or stopping monitoring requires the PA to explicitly submit the corresponding Action with the selected event identities.' },
+    ],
+  },
+  {
+    apiName: 'MultiLegTripPlanning',
+    terms: [
+      '多段行程', '多城行程', '多日行程', '跨城旅行', '出差行程', '联程行程', '延误联动',
+      'multi-leg trip', 'multi-city trip', 'multi-day trip', 'trip planner', 'cascading delay',
+    ],
+    objects: [multiLegTripType, multiLegTripStatusLogType],
+    actions: Object.values(multiLegTripActions),
+    functions: [
+      multiLegTripFunctionNames.validate,
+      multiLegTripFunctionNames.simulateDelay,
+      multiLegTripFunctionNames.exportIcs,
+      multiLegTripFunctionNames.buildHandoffs,
+    ],
+    instructions: [
+      {
+        action: multiLegTripActions.create,
+        function: multiLegTripFunctionNames.validate,
+        text: 'Create an owner-isolated MultiLegTrip with flights, hotels, ground transfers, confirmed Peer A2A dinners, and activities. Validate continuity, post-flight buffers, overlaps, city transitions, and hotel check-in/check-out gaps without making external bookings or calendar writes.',
+      },
+      {
+        action: multiLegTripActions.applyReplanProposal,
+        function: multiLegTripFunctionNames.simulateDelay,
+        text: 'Simulate cascading delay or cancellation impacts first with simulateMultiLegTripDelay to obtain the canonical SHA-256 termsDigest. Present per-leg remediations to the user and apply only the exact verified termsDigest and revision through ApplyTripReplanProposal.',
+      },
+      {
+        function: multiLegTripFunctionNames.exportIcs,
+        text: 'Export a unified RFC 5545 .ics calendar bundle covering all non-canceled legs with deterministic UIDs and zero external calendar writes.',
+      },
+      {
+        function: multiLegTripFunctionNames.buildHandoffs,
+        text: 'Generate structured Route 1 FlyAI flight/hotel search queries and DiDi ride estimate parameters per leg so the PA can execute supplier handoffs without re-typing details.',
+      },
     ],
   },
 ];

@@ -6,6 +6,13 @@ import { tableCheckReservations, tableCheckReservationType } from '../../ontolog
 import { merchantAgentBookingType, merchantAgentDefinition, merchantAgentStatus, merchantAgentType } from '../../ontology/merchant-agents.js';
 import { scheduleJourneyDefinition } from '../../ontology/schedule-journey.js';
 import { itineraryDefinition, itineraryType } from '../../ontology/itinerary-continuity.js';
+import {
+  multiLegTripActions,
+  multiLegTripDefinition,
+  multiLegTripStatusLogType,
+  multiLegTripStatusSchema,
+  multiLegTripType,
+} from '../../ontology/multi-leg-trip.js';
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
 import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
@@ -204,7 +211,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '63',
+    version: '64',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -238,6 +245,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     amapRideDefinition,
     scheduleJourneyDefinition,
     itineraryDefinition,
+    multiLegTripDefinition,
     itineraryDecisionDefinition,
     eventTripDecisionDefinition,
     spatialSearchDefinition,
@@ -336,6 +344,7 @@ objectByName('SchedulePlan').properties.state = {
 addProcessLogs(businessDefinition, [
   ...[partnerRideTypes.trialQuote, partnerRideTypes.order, partnerRideTypes.payment].map(type => ({ type, property: 'state' })),
   { type: itineraryType, property: 'state' },
+  { type: multiLegTripType, property: 'status' },
   { type: itineraryDecisionType, property: 'state' },
   { type: eventTripDecisionType, property: 'state' },
   { type: rideWatchType, property: 'state' },
@@ -625,6 +634,24 @@ objectByName('MerchantAgentBookingStateLog').machinery = {
     { from: 'offered', to: 'canceled', action: 'CancelMerchantAgentBooking' },
     { from: 'unknown', to: 'confirmed', action: 'ReconcileMerchantAgentBooking' },
     { from: 'unknown', to: 'canceled', action: 'ReconcileMerchantAgentBooking' },
+  ],
+};
+
+objectByName(multiLegTripStatusLogType).machinery = {
+  states: multiLegTripStatusSchema.options.map(name => ({
+    name,
+    ...(name === 'completed' || name === 'canceled' ? { terminal: true } : {}),
+  })),
+  transitions: [
+    ...(['draft', 'active'] as const).map(to => ({ from: null, to, action: multiLegTripActions.create })),
+    ...(['draft', 'active', 'disrupted'] as const).flatMap(from => [
+      { from, to: 'disrupted', action: multiLegTripActions.upsertLeg },
+      ...(from === 'disrupted' ? [{ from, to: 'active', action: multiLegTripActions.upsertLeg }] : []),
+      { from, to: 'active', action: multiLegTripActions.applyReplanProposal },
+      { from, to: 'disrupted', action: multiLegTripActions.applyReplanProposal },
+      { from, to: 'canceled', action: multiLegTripActions.cancel },
+    ]),
+    { from: 'active', to: 'completed' },
   ],
 };
 
@@ -1108,6 +1135,9 @@ const stateDwellTargets: Record<string, number> = {
   attention: 900,
   risk: 600,
   due: 600,
+  draft: 3600,
+  active: 86400,
+  disrupted: 900,
   pending: 900,
 };
 
@@ -1411,8 +1441,8 @@ businessDefinition.typeGroups = [
   {
     apiName: 'Scheduling',
     displayName: '排程',
-    description: 'Resources, calendar availability and schedule plans',
-    objectTypes: scheduling.objectTypes.map(type => type.apiName),
+    description: 'Resources, calendar availability, schedule plans and multi-leg trips',
+    objectTypes: [...scheduling.objectTypes.map(type => type.apiName), multiLegTripType],
   },
   {
     apiName: 'Services',
