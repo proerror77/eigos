@@ -16,6 +16,11 @@ import {
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
 import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
+import {
+  approveHotelSimulationAction,
+  hotelSimulationApprovalDefinition,
+  hotelSimulationApprovalType,
+} from '../../ontology/hotel-simulation-approval.js';
 import { hotelTransferDefinition } from '../../ontology/hotel-transfer-decisions.js';
 import { decisionInterfaces } from '../../ontology/decision-definition.js';
 import { itineraryDecisionDefinition, itineraryDecisionType } from '../../ontology/itinerary-decisions.js';
@@ -64,7 +69,12 @@ import { amapRide, amapRideDefinition } from '../../ontology/amap-ride.js';
 import { didiReadDefinitions } from '../../ontology/didi-reads.js';
 import { partnerRideDefinitions } from '../../ontology/partner-rides.js';
 import { partnerRideLifecycle, partnerRideTypes, syntheticPartnerRideProcesses } from '../../ontology/partner-ride-lifecycle.js';
-import { didiOrderDefinitions, travelDefinition as travel } from '../../ontology/travel.js';
+import {
+  cancelDidiRideCommitmentAction,
+  confirmDidiRideCommitmentAction,
+  didiOrderDefinitions,
+  travelDefinition as travel,
+} from '../../ontology/travel.js';
 import { paymentsDefinition as payments } from '../../ontology/payments.js';
 import { diningEvidence, diningResearchFunctions } from '../../ontology/dining.js';
 import { dianpingResearchFunctions } from '../../ontology/dianping.js';
@@ -211,7 +221,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '65',
+    version: '66',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -265,6 +275,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     tableCheckReservations,
     merchantAgentDefinition,
     petRideDefinition,
+    hotelSimulationApprovalDefinition,
     hotelTransferDefinition,
     didiOrderDefinitions,
     didiInteractive.slice,
@@ -1422,6 +1433,196 @@ for (const type of [...businessDefinition.objectTypes, ...businessDefinition.int
   }));
 }
 
+/**
+ * 4 Palantir-grade privacy data compartments across EIGOS sensitive properties.
+ * Direct owner / Beta member reads (without LLM modelClearance) retain full access to
+ * their own records, while LLM egress (`Agent.run`) masks compartmented properties to
+ * `null` unless the target model is explicitly cleared via `model_clearances`, and
+ * non-local semantic embedders refuse protected data.
+ */
+export const EIGOS_PRIVACY_COMPARTMENTS = {
+  PII_IDENTITY: 'PII_IDENTITY',
+  PAYMENT_FINANCIAL: 'PAYMENT_FINANCIAL',
+  PRIVATE_LOCATION: 'PRIVATE_LOCATION',
+  CALENDAR_SCHEDULE: 'CALENDAR_SCHEDULE',
+} as const;
+export type EigosPrivacyCompartment =
+  (typeof EIGOS_PRIVACY_COMPARTMENTS)[keyof typeof EIGOS_PRIVACY_COMPARTMENTS];
+
+export const SENSITIVE_OBJECT_TYPES_REQUIRING_COMPARTMENTS: readonly string[] = [
+  'FliggyFlightBooking',
+  'FliggyHotelBooking',
+  'StripeLinkPaymentRequest',
+  'StripeSandboxOrder',
+  'CalendarAvailability',
+  'TableCheckReservation',
+  'DiningReservation',
+  'MerchantAgentBooking',
+  'LocalDeliveryCheckout',
+  'LocalDeliveryOrder',
+  'DidiRideOrder',
+  'DidiImmediateRide',
+  'DidiRideWatch',
+  'MultiLegTrip',
+];
+
+type PropertyClassificationSpec = {
+  sensitivity: 'INTERNAL' | 'CONFIDENTIAL' | 'RESTRICTED';
+  compartments: readonly EigosPrivacyCompartment[];
+};
+
+const confidentialCompartment = (
+  ...compartments: EigosPrivacyCompartment[]
+): PropertyClassificationSpec => ({
+  sensitivity: 'CONFIDENTIAL',
+  compartments: [...compartments].sort(),
+});
+const internalOperational: PropertyClassificationSpec = {
+  sensitivity: 'INTERNAL',
+  compartments: [],
+};
+
+const PII = EIGOS_PRIVACY_COMPARTMENTS.PII_IDENTITY;
+const PAY = EIGOS_PRIVACY_COMPARTMENTS.PAYMENT_FINANCIAL;
+const LOC = EIGOS_PRIVACY_COMPARTMENTS.PRIVATE_LOCATION;
+const CAL = EIGOS_PRIVACY_COMPARTMENTS.CALENDAR_SCHEDULE;
+
+const domainPropertyClassifications: Record<string, Record<string, PropertyClassificationSpec>> = {
+  FliggyFlightBooking: {
+    profileId: confidentialCompartment(PII),
+    profileDigest: confidentialCompartment(PII),
+    search: confidentialCompartment(CAL),
+    quote: confidentialCompartment(PAY),
+    outOrderNo: confidentialCompartment(PAY),
+    merchantOrderId: confidentialCompartment(PAY),
+    paid: confidentialCompartment(PAY),
+    approvalDigest: confidentialCompartment(PAY),
+  },
+  FliggyHotelBooking: {
+    selection: confidentialCompartment(PII, CAL),
+    profileDigest: confidentialCompartment(PII),
+    outOrderId: confidentialCompartment(PAY),
+    merchantOrderId: confidentialCompartment(PAY),
+    totalRoomPrice: confidentialCompartment(PAY),
+    amountMinor: confidentialCompartment(PAY),
+    currency: confidentialCompartment(PAY),
+    cancellation: confidentialCompartment(PAY),
+    approvalDigest: confidentialCompartment(PAY),
+    receipts: confidentialCompartment(PII),
+    checkIn: confidentialCompartment(CAL),
+    checkOut: confidentialCompartment(CAL),
+  },
+  StripeLinkPaymentRequest: {
+    amountMinor: confidentialCompartment(PAY),
+    currency: confidentialCompartment(PAY),
+    merchantOrderId: confidentialCompartment(PAY),
+    transactionId: confidentialCompartment(PAY),
+  },
+  StripeSandboxOrder: {
+    amountMinor: confidentialCompartment(PAY),
+    currency: confidentialCompartment(PAY),
+    sessionId: internalOperational,
+    merchantOrderId: internalOperational,
+  },
+  CalendarAvailability: {
+    exclusions: confidentialCompartment(CAL),
+    calendars: internalOperational,
+    windows: internalOperational,
+    busy: internalOperational,
+    start: internalOperational,
+    end: internalOperational,
+    timeZone: internalOperational,
+    sourceVersion: internalOperational,
+  },
+  TableCheckReservation: {
+    bookingId: confidentialCompartment(PII),
+    confirmationCode: confidentialCompartment(PII),
+    manageUrl: confidentialCompartment(PII),
+    receipts: confidentialCompartment(PII),
+    date: confidentialCompartment(CAL),
+    time: confidentialCompartment(CAL),
+    startsAt: confidentialCompartment(CAL),
+  },
+  DiningReservation: {
+    seating: confidentialCompartment(PII),
+    expiresAt: internalOperational,
+    bookingId: internalOperational,
+    verifiedBy: internalOperational,
+    receipts: internalOperational,
+    date: internalOperational,
+    time: internalOperational,
+  },
+  MerchantAgentBooking: {
+    receipts: confidentialCompartment(PII),
+    seating: confidentialCompartment(PII),
+    date: confidentialCompartment(CAL),
+    time: confidentialCompartment(CAL),
+  },
+  LocalDeliveryCheckout: {
+    discountMinor: confidentialCompartment(PAY),
+    deliveryTime: confidentialCompartment(CAL),
+    maxAmountMinor: internalOperational,
+    totalMinor: internalOperational,
+    fees: internalOperational,
+    orderIds: internalOperational,
+    supplierOrders: internalOperational,
+  },
+  LocalDeliveryOrder: {
+    amountMinor: confidentialCompartment(PAY),
+    nativeOrderId: internalOperational,
+  },
+  DidiRideOrder: {
+    cancellationReceipt: confidentialCompartment(PAY),
+    receipts: confidentialCompartment(PII),
+    originName: confidentialCompartment(LOC),
+    destinationName: confidentialCompartment(LOC),
+    city: confidentialCompartment(LOC),
+    pickupAt: confidentialCompartment(CAL),
+    estimatedAmountMinor: confidentialCompartment(PAY),
+    currency: confidentialCompartment(PAY),
+    orderId: internalOperational,
+  },
+  DidiImmediateRide: {
+    pickup: confidentialCompartment(LOC),
+    destination: confidentialCompartment(LOC),
+    selectedFare: confidentialCompartment(PAY),
+    updatedEstimateMinor: internalOperational,
+    approvedQuote: internalOperational,
+  },
+  DidiRideWatch: {
+    driver: confidentialCompartment(PII),
+    trackSeries: confidentialCompartment(LOC),
+    arrival: confidentialCompartment(LOC, CAL),
+    arrivalAt: confidentialCompartment(CAL),
+  },
+  MultiLegTrip: {
+    legs: confidentialCompartment(CAL, LOC),
+    replanProposals: confidentialCompartment(CAL),
+    homeTimeZone: confidentialCompartment(CAL),
+    startDate: confidentialCompartment(CAL),
+    endDate: confidentialCompartment(CAL),
+  },
+  [hotelSimulationApprovalType]: {
+    approvedBy: confidentialCompartment(PII),
+    checkIn: confidentialCompartment(CAL),
+    estimatedArrival: confidentialCompartment(CAL),
+  },
+};
+
+for (const [objectName, fields] of Object.entries(domainPropertyClassifications)) {
+  const obj = objectByName(objectName);
+  for (const [propName, label] of Object.entries(fields)) {
+    const prop = obj.properties[propName];
+    if (!prop) {
+      throw new Error(`Unknown classified property ${objectName}.${propName}`);
+    }
+    prop.classification = {
+      sensitivity: label.sensitivity,
+      compartments: [...label.compartments],
+    };
+  }
+}
+
 // TypeGroups covering 100% of business ObjectTypes (assigned AFTER all domains are composed).
 businessDefinition.typeGroups = [
   {
@@ -1441,8 +1642,8 @@ businessDefinition.typeGroups = [
   {
     apiName: 'Scheduling',
     displayName: '排程',
-    description: 'Resources, calendar availability, schedule plans and multi-leg trips',
-    objectTypes: [...scheduling.objectTypes.map(type => type.apiName), multiLegTripType],
+    description: 'Resources, calendar availability, schedule plans, simulation approvals and multi-leg trips',
+    objectTypes: [...scheduling.objectTypes.map(type => type.apiName), multiLegTripType, hotelSimulationApprovalType],
   },
   {
     apiName: 'Services',
@@ -1579,11 +1780,13 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
   ],
   cancellation: [
     'CancelFliggyHotelBooking',
+    'CancelFliggyHotelStay',
     'CloseFliggyFlightBooking',
     'CancelDiningTestReservation',
     'CancelTableCheckReservation',
     'CancelMerchantAgentBooking',
     'CancelDidiRideOrder',
+    cancelDidiRideCommitmentAction,
     'CancelSyntheticPartnerRide',
   ],
   external_mutation: [
@@ -1598,6 +1801,7 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'SubmitLocalDeliveryOrder',
     'SelectHemaDeliveryWindow',
     'CreateFliggyHotelBooking',
+    'ConfirmFliggyHotelStay',
     'CreateFliggyFlightBooking',
     'SubmitDiningTestReservation',
     'ConfirmTableCheckReservation',
@@ -1607,6 +1811,7 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'RecordPetRideReceipt',
     'BookDidiImmediateRide',
     'BookDidiRideWithEndpoints',
+    confirmDidiRideCommitmentAction,
     'BookSyntheticPartnerRide',
   ],
   external_read: [
@@ -1626,6 +1831,7 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'ReconcileDidiImmediateRide',
     'StartDidiRideWatch',
     'CheckDidiRideWatch',
+    'RecordDidiDriverPosition',
     'StartBookedFlightWatch',
     'StartFlightWatch',
     'CheckFlightWatch',
@@ -1725,6 +1931,7 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'ApplyTripReplanProposal',
     'StageScheduleRecommendation',
     'StageDiningActivity',
+    approveHotelSimulationAction,
     'SavePersonalPlace',
     'AttachPersonalPlaceLocation',
     'BindTripHotelBooking',

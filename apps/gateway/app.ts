@@ -162,7 +162,7 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
     },
     taskRead: name => ['readCalendarJourney', 'readFlightWatch', 'readDidiRideWatch'].includes(name),
     mountTasks(app, tasks, metadata, principal, publicTask) {
-      const hotelWorkflows = new HotelWorkflows(db, metadata, capabilities.functions);
+      const hotelWorkflows = new HotelWorkflows(db, metadata, capabilities.functions, capabilities.actions);
       app.post('/tasks/:id/hotel-simulation-approval', async (req, res) => {
         res.json(await hotelWorkflows.approve(principal(req), { ...req.body, taskId: req.params.id }));
       });

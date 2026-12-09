@@ -98,6 +98,9 @@ async function prepare(withHotel = false, definition = document) {
       selection: { standardHotelId: '103', itemId: '104', ratePlanId: '105', checkIn: '2030-01-02',
         checkOut: '2030-01-03', arrivalTime: '15:00', checkOutTime: '12:00', rooms: 1,
         adultsPerRoom: 1, profileId: 'synthetic-profile' },
+      commitmentState: 'confirmed', termsDigest: digest('fixture-room'), receipts: [],
+      hotelName: 'Verified fixture hotel', city: 'Shanghai', checkIn: '2030-01-02', checkOut: '2030-01-03',
+      rooms: 1, guests: 1,
     });
     await apply('BindTripHotelBooking', { plan: p.plan, trip, booking, revision: (await graph.read(trip)).revision });
   }
@@ -569,6 +572,8 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
       id: orderRef.id, name: 'Original order', orderId, status: 'Created',
       state: 'created', independentRead: false, evidence: 'synthetic', observedAt,
       contentDigest: digest(orderId), bindingId: 'synthetic',
+      commitmentState: 'confirmed', termsDigest: digest(orderId), receipts: [],
+      originName: 'Fixture origin', destinationName: 'Fixture destination', city: 'Shanghai',
     } }], 'DidiRideOrders', observedAt);
     await graph.link({ type: 'TripOrder', from: booked, to: orderRef });
     const staleOrderId = 'stale-didi-order', staleOrder = { type: 'DidiRideOrder', id: digest(['synthetic', staleOrderId]) };
@@ -577,6 +582,8 @@ test('a committed cancellation finds only its dependent trips and suspends dispa
       id: staleOrder.id, name: 'Previously verified original order', orderId: staleOrderId, status: 'Reported',
       state: 'reported', independentRead: true, evidence: 'synthetic', observedAt: staleAt,
       contentDigest: digest(staleOrderId), bindingId: 'synthetic',
+      commitmentState: 'confirmed', termsDigest: digest(staleOrderId), receipts: [],
+      originName: 'Fixture origin', destinationName: 'Fixture destination', city: 'Shanghai',
     } }], 'DidiRideOrders', staleAt);
     await graph.link({ type: 'TripOrder', from: stale, to: staleOrder });
     const query = f.provider.source.orders!.query.bind(f.provider.source.orders!);

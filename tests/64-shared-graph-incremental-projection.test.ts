@@ -86,6 +86,15 @@ function makeFliggyHotelBooking(
     independentRead: true,
     authority: 'c'.repeat(64),
     profileDigest: 'd'.repeat(64),
+    commitmentState: state === 'canceled' ? 'canceled' as const : state === 'confirmed' ? 'confirmed' as const : 'held' as const,
+    termsDigest: 'b'.repeat(64),
+    receipts: [],
+    hotelName: 'Shanghai Bund Synthetic Hotel',
+    city: 'Shanghai',
+    checkIn: '2026-12-10',
+    checkOut: '2026-12-12',
+    rooms: 1,
+    guests: 2,
   };
 }
 

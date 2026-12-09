@@ -368,12 +368,51 @@ async function storeRoute(graph: Objects, ride: ObjectRef, endpoints: ResolvedRi
   await graph.linkBatch([...rideEndpointLinks(route, endpoints), { type: immediateRideRouteLink, from: ride, to: route }]);
 }
 
-async function storeOrder(graph: Objects, ride: ObjectRef, order: { value: RideOrder; bindingId: string }, sourceAuthority: Fields['sourceAuthority']) {
+function didiOrderCommitmentState(order: RideOrder) {
+  const normalized = order.status.toLowerCase();
+  if (normalized.includes('cancel') || normalized.includes('closed') || normalized.includes('close')) return 'canceled';
+  if (normalized.includes('complete') || normalized.includes('finish') || normalized.includes('paid')) return 'fulfilled';
+  if (order.state === 'unknown') return 'unknown';
+  return 'confirmed';
+}
+
+function rideCommitmentFields(
+  order: { value: RideOrder; bindingId: string },
+  fields: Fields,
+) {
+  const originName = (fields.pickup?.name ?? '').trim().slice(0, 160) || 'Pickup';
+  const destinationName = (fields.destination?.name ?? '').trim().slice(0, 160) || 'Destination';
+  const city = (fields.pickup?.city ?? fields.destination?.city ?? '').trim().slice(0, 160) || 'CN';
+  const rawDigest = fields.approvedQuote?.quoteDigest ?? order.value.contentDigest;
+  const termsDigest = /^[a-f0-9]{64}$/.test(rawDigest) ? rawDigest : digest([order.bindingId, order.value.orderId]);
+  const vehicleClass = fields.selectedFare?.category?.trim().slice(0, 160);
+  const estimatedAmountMinor = fields.selectedFare?.amountMinor;
+  const currency = fields.selectedFare?.currency && /^[A-Z]{3}$/.test(fields.selectedFare.currency)
+    ? fields.selectedFare.currency
+    : undefined;
+  return {
+    commitmentState: didiOrderCommitmentState(order.value),
+    termsDigest,
+    receipts: [],
+    originName,
+    destinationName,
+    city,
+    ...(vehicleClass ? { vehicleClass } : {}),
+    ...(typeof estimatedAmountMinor === 'number' && Number.isSafeInteger(estimatedAmountMinor) && estimatedAmountMinor >= 0
+      ? { estimatedAmountMinor } : {}),
+    ...(currency ? { currency } : {}),
+  };
+}
+
+async function storeOrder(graph: Objects, ride: ObjectRef, order: { value: RideOrder; bindingId: string }, fields: Fields) {
   const ref = { type: 'DidiRideOrder', id: digest([order.bindingId, order.value.orderId]) };
   const [original] = await graph.follow(ride, 'order');
   if (original && original.ref.id !== ref.id) throw new Conflict('DiDi order differs from the original booking');
+  const orderModelProps = graph.model.object(ref.type).properties;
   await graph.ingestBatch([{ ref, properties: { id: ref.id, name: 'Original ride order', ...order.value, bindingId: order.bindingId,
-    ...(graph.model.object(ref.type).properties.sourceAuthority ? { sourceAuthority } : {}) } }],
+    ...(orderModelProps.sourceAuthority ? { sourceAuthority: fields.sourceAuthority } : {}),
+    ...(orderModelProps.commitmentState ? rideCommitmentFields(order, fields) : {}),
+  } }],
     'DidiRideOrders', order.value.observedAt);
   if (!original) await graph.link({ type: immediateOrderLink, from: ride, to: ref });
 }
@@ -390,7 +429,7 @@ async function storeNewRide(graph: Objects, ride: ObjectRef, taskId: string, fie
   if (approvalRequestId && graph.model.links.has(immediateApprovalLink))
     await graph.link({ type: immediateApprovalLink, from: ride, to: actionConfirmationRef(approvalRequestId) });
   if (endpoints) await storeRoute(graph, ride, endpoints, fields.pickup!, fields.destination!);
-  if (order) await storeOrder(graph, ride, order, fields.sourceAuthority);
+  if (order) await storeOrder(graph, ride, order, fields);
 }
 
 function projectReconciliation(context: FunctionContext, ride: ObjectRef, originalTaskId: string, fields: Fields,
@@ -410,7 +449,7 @@ function projectReconciliation(context: FunctionContext, ride: ObjectRef, origin
         await assertCurrent?.();
         if (endpoints && !(await graph.follow(ride, 'route')).length)
           await storeRoute(graph, ride, endpoints, fields.pickup!, fields.destination!);
-        await storeOrder(graph, ride, order, fields.sourceAuthority);
+        await storeOrder(graph, ride, order, fields);
         await graph.edit(ride, row.revision, { ...fields,
           ...(endpoints && savedRideRevisions(endpoints) ? { locationClassification: privateLocation } : {}) });
       }

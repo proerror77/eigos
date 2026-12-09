@@ -11,6 +11,14 @@ import {
   sha256Digest,
   toFunctionName,
 } from './primitives.js';
+import {
+  commitmentApproval,
+  commitmentContact,
+  commitmentState,
+  hotelStayTerms,
+  observedReceipt,
+  termsDigest,
+} from './network-contract.js';
 import { travelBookingInterfaceName, travelBookingPropertyNames } from './order-contracts.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 import { observationStatus } from './watch-contract.js';
@@ -46,6 +54,13 @@ export const fliggyHotelBookingRef = z.strictObject({ booking: objectRefSchema }
 export const fliggyHotelBookingApproval = fliggyHotelBookingRef.extend({
   approvedDigest: sha256Digest,
   amountMinor: cents,
+});
+export const fliggyHotelStayConfirmInput = fliggyHotelBookingRef.extend({
+  approval: commitmentApproval,
+  contact: commitmentContact,
+});
+export const fliggyHotelStayCancelInput = fliggyHotelBookingRef.extend({
+  reason: z.string().trim().min(1).max(200),
 });
 export const fliggyHotelBookingState = z.enum([
   'previewed', 'awaiting_payment', 'pending_confirmation', 'confirmed', 'completed',
@@ -88,6 +103,10 @@ export const hotelBookingActions = [
     'Notify Fliggy of independently recorded buyer payment for the original hotel order.'],
   ['CancelFliggyHotelBooking', toFunctionName('CancelFliggyHotelBooking'), fliggyHotelBookingApproval,
     'Cancel the original hotel order if its reviewed policy allows free cancellation.'],
+  ['ConfirmFliggyHotelStay', toFunctionName('ConfirmFliggyHotelStay'), fliggyHotelStayConfirmInput,
+    'Confirm a reviewed Fliggy hotel booking through the EigosNetwork HotelStay contract, validating approved termsDigest and recording an observed receipt.'],
+  ['CancelFliggyHotelStay', toFunctionName('CancelFliggyHotelStay'), fliggyHotelStayCancelInput,
+    'Cancel a Fliggy hotel booking through the EigosNetwork HotelStay contract if its reviewed policy allows free cancellation.'],
 ] as const;
 
 export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'functionTypes' | 'actionTypes'> = {
@@ -104,6 +123,56 @@ export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'func
           required: false,
           schema: jsonSchema(observationStatus),
         },
+        commitmentState: {
+          description: 'Normalized EigosNetwork Commitment lifecycle state projected from Fliggy hotel order state.',
+          required: false,
+          schema: jsonSchema(commitmentState),
+        },
+        termsDigest: {
+          description: 'SHA-256 digest of exact reviewed hotel stay terms bound to approvals and receipts.',
+          required: false,
+          schema: jsonSchema(termsDigest),
+        },
+        receipts: {
+          description: 'Chronological observed EigosNetwork commitment receipts for this hotel stay.',
+          required: false,
+          schema: jsonSchema(z.array(observedReceipt).max(20)),
+        },
+        hotelName: {
+          description: 'Hotel property name aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.hotelName),
+        },
+        city: {
+          description: 'Hotel city name aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.city),
+        },
+        checkIn: {
+          description: 'Local check-in date (YYYY-MM-DD) aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.checkIn),
+        },
+        checkOut: {
+          description: 'Local check-out date (YYYY-MM-DD) aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.checkOut),
+        },
+        rooms: {
+          description: 'Number of booked rooms aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.rooms),
+        },
+        guests: {
+          description: 'Total guest count aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.guests),
+        },
+        roomType: {
+          description: 'Room category or rate plan label aligned with EigosNetwork HotelStay.',
+          required: false,
+          schema: jsonSchema(hotelStayTerms.shape.roomType.unwrap()),
+        },
       },
       interfaces: {
         [travelBookingInterfaceName]: {
@@ -111,6 +180,38 @@ export const fliggyHotelDefinition: Pick<OntologyDocument, 'objectTypes' | 'func
           links: {},
           actions: {
             refresh: { action: 'RefreshFliggyHotelBooking', parameters: { booking: 'booking' } },
+          },
+        },
+        NetHotelStay: {
+          properties: {
+            state: 'commitmentState',
+            termsDigest: 'termsDigest',
+            expiresAt: 'expiresAt',
+            receipts: 'receipts',
+            hotelName: 'hotelName',
+            city: 'city',
+            checkIn: 'checkIn',
+            checkOut: 'checkOut',
+            rooms: 'rooms',
+            guests: 'guests',
+            roomType: 'roomType',
+            amountMinor: 'amountMinor',
+            currency: 'currency',
+          },
+          links: {},
+          actions: {
+            confirm: {
+              action: 'ConfirmFliggyHotelStay',
+              parameters: { commitment: 'booking', approval: 'approval', contact: 'contact' },
+            },
+            cancel: {
+              action: 'CancelFliggyHotelStay',
+              parameters: { commitment: 'booking', reason: 'reason' },
+            },
+            reconcile: {
+              action: 'RefreshFliggyHotelBooking',
+              parameters: { commitment: 'booking' },
+            },
           },
         },
       },

@@ -1,7 +1,14 @@
 import { z } from 'zod';
 import { Conflict, NotFound, digest, requireScope, type Principal } from '../../core/identity.js';
 import { actionCallSchema, functionCallSchema } from '../../ontology/invocation.js';
-import type { Actions } from '../../runtime/actions.js';
+import {
+  approveHotelSimulationAction,
+  approveHotelSimulationFunction,
+  hotelApprovalSchema,
+  hotelSimulationApprovalPlanLink,
+  hotelSimulationApprovalType,
+} from '../../ontology/hotel-simulation-approval.js';
+import { Actions } from '../../runtime/actions.js';
 import type { Task, Tasks } from '../../runtime/tasks.js';
 import { objectRefSchema, type FunctionDependencies, type ObjectRef } from '../../ontology/schema.js';
 import { hotelSearchInput } from '../../ontology/service-contracts.js';
@@ -10,13 +17,22 @@ import { Access, type Requirement } from '../../runtime/access.js';
 import type { AgentTool } from '../../runtime/agent.js';
 import type { AgentTaskWorkflow } from '../../runtime/agent-task.js';
 import type { Database, Sql } from '../../runtime/database.js';
-import type { Functions } from '../../runtime/functions.js';
-import type { Metadata, PublishedOntology } from '../../runtime/metadata.js';
+import { appendTrace } from '../../runtime/execution-trace.js';
+import type { FunctionContext, FunctionHandler, Functions } from '../../runtime/functions.js';
+import { Metadata, type PublishedOntology } from '../../runtime/metadata.js';
 import { Objects } from '../../runtime/objects.js';
 import { Scenarios } from '../../runtime/scenarios.js';
 import { lockEdits } from '../../runtime/scenario-store.js';
 import { insertWorkflowRecord, readWorkflowRecord } from '../../runtime/workflow-records.js';
 import { checkWorkflowDependencies } from '../../runtime/workflow-compatibility.js';
+
+export {
+  approveHotelSimulationAction,
+  approveHotelSimulationFunction,
+  hotelApprovalSchema,
+  hotelSimulationApprovalPlanLink,
+  hotelSimulationApprovalType,
+};
 
 const objects = z.object({
   ref: objectRefSchema,
@@ -123,13 +139,6 @@ const reviewSchema = z.strictObject({
       slackSeconds: z.number().int().nonnegative(),
     })
     .optional(),
-});
-export const hotelApprovalSchema = z.strictObject({
-  taskId: z.uuid(),
-  scenarioId: z.uuid(),
-  revision: z.number().int().positive(),
-  snapshot: z.string().regex(/^[a-f0-9]{64}$/),
-  decision: z.literal('approve-simulation'),
 });
 
 export const hotelWorkflowGuidance = 'For this hotel itinerary, use the Ontology tools to produce a validated SchedulePlan in a persisted Scenario. Retrieve the selected hotel for the requested date, resolve both places through the location source, read the authoritative driving estimate, and link the hotel and one travel activity. Complete with the authoritative plan result. The server derives a reusable workflow and requests separate approval before saving it or simulating execution.';
@@ -528,11 +537,15 @@ export async function replayHotelWorkflow(tools: ReadonlyMap<string, AgentTool>,
 }
 
 export class HotelWorkflows {
+  private readonly actions: Actions;
   constructor(
     private readonly db: Database,
     private readonly metadata: Metadata,
     private readonly functions: Functions,
-  ) {}
+    actions?: Actions,
+  ) {
+    this.actions = actions ?? new Actions(db, functions);
+  }
 
   async beginTrace(task: Task, tasks: Tasks, actions: Actions, access: Access, model: PublishedOntology) {
     const eventSchema = z.object({ tool: z.string(), input: z.unknown(), output: z.unknown() });
@@ -719,6 +732,32 @@ export class HotelWorkflows {
     requireScope(principal, 'ontology:write');
     const input = hotelApprovalSchema.parse(raw),
       signal = AbortSignal.timeout(20_000);
+    const activeModel = await this.metadata.active('Eigos');
+    if (activeModel.actions.has(approveHotelSimulationAction)) {
+      const access = await Access.load(this.db, principal, undefined, [activeModel.document.id]);
+      const requestId = `hotel-simulation-approval:${digest([input.taskId, input.scenarioId, input.revision, input.snapshot])}`;
+      await this.actions.apply(
+        access,
+        activeModel,
+        approveHotelSimulationAction,
+        input,
+        requestId,
+        undefined,
+        undefined,
+        signal,
+      );
+      const updated = (
+        await this.db.withOwner(principal.owner, () =>
+          this.db.query(
+            `SELECT result FROM ${this.db.schema}.tasks WHERE id=$1 AND owner=$2 AND state='completed'`,
+            [input.taskId, principal.owner],
+          ),
+        )
+      ).rows[0];
+      const approved = reviewSchema.safeParse(updated?.result?.hotelWorkflow);
+      if (!approved.success) throw new NotFound('This task has no hotel itinerary to approve');
+      return publicHotelReview(approved.data);
+    }
     return this.db.transaction(async (client) => {
       const row = (
         await this.db.query(
@@ -795,6 +834,148 @@ export class HotelWorkflows {
     });
   }
 
+  /**
+   * Governed edit-Function execution body invoked by `Actions.apply('ApproveHotelItinerarySimulation')`.
+   * Executes inside the Action transaction (`graph.client`), creating a `HotelSimulationApproval`
+   * object (recording `edit_history`), appending an `execution_trace` approval record, saving the
+   * workflow recipe, and updating `tasks.result.hotelWorkflow` atomically.
+   */
+  async commitSimulationApproval(
+    raw: unknown,
+    context: FunctionContext,
+  ): Promise<ObjectRef> {
+    if (!context.edit || context.objects.model.scenario) {
+      throw new Conflict('Approve hotel itinerary simulation through a live Ontology Action');
+    }
+    const input = hotelApprovalSchema.parse(raw);
+    const approvalRef: ObjectRef = {
+      type: hotelSimulationApprovalType,
+      id: digest([hotelSimulationApprovalType, input.taskId]),
+    };
+    return context.edit(approvalRef, async (graph) => {
+      const client = graph.client;
+      const owner = context.principal.owner;
+      const model = graph.model;
+      const row = (
+        await this.db.query(
+          `SELECT release,result,result_permissions FROM ${this.db.schema}.tasks
+        WHERE id=$1 AND owner=$2 AND state='completed' FOR UPDATE`,
+          [input.taskId, owner],
+          client,
+        )
+      ).rows[0];
+      const parsed = reviewSchema.safeParse(row?.result?.hotelWorkflow);
+      if (!parsed.success) throw new NotFound('This task has no hotel itinerary to approve');
+      const review = parsed.data;
+      const permissions = row!.result_permissions as Requirement[] | null;
+      if (!permissions || !(await graph.access.canReturn(permissions, client)))
+        throw new Conflict('Task result access changed');
+      if (
+        review.scenarioId !== input.scenarioId ||
+        review.revision !== input.revision ||
+        review.snapshot !== input.snapshot
+      ) {
+        throw new Conflict('Approval must reference the reviewed Scenario revision and snapshot');
+      }
+      graph.access.action(model, 'CommitSchedulePlan');
+      if (model.release !== row!.release) throw new Conflict('The active Ontology changed since review');
+      const existingApproval = await graph.read(approvalRef).catch((error) => {
+        if (error instanceof NotFound) return null;
+        throw error;
+      });
+      if (review.status === 'simulated' && existingApproval) return;
+      const view = await new Scenarios(this.db).view(graph.access, model, review.scenarioId, client);
+      const scenario = (
+        await this.db.query(
+          `SELECT revision,kind FROM ${this.db.schema}.scenarios WHERE id=$1 AND owner=$2 FOR UPDATE`,
+          [review.scenarioId, owner],
+          client,
+        )
+      ).rows[0];
+      if (Number(scenario?.revision) !== review.revision || scenario?.kind !== 'persisted')
+        throw new Conflict('Scenario changed since review');
+      const current = await this.readInputs(
+        view,
+        graph.access,
+        review.plan,
+        review.hotel,
+        review.travel,
+        context.signal,
+        client,
+      );
+      if (current.snapshot !== review.snapshot)
+        throw new Conflict('Hotel, route or calendar evidence changed since review');
+      const workflowId = review.workflowId ?? input.taskId;
+      if (review.workflowId) await this.load(model, owner, review.workflowId, client);
+      else
+        await insertWorkflowRecord(this.db, client, {
+          id: workflowId,
+          owner,
+          ontology: model.document.id,
+          name: '酒店行程 · ' + current.offer.properties.name,
+          body: review.recipe,
+        });
+      const estimatedArrival =
+        Date.parse(current.activity.start) + current.route.travel.properties.durationSeconds * 1000;
+      const receipt = review.receipt ?? {
+        approvedBy: owner,
+        approvedAt: new Date().toISOString(),
+        mode: 'synthetic' as const,
+        executed: false as const,
+        bookable: false as const,
+        estimatedArrival: new Date(estimatedArrival).toISOString(),
+        slackSeconds: Math.floor((Date.parse(current.activity.end) - estimatedArrival) / 1000),
+      };
+      const approved = reviewSchema.parse({
+        ...review,
+        workflowId,
+        status: 'simulated',
+        receipt,
+      });
+      if (!existingApproval) {
+        await graph.create(approvalRef, {
+          id: approvalRef.id,
+          name: '酒店行程模拟审批 · ' + current.offer.properties.name,
+          taskId: input.taskId,
+          scenarioId: review.scenarioId,
+          revision: review.revision,
+          snapshot: review.snapshot,
+          workflowId,
+          checkIn: review.checkIn,
+          ...receipt,
+        });
+        await graph.link({ type: hotelSimulationApprovalPlanLink, from: approvalRef, to: review.plan });
+      }
+      context.signal.throwIfAborted();
+      await graph.access.refresh(client);
+      await appendTrace(
+        this.db,
+        {
+          owner,
+          release: model.release,
+          projection: model.projection,
+          taskId: input.taskId,
+          scenarioId: review.scenarioId,
+          ...(context.operationId ? { requestId: context.operationId } : {}),
+        },
+        {
+          kind: 'approval',
+          revision: review.revision,
+          snapshot: review.snapshot,
+          reviewer: owner,
+        },
+        client,
+        graph.access.dataRequirements(),
+      );
+      await this.db.query(
+        `UPDATE ${this.db.schema}.tasks SET result=jsonb_set(result,'{hotelWorkflow}',$2::jsonb),updated_at=now()
+        WHERE id=$1`,
+        [input.taskId, JSON.stringify(approved)],
+        client,
+      );
+    });
+  }
+
   async list(principal: Principal) {
     requireScope(principal, 'tasks:read');
     const model = await this.metadata.active('Eigos');
@@ -855,7 +1036,7 @@ export function hotelTaskWorkflow(functions: Functions): AgentTaskWorkflow {
       checkAction: (action, scenarioId) => checkHotelWorkflowAction(action, model, scenarioId),
       allowsAction: hotelWorkflowAllowsAction,
       async start() {
-        const workflows = new HotelWorkflows(tasks.db, metadata, functions);
+        const workflows = new HotelWorkflows(tasks.db, metadata, functions, actions);
         const trace = await workflows.beginTrace(task, tasks, actions, access, model);
         let recipe: Recipe | undefined;
         return {
@@ -872,4 +1053,17 @@ export function hotelTaskWorkflow(functions: Functions): AgentTaskWorkflow {
       },
     };
   };
+}
+
+export function hotelWorkflowFunctions(
+  db: Database,
+  getFunctions: () => Functions,
+): ReadonlyMap<string, FunctionHandler> {
+  const metadata = new Metadata(db);
+  return new Map<string, FunctionHandler>([
+    [
+      approveHotelSimulationFunction,
+      (raw, context) => new HotelWorkflows(db, metadata, getFunctions()).commitSimulationApproval(raw, context),
+    ],
+  ]);
 }

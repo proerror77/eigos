@@ -176,12 +176,35 @@ export function didiRideWatchFunctions(db: Database, resolveSource: SourceResolv
         const etaSeries = !orderCanceled && !hasExpired && progress && progress.etaMinutes !== null
           ? (value.etaSeries ?? { sync: 'didi-ride-eta', seriesId: watch.id, valueKind: 'numeric' as const, unit: 'min' })
           : undefined;
-        await graph.edit(watch, row.revision, { ...changes, ...(etaSeries ? { etaSeries } : {}) });
+        const pos = !orderCanceled && !hasExpired && progress?.position ? progress.position : undefined;
+        const trackSeries = pos
+          ? (value.trackSeries ?? { sync: 'didi-ride-track', seriesId: watch.id, crs: pos.crs ?? ('GCJ-02' as const) })
+          : undefined;
+        await graph.edit(watch, row.revision, {
+          ...changes,
+          ...(etaSeries ? { etaSeries } : {}),
+          ...(trackSeries ? { trackSeries } : {}),
+        });
         if (etaSeries && progress && progress.etaMinutes !== null) {
           await recordTimeSeriesPoints(db, graph, {
             sync: etaSeries.sync,
             seriesId: etaSeries.seriesId,
             points: [{ ts: progress.observedAt, value: progress.etaMinutes, observedAt: progress.observedAt }],
+          });
+        }
+        if (trackSeries && pos && progress) {
+          const pointTs = pos.observedAt ?? progress.observedAt;
+          await recordTimeSeriesPoints(db, graph, {
+            sync: trackSeries.sync,
+            seriesId: trackSeries.seriesId,
+            points: [{
+              ts: pointTs,
+              lat: pos.latitude,
+              lng: pos.longitude,
+              speed: pos.speed ?? null,
+              crs: trackSeries.crs,
+              observedAt: pointTs,
+            }],
           });
         }
         if (changes.nextCheckAt) await schedules.continueAt(graph, task, changes.nextCheckAt);
@@ -242,6 +265,44 @@ export function didiRideWatchFunctions(db: Database, resolveSource: SourceResolv
       const point = ridePosition.parse(await orders.driverPosition(orderId, ctx.signal));
       await source.assertCurrent();
       return point;
+    }],
+    ['recordDidiDriverPosition', async (raw, ctx) => {
+      const { watch } = rideWatchRef.parse(raw);
+      if (!ctx.edit || ctx.objects.model.scenario) throw new Conflict('Record driver position through a live Action');
+      const { value } = await watchRow(ctx.objects, watch);
+      if (!['driver_assigned', 'driver_arrived', 'in_trip'].includes(value.state) || Date.now() >= Date.parse(value.expiresAt))
+        throw new Conflict('Driver position requires a current ride');
+      const order = await linkedOrder(ctx.objects, watch);
+      if (isCanceled(order)) throw new Conflict('The original ride is canceled');
+      const { source, orders, orderId, authority } = await sourceFor(order.ref, ctx);
+      if (authority !== value.sourceAuthority || !orders.driverPosition) throw new Conflict('Current driver position is unavailable');
+      const point = ridePosition.parse(await orders.driverPosition(orderId, ctx.signal));
+      await source.assertCurrent();
+      return ctx.edit(watch, async graph => {
+        const latest = await watchRow(graph, watch);
+        if (!['driver_assigned', 'driver_arrived', 'in_trip'].includes(latest.value.state) || Date.now() >= Date.parse(latest.value.expiresAt))
+          throw new Conflict('Driver position requires a current ride');
+        if (isCanceled(await graph.read(order.ref))) throw new Conflict('The original ride is canceled');
+        const trackSeries = latest.value.trackSeries ?? {
+          sync: 'didi-ride-track',
+          seriesId: watch.id,
+          crs: 'GCJ-02' as const,
+        };
+        if (!latest.value.trackSeries) {
+          await graph.edit(watch, latest.row.revision, { trackSeries });
+        }
+        await recordTimeSeriesPoints(db, graph, {
+          sync: trackSeries.sync,
+          seriesId: trackSeries.seriesId,
+          points: [{
+            ts: point.observedAt,
+            lat: point.latitude,
+            lng: point.longitude,
+            crs: trackSeries.crs,
+            observedAt: point.observedAt,
+          }],
+        });
+      });
     }],
   ]);
 }

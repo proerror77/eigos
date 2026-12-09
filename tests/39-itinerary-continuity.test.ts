@@ -103,6 +103,8 @@ async function setup(booked: boolean, connected = false, sandbox = true, withSou
       id: rideOrder.id, name: 'Original synthetic ride', orderId: 'synthetic-order-id', status: 'Already booked',
       state: 'reported', independentRead: true, evidence: 'synthetic', observedAt: at(0),
       contentDigest: digest('original order proof'), bindingId: 'synthetic',
+      commitmentState: 'confirmed', termsDigest: digest('original order proof'), receipts: [],
+      originName: 'Synthetic airport', destinationName: 'Synthetic hotel', city: '上海市',
     });
     const flightWatch = { type: watchType, id: 'synthetic-flight-watch' };
     const settings = { flightNumber: 'MU5102', departureDate: at(0).slice(0,10), origin: 'PEK', destination: 'SHA', monitorUntil: at(175), maxChecks: 8 };
@@ -368,6 +370,9 @@ async function seedOriginalJourney(graph: Objects, at: (n: number) => string) {
     },
     outOrderId: 'synthetic-hotel', merchantHotelId: '1', totalRoomPrice: 10000, amountMinor: 10000,
     currency: 'CNY', cancellation: { cancel_policy_type: 1 }, state: 'confirmed',
+    commitmentState: 'confirmed', termsDigest: orderFacts.approvalDigest, receipts: [],
+    hotelName: 'Original synthetic stay', city: '上海市',
+    checkIn: date, checkOut: iso(Date.parse(date) + 86_400_000).slice(0, 10), rooms: 1, guests: 1,
   });
   return { journey, flightBooking, hotelBooking };
 }
