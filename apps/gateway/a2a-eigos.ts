@@ -23,6 +23,10 @@ const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
     name: 'Calendar Planning',
     summary: 'Request calendar availability from the original PA and compare scheduling scenarios without external calendar writes.',
   },
+  MultiLegTripPlanning: {
+    name: 'Multi-Leg Trip Planner',
+    summary: 'Plan multi-day, multi-city itineraries across flights, hotels, ground transfers, and Peer A2A dinners with cascading delay replanning, RFC 5545 .ics export, and Route 1 handoffs.',
+  },
   AmapTransport: {
     name: 'Transit & Traffic',
     summary: 'Plan transit, cycling, and driving routes, measure distances, and inspect live traffic.',

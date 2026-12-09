@@ -8,6 +8,7 @@ import { tableCheckReservationFunctions } from './dining/tablecheck-reservations
 import { restaurantFunctions } from './dining/restaurant-services.js';
 import { scheduleJourneyFunctions } from './scheduling/schedule-journey.js';
 import { itineraryContinuityFunctions } from './scheduling/itinerary-continuity.js';
+import { multiLegTripFunctions } from './scheduling/multi-leg-trip.js';
 import { fliggyHandoffFunctions } from './fliggy/travel-handoff.js';
 import type { ConnectionConfig } from '../core/config.js';
 import { configuredSource } from './didi/config.js';
@@ -175,6 +176,7 @@ export function createCapabilities(
     ...schedulingFunctions(db, getFunctions),
     ...scenarioMetricsFunctions(db),
     ...itineraryContinuityFunctions(db, () => capabilities.actions),
+    ...multiLegTripFunctions(),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
     ...itineraryDecisionFunctions(db),
