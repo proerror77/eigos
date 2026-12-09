@@ -81,7 +81,6 @@ export const hotelSimulationApprovalDefinition: Pick<
           'RollingGoHotelOffer',
           'DidiDrivingEstimate',
           'Place',
-          'OntologyScenario',
         ],
         interfaceTypes: ['HotelOffer', 'ServiceOffering', 'ServiceSearchResult', 'DrivingEstimate'],
         linkTypes: [
