@@ -12,7 +12,9 @@ import {
   type VenueDiscoveryProvider,
   type VenueDiscoveryQuery,
 } from '../packages/capabilities/peer-a2a/index.js';
-import { syncAccountGrants } from '../packages/runtime/access.js';
+import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
+import { peerCoordinationAccountResources } from '../packages/ontology/peer-a2a.js';
+import { syncPeerCoordinationAccountGrants } from '../packages/solutions/eigos/installation.js';
 import { Database } from '../packages/runtime/database.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
@@ -296,6 +298,11 @@ test('PeerA2AService.computeProposals auto-discovers venues around multi-party m
 
     const alice = 'mid-alice';
     const bob = 'mid-bob';
+    const peerGrants = businessGrants(f.model).filter(
+      (g) => g.resource === 'Eigos' || peerCoordinationAccountResources.has(g.resource),
+    );
+    await setGrants(f.db, alice, peerGrants);
+    await setGrants(f.db, bob, peerGrants);
     await service.upsertPeerProfile(alice, {
       handle: 'mid_alice',
       displayName: 'Alice',
@@ -452,6 +459,7 @@ test('Self-service /account dinner coordination lifecycle: create + sealed /c/:t
     });
     g = gw;
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     const alice = await createApprovedMember(gw, 'self-alice', 'self-alice@example.test');
     const bob = await createApprovedMember(gw, 'self-bob', 'self-bob@example.test');
@@ -808,6 +816,7 @@ test('Self-service /account coordination creation, curated offline fallback & co
     await assertOwnerIsolation(restricted);
     await assertPeerA2AIsolation(restricted);
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     // Intentionally leave Amap unconfigured to verify curated fallback works end-to-end under strict FORCE RLS!
     const restrictedFixture = { ...f, db: restricted };

@@ -15,15 +15,34 @@ import {
   approxAreaSchema,
   type VenueCandidate,
 } from '../packages/capabilities/peer-a2a/index.js';
-import { syncAccountGrants } from '../packages/runtime/access.js';
+import { Access, businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
+import { Objects } from '../packages/runtime/objects.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import {
+  coordOrgId,
+  coordinationParticipantType,
+  coordinationSessionType,
+  peerConnectionType,
+  peerCoordinationAccountResources,
+  peerProfileType,
+} from '../packages/ontology/peer-a2a.js';
+import { syncPeerCoordinationAccountGrants } from '../packages/solutions/eigos/installation.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { accountGateway, type AccountGateway } from './account-harness.js';
 import { fixture } from './fixture.js';
 
 const parseToolJson = (result: { content?: unknown }) =>
   JSON.parse((result.content as { text: string }[])[0]!.text);
+
+async function grantPeerOwners(db: Database, model: Parameters<typeof businessGrants>[0], owners: readonly string[]) {
+  const peerGrants = businessGrants(model).filter(
+    (g) => g.resource === 'Eigos' || peerCoordinationAccountResources.has(g.resource),
+  );
+  for (const owner of owners) {
+    await setGrants(db, owner, peerGrants);
+  }
+}
 
 test('Peer A2A handles, consent invariants, privacy schemas, and zero-runtime-DDL', async () => {
   const f = await fixture();
@@ -46,6 +65,7 @@ test('Peer A2A handles, consent invariants, privacy schemas, and zero-runtime-DD
     const bob = 'owner-bob-002';
     const eve = 'owner-eve-003';
     const inviteOnlyUser = 'owner-hidden-004';
+    await grantPeerOwners(f.db, f.model, [alice, bob, eve, inviteOnlyUser]);
 
     const aliceProfile = await service.upsertPeerProfile(alice, {
       handle: '@Alice_01',
@@ -171,12 +191,12 @@ test('Peer A2A handles, consent invariants, privacy schemas, and zero-runtime-DD
     // 5. One-time invite link: hashed in DB, self-redemption rejected, single-use enforced, expiry enforced.
     const invite = await service.createPeerInvite(inviteOnlyUser, { ttlHours: 2 });
     assert.match(invite.inviteUrl, /^https:\/\/eigos\.example\.test\/account\?peer_invite=/);
-    const storedInvite = await f.db.query<{ invite_code_hash: string }>(
-      `SELECT invite_code_hash FROM ${f.db.schema}.peer_connections WHERE id = $1`,
+    const storedInvite = await f.db.query<{ token_hash: string }>(
+      `SELECT token_hash FROM ${f.db.schema}.peer_auth_tokens WHERE id = $1 AND token_type = 'invite'`,
       [invite.connectionId],
     );
-    assert.equal(storedInvite.rows[0]?.invite_code_hash, hashPeerSecretToken(invite.inviteCode));
-    assert.notEqual(storedInvite.rows[0]?.invite_code_hash, invite.inviteCode);
+    assert.equal(storedInvite.rows[0]?.token_hash, hashPeerSecretToken(invite.inviteCode));
+    assert.notEqual(storedInvite.rows[0]?.token_hash, invite.inviteCode);
 
     // Self-redemption rejected.
     await assert.rejects(
@@ -217,9 +237,9 @@ test('Peer A2A handles, consent invariants, privacy schemas, and zero-runtime-DD
     );
 
     // 6. Zero runtime DDL at request time.
-    await f.db.query(`DROP TABLE ${f.db.schema}.peer_profiles`);
+    await f.db.query(`DROP TABLE ${f.db.schema}.peer_auth_tokens`);
     await assert.rejects(
-      () => service.upsertPeerProfile(alice, { handle: 'alice_new', displayName: 'Alice' }),
+      () => service.createPeerInvite(alice),
       (error: { code?: string }) => error.code === '42P01',
     );
     await ensurePeerA2ATables(f.db);
@@ -252,6 +272,7 @@ test('PostgreSQL non-superuser FORCE RLS under vm-role isolates Peer A2A tables 
     const userA = 'rls-owner-a';
     const userB = 'rls-owner-b';
     const userC = 'rls-owner-c';
+    await grantPeerOwners(f.db, f.model, [userA, userB, userC]);
 
     // Without db.withOwner, RLS denies reads & writes completely.
     await assert.rejects(
@@ -287,36 +308,49 @@ test('PostgreSQL non-superuser FORCE RLS under vm-role isolates Peer A2A tables 
       }),
     );
 
-    // Uninvited User C sees 0 rows across peer_connections, coordination_sessions, coordination_participants, and non-connected peer_profiles!
+    // Uninvited User C sees 0 rows across PeerConnection, CoordinationSession, CoordinationParticipant, peer_auth_tokens, and non-owned PeerProfile!
     await restricted.withOwner(userC, async () => {
-      const profiles = await restricted!.query(`SELECT owner, handle FROM ${restricted!.schema}.peer_profiles`);
+      const profiles = await restricted!.query(
+        `SELECT owner FROM ${restricted!.schema}.objects WHERE type = $1`,
+        [peerProfileType],
+      );
       assert.deepEqual(
         profiles.rows.map((r) => r.owner),
         [userC],
-        'Uninvited User C must see ONLY its own peer_profiles row',
+        'Uninvited User C must see ONLY its own PeerProfile row',
       );
 
-      const conns = await restricted!.query(`SELECT id FROM ${restricted!.schema}.peer_connections`);
-      assert.equal(conns.rowCount, 0, 'Uninvited User C must see 0 peer_connections rows');
+      const conns = await restricted!.query(
+        `SELECT id FROM ${restricted!.schema}.objects WHERE type = $1`,
+        [peerConnectionType],
+      );
+      assert.equal(conns.rowCount, 0, 'Uninvited User C must see 0 PeerConnection rows');
 
-      const sessions = await restricted!.query(`SELECT id FROM ${restricted!.schema}.coordination_sessions`);
-      assert.equal(sessions.rowCount, 0, 'Uninvited User C must see 0 coordination_sessions rows');
+      const sessions = await restricted!.query(
+        `SELECT id FROM ${restricted!.schema}.objects WHERE type = $1`,
+        [coordinationSessionType],
+      );
+      assert.equal(sessions.rowCount, 0, 'Uninvited User C must see 0 CoordinationSession rows');
 
       const participants = await restricted!.query(
-        `SELECT id FROM ${restricted!.schema}.coordination_participants`,
+        `SELECT id FROM ${restricted!.schema}.objects WHERE type = $1`,
+        [coordinationParticipantType],
       );
-      assert.equal(participants.rowCount, 0, 'Uninvited User C must see 0 coordination_participants rows');
+      assert.equal(participants.rowCount, 0, 'Uninvited User C must see 0 CoordinationParticipant rows');
+
+      const tokens = await restricted!.query(`SELECT id FROM ${restricted!.schema}.peer_auth_tokens`);
+      assert.equal(tokens.rowCount, 0, 'Uninvited User C must see 0 peer_auth_tokens rows');
 
       // Direct SQL tamper attempts by User C affect 0 rows / fail RLS.
       const tamperSession = await restricted!.query(
-        `UPDATE ${restricted!.schema}.coordination_sessions SET status = 'canceled' WHERE id = $1`,
-        [created.session.id],
+        `UPDATE ${restricted!.schema}.objects SET properties = properties WHERE type = $1 AND id = $2`,
+        [coordinationSessionType, created.session.id],
       );
       assert.equal(tamperSession.rowCount, 0);
 
       const tamperParticipant = await restricted!.query(
-        `UPDATE ${restricted!.schema}.coordination_participants SET status = 'declined' WHERE session_id = $1`,
-        [created.session.id],
+        `UPDATE ${restricted!.schema}.objects SET properties = properties WHERE type = $1 AND properties->>'sessionId' = $2`,
+        [coordinationParticipantType, created.session.id],
       );
       assert.equal(tamperParticipant.rowCount, 0);
 
@@ -328,13 +362,29 @@ test('PostgreSQL non-superuser FORCE RLS under vm-role isolates Peer A2A tables 
       );
     });
 
-    // Participant Bob cannot directly UPDATE Alice's participant row via raw SQL under RLS.
+    // Participant Bob sees Alice's private fields redacted by native Foundry PSP and cannot edit Alice's hidden properties.
     await restricted.withOwner(userB, async () => {
-      const tamperAlice = await restricted!.query(
-        `UPDATE ${restricted!.schema}.coordination_participants SET status = 'declined' WHERE session_id = $1 AND participant_owner = $2`,
-        [created.session.id, userA],
+      const bobBase = await Access.load(restricted!, {
+        owner: userB,
+        scopes: ['ontology:read', 'ontology:write'],
+      });
+      const bobOrg = bobBase.forOrganization(coordOrgId(created.session.id));
+      const bobGraph = new Objects(restricted!, f.model, bobOrg);
+      const linked = await bobGraph.follow(
+        { type: coordinationSessionType, id: created.session.id },
+        'participants',
+        coordinationSessionType,
+        20,
       );
-      assert.equal(tamperAlice.rowCount, 0, 'Peer Bob must not be able to modify Alice’s participant row');
+      const alicePart = linked.find((p) => p.properties.participantOwner === userA);
+      assert.ok(alicePart, 'Bob sees Alice participant metadata inside coord org');
+      assert.equal(alicePart.properties.freeWindows, null, 'PSP must redact Alice freeWindows from Bob');
+      assert.equal(alicePart.properties.dietaryPrefs, null, 'PSP must redact Alice dietaryPrefs from Bob');
+      assert.equal(alicePart.properties.approxArea, null, 'PSP must redact Alice approxArea from Bob');
+      await assert.rejects(
+        () => bobGraph.edit(alicePart.ref, alicePart.revision, { freeWindows: [] }),
+        /Cannot edit a hidden property/,
+      );
     });
 
     // Both Alice and Bob can complete the session cleanly under the restricted VM role.
@@ -473,6 +523,7 @@ test('End-to-end 4-participant dinner negotiation across Inbox, Federated A2A Pu
     const bob = 'e2e-bob';
     const carol = 'e2e-carol';
     const offlinePeer = 'e2e-offline';
+    await grantPeerOwners(f.db, f.model, [alice, bob, carol, offlinePeer]);
 
     await service.upsertPeerProfile(alice, {
       handle: 'alice',
@@ -543,13 +594,13 @@ test('End-to-end 4-participant dinner negotiation across Inbox, Federated A2A Pu
     const daveInvite = created.guestInvites[0]!;
     assert.match(daveInvite.guestUrl, /^https:\/\/eigos\.example\.test\/c\//);
 
-    // Verify guest token is stored ONLY as SHA-256 hash in PostgreSQL.
-    const storedGuest = await f.db.query<{ guest_token_hash: string }>(
-      `SELECT guest_token_hash FROM ${f.db.schema}.coordination_participants WHERE id = $1`,
+    // Verify guest token is stored ONLY as SHA-256 hash in PostgreSQL peer_auth_tokens.
+    const storedGuest = await f.db.query<{ token_hash: string }>(
+      `SELECT token_hash FROM ${f.db.schema}.peer_auth_tokens WHERE participant_id = $1 AND token_type = 'guest'`,
       [daveInvite.participantId],
     );
-    assert.equal(storedGuest.rows[0]?.guest_token_hash, hashPeerSecretToken(daveInvite.guestToken));
-    assert.notEqual(storedGuest.rows[0]?.guest_token_hash, daveInvite.guestToken);
+    assert.equal(storedGuest.rows[0]?.token_hash, hashPeerSecretToken(daveInvite.guestToken));
+    assert.notEqual(storedGuest.rows[0]?.token_hash, daveInvite.guestToken);
 
     // Verify Mode 2 Federated A2A Push was delivered to Carol's endpoint.
     assert.equal(receivedA2aPushes.length, 1);
@@ -735,6 +786,7 @@ test('Live MCP HTTP /mcp peer_* tools and /.well-known/agent-card.json peerCoord
   try {
     g = await accountGateway(f, { signup: 'invite' });
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     // 1. /.well-known/agent-card.json advertises peerCoordination skill.
     const cardRes = await g.call('/.well-known/agent-card.json');

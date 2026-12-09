@@ -25,6 +25,15 @@ import {
   multiLegTripStatusLogType,
   multiLegTripType,
 } from './multi-leg-trip.js';
+import {
+  coordinationParticipantType,
+  coordinationSessionParticipantsLink,
+  coordinationSessionStateLogType,
+  coordinationSessionType,
+  peerConnectionType,
+  peerCoordinationActions,
+  peerProfileType,
+} from './peer-a2a.js';
 import type { OntologyDocument } from './schema.js';
 
 export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
@@ -360,6 +369,41 @@ export const businessAgentProfiles: AgentProfile[] = [
       {
         function: multiLegTripFunctionNames.buildHandoffs,
         text: 'Generate structured Route 1 FlyAI flight/hotel search queries and DiDi ride estimate parameters per leg so the PA can execute supplier handoffs without re-typing details.',
+      },
+    ],
+  },
+  {
+    apiName: 'PeerCoordination',
+    terms: [
+      'peer a2a', 'peer agent', 'peer coordination', 'dinner coordination', 'peer dinner', 'peer invite',
+      'friend dinner', 'agent互联', '好友聚餐', '多人聚餐', '聚餐协调', '好友约饭', '邀请好友',
+    ],
+    objects: [
+      peerProfileType,
+      peerConnectionType,
+      coordinationSessionType,
+      coordinationParticipantType,
+      coordinationSessionStateLogType,
+    ],
+    interfaces: ['NetCommitment'],
+    links: [coordinationSessionParticipantsLink],
+    actions: Object.values(peerCoordinationActions),
+    instructions: [
+      {
+        action: peerCoordinationActions.upsertProfile,
+        text: 'Register or update the owner’s PeerProfile handle, discoverability, and coarse privacy defaults before exchanging Peer A2A invitations.',
+      },
+      {
+        action: peerCoordinationActions.requestConnection,
+        text: 'Establish bilateral consent inside a dedicated pair_<hash> Organization by contacts_only handle or one-time invite code redemption before inviting a peer.',
+      },
+      {
+        action: peerCoordinationActions.proposeDinner,
+        text: 'Open a multi-party dinner CoordinationSession inside a dedicated coord_<sessionId> Organization. Participant availability, dietary constraints, and coarse areas are protected by Foundry Property Security Policies (PSP).',
+      },
+      {
+        action: peerCoordinationActions.confirmProposal,
+        text: 'Require explicit confirmation of the exact canonical SHA-256 proposal termsDigest from every active participant before locking the session, emitting RFC 5545 .ics, and producing Route 1 dining/ride handoffs.',
       },
     ],
   },
