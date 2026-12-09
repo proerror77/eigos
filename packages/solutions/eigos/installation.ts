@@ -4,9 +4,14 @@ import {
   ensureAccountProviderCredentialsTable,
   registerAccountCredentialsOwnerIsolation,
 } from '../../capabilities/didi/account-credentials.js';
-import { assertPeerA2AIsolation, ensurePeerA2ATables } from '../../capabilities/peer-a2a/schema.js';
+import {
+  assertPeerA2AIsolation,
+  ensurePeerA2ATables,
+  retireLegacyPeerA2AShadowTables,
+} from '../../capabilities/peer-a2a/schema.js';
 import { businessDefinition } from './definition.js';
 import { multiLegTripAccountResources } from '../../ontology/multi-leg-trip.js';
+import { peerCoordinationAccountResources } from '../../ontology/peer-a2a.js';
 import { Ontology } from '../../ontology/model.js';
 import { configuredCapabilities } from '../../capabilities/index.js';
 import { connectionConfigSchema } from '../../core/config.js';
@@ -14,7 +19,7 @@ import { foundryEnv } from '../../core/env-compat.js';
 import { HarnessAgent } from '../../runtime/harness.js';
 import { loadExtensions } from '../../runtime/extensions.js';
 import { businessGrants, syncAccountGrantsAfterActivation } from '../../runtime/access.js';
-import { accountActionsGroup } from '../../runtime/accounts.js';
+import { accountActionsGroup, accountGroup } from '../../runtime/accounts.js';
 import type { Database } from '../../runtime/database.js';
 import type { Installation } from '../../runtime/installation.js';
 import { openInstallation } from '../../runtime/open-installation.js';
@@ -51,9 +56,28 @@ export async function syncMultiLegTripAccountGrants(db: Database, activated: Ont
   );
 }
 
+export async function syncPeerCoordinationAccountGrants(db: Database, activated: Ontology): Promise<void> {
+  if (activated.document.id !== 'Eigos') return;
+  const grants = businessGrants(activated).filter(grant => peerCoordinationAccountResources.has(grant.resource));
+  if (!grants.length) return;
+  await db.query(
+    `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission)
+     VALUES ($1, 'Eigos', 'view_definition')
+     ON CONFLICT DO NOTHING`,
+    ['group:' + accountGroup],
+  );
+  await db.query(
+    `INSERT INTO ${db.schema}.resource_grants(subject,resource,permission)
+     SELECT $1,resource,permission FROM jsonb_to_recordset($2::jsonb) AS g(resource text,permission text)
+     ON CONFLICT DO NOTHING`,
+    ['group:' + accountActionsGroup, JSON.stringify(grants)],
+  );
+}
+
 async function syncEigosAccountGrantsAfterActivation(db: Database, activated: Ontology): Promise<void> {
   await syncAccountGrantsAfterActivation(db, activated);
   await syncMultiLegTripAccountGrants(db, activated);
+  await syncPeerCoordinationAccountGrants(db, activated);
 }
 
 export async function eigosInstallation(): Promise<Installation> {
@@ -65,6 +89,7 @@ export async function eigosInstallation(): Promise<Installation> {
     async upgradeData(db,model) {
       await ensureAccountProviderCredentialsTable(db);
       await ensurePeerA2ATables(db);
+      await retireLegacyPeerA2AShadowTables(db);
       await backfillScheduleReservations(db,model.document.id);
       await upgradeDiningReservations(db,model.document.id);
     },
