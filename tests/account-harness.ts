@@ -4,6 +4,7 @@ import { mock } from 'node:test';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { auth0AccountLogin } from '../apps/gateway/account-portal.js';
 import { createApp } from '../apps/gateway/app.js';
+import type { HostAppOptions } from '../apps/gateway/host.js';
 import { jwtVerifier } from '../apps/gateway/auth.js';
 import type { Auth0Management } from '../apps/gateway/auth0-management.js';
 import { readConfig, type Config } from '../packages/core/config.js';
@@ -92,7 +93,8 @@ export type FakeIdentityProvider = Awaited<ReturnType<typeof fakeIdentityProvide
  * the fixture; `close()` only stops the server.
  */
 export async function accountGateway(f: Fixture, options: { signup?: SignupMode; env?: Record<string, string>; management?: Auth0Management;
-  identity?: FakeIdentityProvider; amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; tableCheckFetch?: typeof fetch } = {}): Promise<AccountGateway> {
+  identity?: FakeIdentityProvider; amapFetch?: typeof fetch; amapRideFetch?: typeof fetch; tableCheckFetch?: typeof fetch;
+  hostOptions?: HostAppOptions } = {}): Promise<AccountGateway> {
   const config = {
     ...readConfig({ ...portalEnv, ...(options.signup ? { EIGOS_SIGNUP: options.signup } : {}), ...options.env }),
     ...(options.env?.EIGOS_AMAP_RIDE_CONNECTION_FILE ? { EIGOS_AMAP_RIDE_CONNECTION_FILE: options.env.EIGOS_AMAP_RIDE_CONNECTION_FILE } : {}),
@@ -104,7 +106,8 @@ export async function accountGateway(f: Fixture, options: { signup?: SignupMode;
   const owner = (sub: string) => digest([issuer, tenant, sub]);
   const accounts = new Accounts(f.db, config.EIGOS_SIGNUP);
   const gateway = createApp(config, f.db, f.source, jwtVerifier(issuer, publicUrl, jwks, config.OAUTH_TENANT_CLAIM, audience), {},
-    { accountLogin: auth0AccountLogin(config, identity.exchange, jwks), management: options.management, amapFetch: options.amapFetch, amapRideFetch: options.amapRideFetch, tableCheckFetch: options.tableCheckFetch });
+    { accountLogin: auth0AccountLogin(config, identity.exchange, jwks), management: options.management, amapFetch: options.amapFetch, amapRideFetch: options.amapRideFetch, tableCheckFetch: options.tableCheckFetch },
+    options.hostOptions);
   const server = gateway.app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address();

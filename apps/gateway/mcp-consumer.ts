@@ -4,15 +4,21 @@ import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import { InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
+import { foundryEnv } from '../../packages/core/env-compat.js';
 import type { OntologyDocument } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
 import { discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
+import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
+import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
+import { configuredDataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import type { Database, Sql } from '../../packages/runtime/database.js';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
 import { Objects } from '../../packages/runtime/objects.js';
-import { ontologyServices } from '../../packages/runtime/services.js';
+import { organizationIdSchema } from '../../packages/runtime/organizations.js';
+import { OntologyServiceCache, ontologyServices } from '../../packages/runtime/services.js';
 import { submitSchema, type Task, type Tasks } from '../../packages/runtime/tasks.js';
+import type { HostAppOptions } from './host.js';
 import {
   PeerA2AService,
   acceptPeerInviteInputSchema,
@@ -69,6 +75,14 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
   'machinery_next_actions', 'machinery_replan_changes', 'machinery_rule_bindings',
   'refresh_machinery_proposal_evidence', 'watch_machinery_process', 'cancel_machinery_watch',
   'subscribe_changes', 'list_change_subscriptions', 'cancel_change_subscription',
+  // Compute & ML Model Lifecycle Registry
+  'register_compute_endpoint', 'list_compute_endpoints', 'set_compute_endpoint_status',
+  'probe_compute_endpoint', 'invoke_compute_endpoint', 'get_compute_invocation',
+  'list_compute_invocations', 'complete_compute_invocation', 'reconcile_compute_invocation',
+  'register_training_run', 'complete_training_run', 'get_training_run', 'list_training_runs',
+  'register_model_artifact', 'get_model_artifact', 'list_model_artifacts',
+  'bind_endpoint_model', 'rollback_endpoint_model', 'list_endpoint_model_bindings',
+  'record_compute_outcome', 'list_compute_outcomes', 'summarize_compute_outcomes',
 ]);
 
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });
@@ -684,8 +698,33 @@ export function mountBuilderMcp(
   metadata: Metadata,
   capabilities: InstalledRuntime,
   principal: (request: Request) => Principal,
+  options?: Pick<HostAppOptions, 'dataConnections' | 'compute' | 'maxCachedOntologies'>,
 ): void {
-  const services = ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, 'Eigos');
+  const configuredDataConnections = options?.dataConnections
+    ?? configuredDataConnectionOptions({
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
+      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
+    });
+  const computeSecrets = options?.compute?.secrets
+    ?? configuredDataConnections?.secrets
+    ?? configuredComponentSourceSecrets();
+  const computeRegistry = new ComputeRegistry(db, {
+    secrets: computeSecrets,
+    allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
+    dnsLookup: options?.compute?.dnsLookup ?? configuredDataConnections?.dnsLookup,
+  });
+  const serviceOptions = {
+    ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
+    computeRegistry,
+  };
+  const serviceCache = new OntologyServiceCache(
+    'Eigos',
+    name => ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, name, serviceOptions),
+    options?.maxCachedOntologies,
+  );
+  const services = serviceCache.defaultServices;
 
   app.get('/mcp/builder', (_req, res) => res.set('Allow', 'POST').sendStatus(405));
   app.post('/mcp/builder', async (req, res) => {
@@ -704,7 +743,7 @@ export function mountBuilderMcp(
 
     const server = new McpServer(
       { name: 'eigos-builder', version: '0.2.0' },
-      { instructions: 'EIGOS Builder MCP for first-party operators: Ontology definitions, branches, releases, indexing, evaluation, and Machinery. Business Actions are executed on /mcp.' },
+      { instructions: 'EIGOS Builder MCP for first-party operators: Ontology definitions, branches, releases, indexing, evaluation, Machinery, and Compute/ML lifecycle. Business Actions are executed on /mcp.' },
     );
 
     const response = async (operation: () => Promise<unknown>): Promise<CallToolResult> => {
@@ -741,18 +780,28 @@ export function mountBuilderMcp(
       if (!BUILDER_SERVICE_NAMES.has(name)) continue;
       server.registerTool('ontology_' + name, {
         description: service.description,
-        inputSchema: (service.schema as z.ZodObject<z.ZodRawShape>).safeExtend({ _ontology: z.string().optional() }),
+        inputSchema: service.mcpInputSchema,
+        annotations: {
+          readOnlyHint: !service.write,
+          destructiveHint: service.write,
+          openWorldHint: false,
+        },
       }, input => response(() => {
-        const { _ontology, ...args } = input as { _ontology?: unknown; [key: string]: unknown };
-        const selected = _ontology
-          ? ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects, capabilities.actions, z.string().parse(_ontology))
+        const { _ontology, _organization, ...args } = input as {
+          _ontology?: unknown;
+          _organization?: unknown;
+          [key: string]: unknown;
+        };
+        const selected = _ontology !== undefined
+          ? serviceCache.get(z.string().parse(_ontology))
           : services;
+        const org = _organization !== undefined ? organizationIdSchema.parse(_organization) : undefined;
         const operation = selected.get(name);
         if (!operation) throw new NotFound('Ontology service is unavailable');
         if (!readScope && operation.invokeForMcpOperator && matchesOperator(config.EIGOS_MCP_OPERATOR_MACHINERY)) {
-          return operation.invokeForMcpOperator(p, args);
+          return operation.invokeForMcpOperator(p, args, org);
         }
-        return operation.invoke(p, args);
+        return operation.invoke(p, args, org);
       }));
     }
 
