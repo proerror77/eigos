@@ -1,16 +1,42 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
-import type { Database } from '../../runtime/database.js';
-import { buildDinnerIcs } from './ics.js';
-import { dispatchPeerA2aPush, validatePeerEndpoints, type PeerA2aInquiryPayload } from './push.js';
 import {
-  buildCoordinationHandoffs,
-  computeCoarseMidpoint,
-  mergeDietaryAndBudget,
-  solveDinnerProposals,
-  type SolverParticipantInput,
-} from './solver.js';
+  PEER_GUEST_ACTOR,
+  PEER_SOLVER_ACTOR,
+  coordOrgId,
+  coordinationParticipantType,
+  coordinationSessionType,
+  pairOrgId,
+  peerConnectionType,
+  peerCoordinationActions,
+  peerCoordinationDefinition,
+  peerProfileObjectId,
+  peerProfileType,
+  type CoordinationParticipantObject,
+  type CoordinationSessionObject,
+  type PeerConnectionObject,
+  type PeerProfileObject,
+} from '../../ontology/peer-a2a.js';
+import type { ObjectRef } from '../../ontology/schema.js';
+import { Access } from '../../runtime/access.js';
+import { Actions } from '../../runtime/actions.js';
+import type { Database } from '../../runtime/database.js';
+import { Functions } from '../../runtime/functions.js';
+import { Metadata, type PublishedOntology } from '../../runtime/metadata.js';
+import { Objects } from '../../runtime/objects.js';
+import { Organizations } from '../../runtime/organizations.js';
+import { ensureCoordinationSessionExpiryRules } from '../../solutions/eigos/automations.js';
+import {
+  generatePeerSecretToken,
+  hashPeerSecretToken,
+  parseSessionHandoffs,
+  parseSessionProposals,
+  peerA2AFunctions,
+  setLocalOwnerIfNeeded,
+  toLegacyParticipantRole,
+} from './functions.js';
+import { dispatchPeerA2aPush, validatePeerEndpoints, type PeerA2aInquiryPayload } from './push.js';
 import {
   DEFAULT_PEER_CAPABILITIES,
   acceptPeerInviteInputSchema,
@@ -21,42 +47,30 @@ import {
   createPeerInviteInputSchema,
   discoverPeerAgentsInputSchema,
   normalizePeerHandle,
+  peerCapabilitySchema,
   proposeDinnerCoordinationInputSchema,
-  quantizeApproxArea,
   requestPeerConnectionInputSchema,
   respondPeerConnectionInputSchema,
   submitCoordinationResponseInputSchema,
   submitGuestCoordinationResponseInputSchema,
   upsertPeerProfileInputSchema,
-  venueCandidateSchema,
   type AcceptPeerInviteInput,
-  type ApproxArea,
   type CancelCoordinationSessionInput,
   type ComputeCoordinationProposalsInput,
   type ConfirmCoordinationProposalInput,
   type ConfirmGuestCoordinationProposalInput,
-  type CoordinationHandoffs,
   type CoordinationParticipantView,
   type CoordinationSessionView,
-  type CoordinationStatus,
   type CreatePeerInviteInput,
-  type DeliveryMode,
-  type DietaryPrefs,
-  type DinnerProposal,
   type DiscoverPeerAgentsInput,
-  type FreeWindow,
   type GuestCoordinationView,
   type GuestInviteLink,
-  type ParticipantRole,
-  type ParticipantStatus,
   type PeerAgentCard,
-  type PeerConnectionStatus,
   type PeerConnectionView,
   type PeerDiscoverability,
   type PeerProfileView,
   type ProposeDinnerCoordinationInput,
   type ProposeDinnerCoordinationResult,
-  type PushStatus,
   type RequestPeerConnectionInput,
   type RespondPeerConnectionInput,
   type SubmitCoordinationResponseInput,
@@ -64,11 +78,12 @@ import {
   type UpsertPeerProfileInput,
   type VenueCandidate,
 } from './types.js';
-import {
-  LIVE_VENUE_DEFAULT_LIMIT,
-  type VenueDiscoveryProvider,
-  type VenueDiscoveryQuery,
-} from './venue-discovery.js';
+import type { VenueDiscoveryProvider, VenueDiscoveryQuery } from './venue-discovery.js';
+import type { z } from 'zod';
+
+type PeerCapability = z.infer<typeof peerCapabilitySchema>;
+
+export { generatePeerSecretToken, hashPeerSecretToken } from './functions.js';
 
 export interface PeerVenueQuery {
   city: string;
@@ -88,153 +103,66 @@ export interface PeerA2AServiceOptions {
   venueDiscovery?: VenueDiscoveryProvider;
   /** @deprecated Prefer `venueDiscovery`; kept for backward compatibility. */
   venueProvider?: PeerVenueProvider;
+  metadata?: Metadata;
   now?: () => Date;
 }
 
-interface PeerProfileRow {
-  owner: string;
-  handle: string;
-  display_name: string;
-  discoverability: PeerDiscoverability;
-  shared_capabilities: string[];
-  a2a_endpoint_url: string | null;
-  a2a_jwks_uri: string | null;
-  default_dietary_prefs: DietaryPrefs;
-  default_area: ApproxArea | null;
-  created_at: Date;
-  updated_at: Date;
-}
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-interface PeerConnectionRow {
-  id: string;
-  owner_a: string;
-  owner_b: string | null;
-  requested_by: string;
-  status: PeerConnectionStatus;
-  invite_code_hash: string | null;
-  invite_expires_at: Date | null;
-  scopes: string[];
-  created_at: Date;
-  updated_at: Date;
-}
-
-interface CoordinationSessionRow {
-  id: string;
-  host_owner: string;
-  participant_owners: string[];
-  guest_token_hashes: string[];
-  kind: 'dinner';
-  title: string;
-  city: string;
-  duration_minutes: number;
-  budget_minor_min: number | null;
-  budget_minor_max: number | null;
-  currency: string;
-  candidate_windows: FreeWindow[];
-  venue_candidates: VenueCandidate[];
-  status: CoordinationStatus;
-  proposals: DinnerProposal[];
-  confirmed_proposal_index: number | null;
-  confirmed_terms_digest: string | null;
-  ics_content: string | null;
-  handoffs: CoordinationHandoffs | null;
-  expires_at: Date;
-  created_at: Date;
-  updated_at: Date;
-}
-
-interface CoordinationParticipantRow {
-  id: string;
-  session_id: string;
-  participant_owner: string | null;
-  guest_token_hash: string | null;
-  guest_token_expires_at: Date | null;
-  display_label: string;
-  role: ParticipantRole;
-  delivery_mode: DeliveryMode;
-  push_status: PushStatus | null;
-  status: ParticipantStatus;
-  free_windows: FreeWindow[] | null;
-  dietary_prefs: DietaryPrefs | null;
-  approx_area: ApproxArea | null;
-  approved_terms_digest: string | null;
-  responded_at: Date | null;
-  confirmed_at: Date | null;
-  created_at: Date;
-  updated_at: Date;
-}
-
-export function hashPeerSecretToken(rawToken: string): string {
-  return createHash('sha256').update(rawToken).digest('hex');
-}
-
-export function generatePeerSecretToken(): { raw: string; hash: string } {
-  const raw = randomBytes(32).toString('base64url');
-  return { raw, hash: hashPeerSecretToken(raw) };
-}
-
-function canonicalPair(a: string, b: string): [string, string] {
-  return a < b ? [a, b] : [b, a];
-}
-
-function isPgUniqueViolation(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === '23505';
-}
-
-function toProfileView(row: PeerProfileRow): PeerProfileView {
+function toProfileView(props: PeerProfileObject): PeerProfileView {
   return {
-    owner: row.owner,
-    handle: row.handle,
-    displayName: row.display_name,
-    discoverability: row.discoverability,
-    sharedCapabilities: Array.isArray(row.shared_capabilities) ? [...row.shared_capabilities] : [],
-    a2aEndpointUrl: row.a2a_endpoint_url,
-    a2aJwksUri: row.a2a_jwks_uri,
-    deliveryMode: row.a2a_endpoint_url ? 'a2a_push' : 'inbox',
-    defaultDietaryPrefs: row.default_dietary_prefs ?? {},
-    defaultArea: row.default_area ?? null,
-    createdAt: row.created_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
+    owner: props.ownerAccountId,
+    handle: props.handle,
+    displayName: props.displayName,
+    discoverability: props.discoverability,
+    sharedCapabilities: [...props.sharedCapabilities],
+    a2aEndpointUrl: props.federatedEndpointUrl ?? null,
+    a2aJwksUri: props.federatedJwksUri ?? null,
+    deliveryMode: props.deliveryMode,
+    defaultDietaryPrefs: props.defaultDietaryPrefs ?? {},
+    defaultArea: props.defaultArea ?? null,
+    createdAt: props.createdAt,
+    updatedAt: props.updatedAt,
   };
 }
 
-function toSolverParticipants(rows: readonly CoordinationParticipantRow[]): SolverParticipantInput[] {
-  return rows.map((row) => ({
-    id: row.id,
-    displayLabel: row.display_label,
-    role: row.role,
-    declined: row.status === 'declined',
-    freeWindows: row.free_windows,
-    dietaryPrefs: row.dietary_prefs,
-    approxArea: row.approx_area,
-  }));
+function sortParticipantObjects(
+  participants: readonly CoordinationParticipantObject[],
+): CoordinationParticipantObject[] {
+  return [...participants].sort(
+    (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+  );
 }
 
 function toSessionView(
-  session: CoordinationSessionRow,
-  participants: readonly CoordinationParticipantRow[],
+  session: CoordinationSessionObject,
+  participants: readonly CoordinationParticipantObject[],
   viewerOwner: string,
 ): CoordinationSessionView {
-  const selfRow = participants.find((p) => p.participant_owner === viewerOwner) ?? null;
-  const participantViews: CoordinationParticipantView[] = participants.map((p) => {
-    const isSelf = p.participant_owner === viewerOwner;
+  const ordered = sortParticipantObjects(participants);
+  const selfRow = ordered.find((p) => p.participantOwner === viewerOwner) ?? null;
+  const proposals = parseSessionProposals(session.proposalsJson);
+  const handoffs = parseSessionHandoffs(session.handoffsJson);
+
+  const participantViews: CoordinationParticipantView[] = ordered.map((p) => {
+    const isSelf = p.participantOwner === viewerOwner;
     return {
       id: p.id,
-      displayLabel: p.display_label,
-      role: p.role,
-      deliveryMode: p.delivery_mode,
-      pushStatus: p.push_status,
-      status: p.status,
-      hasResponded: p.status !== 'invited',
-      approvedTermsDigest: p.approved_terms_digest,
-      respondedAt: p.responded_at ? p.responded_at.toISOString() : null,
-      confirmedAt: p.confirmed_at ? p.confirmed_at.toISOString() : null,
+      displayLabel: p.displayName,
+      role: toLegacyParticipantRole(p.role),
+      deliveryMode: p.deliveryMode,
+      pushStatus: p.pushStatus ?? null,
+      status: p.responseStatus,
+      hasResponded: p.responseStatus !== 'invited',
+      approvedTermsDigest: p.approvedTermsDigest ?? null,
+      respondedAt: p.respondedAt ?? null,
+      confirmedAt: p.confirmedAt ?? null,
       ...(isSelf
         ? {
             isSelf: true,
-            freeWindows: p.free_windows,
-            dietaryPrefs: p.dietary_prefs,
-            approxArea: p.approx_area,
+            freeWindows: p.freeWindows ?? null,
+            dietaryPrefs: p.dietaryPrefs ?? null,
+            approxArea: p.approxArea ?? null,
           }
         : {}),
     };
@@ -245,92 +173,99 @@ function toSessionView(
     kind: session.kind,
     title: session.title,
     city: session.city,
-    durationMinutes: session.duration_minutes,
-    budgetMinorMin: session.budget_minor_min,
-    budgetMinorMax: session.budget_minor_max,
+    durationMinutes: session.durationMinutes,
+    budgetMinorMin: session.budgetMin ?? null,
+    budgetMinorMax: session.budgetMax ?? null,
     currency: session.currency,
-    candidateWindows: session.candidate_windows,
+    candidateWindows: session.candidateWindows,
     status: session.status,
-    isHost: session.host_owner === viewerOwner,
+    isHost: session.organizerAccountId === viewerOwner,
     myParticipantId: selfRow?.id ?? null,
-    myStatus: selfRow?.status ?? null,
-    proposals: session.proposals ?? [],
-    confirmedProposalIndex: session.confirmed_proposal_index,
-    confirmedTermsDigest: session.confirmed_terms_digest,
-    icsContent: session.ics_content,
-    handoffs: session.handoffs,
+    myStatus: selfRow?.responseStatus ?? null,
+    proposals,
+    confirmedProposalIndex: session.confirmedProposalIndex ?? null,
+    confirmedTermsDigest: session.confirmedTermsDigest ?? null,
+    icsContent: session.icsPayload ?? null,
+    handoffs,
     participants: participantViews,
-    expiresAt: session.expires_at.toISOString(),
-    createdAt: session.created_at.toISOString(),
-    updatedAt: session.updated_at.toISOString(),
+    expiresAt: session.expiresAt,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
   };
 }
 
 function toGuestView(
-  session: CoordinationSessionRow,
-  participants: readonly CoordinationParticipantRow[],
-  guestRow: CoordinationParticipantRow,
+  session: CoordinationSessionObject,
+  participants: readonly CoordinationParticipantObject[],
+  guestRow: CoordinationParticipantObject,
 ): GuestCoordinationView {
-  const myRideHandoff =
-    session.handoffs?.rides.find((ride) => ride.participantId === guestRow.id) ?? null;
+  const ordered = sortParticipantObjects(participants);
+  const proposals = parseSessionProposals(session.proposalsJson);
+  const handoffs = parseSessionHandoffs(session.handoffsJson);
+  const myRideHandoff = handoffs?.rides.find((ride) => ride.participantId === guestRow.id) ?? null;
 
   return {
     sessionId: session.id,
     kind: session.kind,
     title: session.title,
     city: session.city,
-    durationMinutes: session.duration_minutes,
-    budgetMinorMin: session.budget_minor_min,
-    budgetMinorMax: session.budget_minor_max,
+    durationMinutes: session.durationMinutes,
+    budgetMinorMin: session.budgetMin ?? null,
+    budgetMinorMax: session.budgetMax ?? null,
     currency: session.currency,
-    candidateWindows: session.candidate_windows,
+    candidateWindows: session.candidateWindows,
     status: session.status,
     guest: {
       participantId: guestRow.id,
-      displayLabel: guestRow.display_label,
-      status: guestRow.status,
-      freeWindows: guestRow.free_windows,
-      dietaryPrefs: guestRow.dietary_prefs,
-      approxArea: guestRow.approx_area,
-      approvedTermsDigest: guestRow.approved_terms_digest,
-      respondedAt: guestRow.responded_at ? guestRow.responded_at.toISOString() : null,
-      confirmedAt: guestRow.confirmed_at ? guestRow.confirmed_at.toISOString() : null,
+      displayLabel: guestRow.displayName,
+      status: guestRow.responseStatus,
+      freeWindows: guestRow.freeWindows ?? null,
+      dietaryPrefs: guestRow.dietaryPrefs ?? null,
+      approxArea: guestRow.approxArea ?? null,
+      approvedTermsDigest: guestRow.approvedTermsDigest ?? null,
+      respondedAt: guestRow.respondedAt ?? null,
+      confirmedAt: guestRow.confirmedAt ?? null,
     },
-    participantSummary: participants.map((p) => ({
-      displayLabel: p.display_label,
-      role: p.role,
-      status: p.status,
+    participantSummary: ordered.map((p) => ({
+      displayLabel: p.displayName,
+      role: toLegacyParticipantRole(p.role),
+      status: p.responseStatus,
     })),
-    proposals: session.proposals ?? [],
-    confirmedProposalIndex: session.confirmed_proposal_index,
-    confirmedTermsDigest: session.confirmed_terms_digest,
-    icsContent: session.ics_content,
-    restaurantHandoff: session.handoffs?.restaurant ?? null,
+    proposals,
+    confirmedProposalIndex: session.confirmedProposalIndex ?? null,
+    confirmedTermsDigest: session.confirmedTermsDigest ?? null,
+    icsContent: session.icsPayload ?? null,
+    restaurantHandoff: handoffs?.restaurant ?? null,
     myRideHandoff,
-    expiresAt: session.expires_at.toISOString(),
+    expiresAt: session.expiresAt,
   };
 }
 
 /**
  * Peer Agent-to-Agent (A2A) Discovery, Consent, Dual-Mode Coordination Broker & Multi-User Dinner Service.
  *
- * Security invariants:
- * - Zero runtime DDL (tables and RLS policies must be provisioned via db:init / db:upgrade / vm-role).
- * - Never overrides `eigos.owner` when `db.ownerIsolation` is active.
- * - Never persists raw calendar titles or exact street addresses; coordinates are quantized to ~1km.
- * - Stores invite codes and guest tokens strictly as SHA-256 hex digests.
+ * Backed 100% by EIGOS Ontology objects (`PeerProfile`, `PeerConnection`, `CoordinationSession`,
+ * `CoordinationParticipant`), Foundry v0.20.0 allowlisted collaboration Organizations (`pair_*`,
+ * `coord_*`), governed Actions (`Actions.apply` with `edit_history` + `execution_trace`),
+ * Machinery `CoordinationSessionStateLog` + Automate expiry SLA, and native Foundry PSP.
+ *
+ * Only hashed invite/guest auth secrets live in minimal strict-private `peer_auth_tokens`.
  */
 export class PeerA2AService {
   private readonly publicUrl: string;
   private readonly allowLoopbackHttp: boolean;
   private readonly venueDiscovery?: VenueDiscoveryProvider;
   private readonly nowFn: () => Date;
+  private readonly metadata: Metadata;
+  private readonly organizations: Organizations;
+  private readonly actions: Actions;
 
   constructor(private readonly db: Database, options: PeerA2AServiceOptions = {}) {
     this.publicUrl = (options.publicUrl ?? 'https://eigos.mandonothing.com').replace(/\/+$/, '');
     this.allowLoopbackHttp = options.allowLoopbackHttp ?? db.sandboxEnabled;
-    this.venueDiscovery = options.venueDiscovery
-      ?? (options.venueProvider
+    this.venueDiscovery =
+      options.venueDiscovery ??
+      (options.venueProvider
         ? {
             discoverVenues: (query: VenueDiscoveryQuery) =>
               options.venueProvider!({
@@ -347,30 +282,135 @@ export class PeerA2AService {
           }
         : undefined);
     this.nowFn = options.now ?? (() => new Date());
+    this.metadata = options.metadata ?? new Metadata(db);
+    this.organizations = new Organizations(db);
+    const functions = new Functions(
+      peerA2AFunctions(db, {
+        allowLoopbackHttp: this.allowLoopbackHttp,
+        venueDiscovery: this.venueDiscovery,
+        now: this.nowFn,
+      }),
+      peerCoordinationDefinition.functionTypes,
+    );
+    this.actions = new Actions(db, functions);
   }
 
   private get schema(): string {
     return this.db.schema;
   }
 
+  private async activeModel(): Promise<PublishedOntology> {
+    return this.metadata.active('Eigos');
+  }
+
+  private async loadOwnerAccess(owner: string): Promise<Access> {
+    const accountCheck = await this.db.query<{ found: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM ${this.schema}.accounts WHERE owner = $1) AS found`,
+      [owner],
+    );
+    const isConsumerAccount = accountCheck.rows[0]?.found === true;
+    return Access.load(this.db, {
+      owner,
+      scopes: ['ontology:read', 'ontology:write'],
+      ...(isConsumerAccount ? { memberAccess: true as const } : {}),
+    });
+  }
+
   private async inOwnerTx<T>(owner: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
     return this.db.transaction(async (client) => {
-      if (!this.db.ownerIsolation) {
-        await this.db.query(`SELECT pg_catalog.set_config('eigos.owner', $1, true)`, [owner], client);
-      }
+      await setLocalOwnerIfNeeded(this.db, client, owner);
       return fn(client);
     });
   }
 
-  private async inGuestTx<T>(tokenHash: string, fn: (client: PoolClient) => Promise<T>): Promise<T> {
-    return this.db.transaction(async (client) => {
-      await this.db.query(
-        `SELECT pg_catalog.set_config('eigos.peer_guest_token_hash', $1, true)`,
-        [tokenHash],
+  private async ensurePairOrganization(access: Access, otherOwner: string): Promise<string> {
+    const orgId = pairOrgId(access.actorOwner, otherOwner);
+    try {
+      await this.organizations.create(access, {
+        id: orgId,
+        displayName: `Peer Pair ${orgId.slice(0, 17)}`,
+        description: 'Bilateral consented Peer A2A collaboration Organization',
+        members: [{ memberOwner: otherOwner, role: 'admin' }],
+      });
+    } catch (error) {
+      if (!(error instanceof Conflict)) throw error;
+      await access.refresh();
+      // Ensure caller is a member of the existing pair organization.
+      access.forOrganization(orgId);
+    }
+    return orgId;
+  }
+
+  private async readConnectedProfileCards(
+    viewerOwner: string,
+    targetOwners: readonly string[],
+  ): Promise<
+    Map<
+      string,
+      {
+        owner: string;
+        handle: string;
+        displayName: string;
+        discoverability: PeerDiscoverability;
+        sharedCapabilities: PeerCapability[];
+        federatedEndpointUrl: string | null;
+        defaultCity: string | null;
+      }
+    >
+  > {
+    const unique = [...new Set(targetOwners.filter(Boolean))];
+    if (unique.length === 0) return new Map();
+    return this.inOwnerTx(viewerOwner, async (client) => {
+      const res = await this.db.query<{
+        owner: string;
+        handle: string;
+        display_name: string;
+        discoverability: PeerDiscoverability;
+        shared_capabilities: PeerCapability[];
+        federated_endpoint_url: string | null;
+        default_city: string | null;
+      }>(
+        `
+        SELECT owner, handle, display_name, discoverability, shared_capabilities,
+               federated_endpoint_url, default_city
+        FROM ${this.schema}.peer_read_connected_profiles($1::text[])
+        `,
+        [unique],
         client,
       );
-      return fn(client);
+      return new Map(
+        res.rows.map((r) => [
+          r.owner,
+          {
+            owner: r.owner,
+            handle: r.handle,
+            displayName: r.display_name,
+            discoverability: r.discoverability,
+            sharedCapabilities: Array.isArray(r.shared_capabilities) ? [...r.shared_capabilities] : [],
+            federatedEndpointUrl: r.federated_endpoint_url,
+            defaultCity: r.default_city,
+          },
+        ]),
+      );
     });
+  }
+
+  private formatConnectionView(
+    viewerOwner: string,
+    conn: PeerConnectionObject,
+    knownPeer?: { handle?: string; displayName?: string },
+  ): PeerConnectionView {
+    return {
+      id: conn.id,
+      status: conn.status,
+      requestedByMe: conn.requesterAccountId === viewerOwner,
+      ...(knownPeer?.handle ? { peerHandle: knownPeer.handle } : {}),
+      ...(knownPeer?.displayName ? { peerDisplayName: knownPeer.displayName } : {}),
+      scopes: [...conn.scopes],
+      inviteExpiresAt: null,
+      createdAt: conn.createdAt,
+      updatedAt: conn.updatedAt,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -379,69 +419,30 @@ export class PeerA2AService {
 
   async upsertPeerProfile(owner: string, rawInput: UpsertPeerProfileInput): Promise<PeerProfileView> {
     const input = upsertPeerProfileInputSchema.parse(rawInput);
-    const normalizedHandle = normalizePeerHandle(input.handle);
-    const a2aEndpointUrl = input.a2aEndpointUrl ?? null;
-    const a2aJwksUri = input.a2aJwksUri ?? null;
-    validatePeerEndpoints(a2aEndpointUrl, a2aJwksUri, this.allowLoopbackHttp);
+    validatePeerEndpoints(input.a2aEndpointUrl ?? null, input.a2aJwksUri ?? null, this.allowLoopbackHttp);
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
 
-    const discoverability = input.discoverability ?? 'contacts_only';
-    const sharedCapabilities = [...new Set(input.sharedCapabilities ?? [...DEFAULT_PEER_CAPABILITIES])];
-    const defaultDietaryPrefs = input.defaultDietaryPrefs ?? {};
-    const defaultArea = quantizeApproxArea(input.defaultArea);
-
-    try {
-      return await this.inOwnerTx(owner, async (client) => {
-        const result = await this.db.query<PeerProfileRow>(
-          `
-          INSERT INTO ${this.schema}.peer_profiles (
-            owner, handle, display_name, discoverability, shared_capabilities,
-            a2a_endpoint_url, a2a_jwks_uri, default_dietary_prefs, default_area, updated_at
-          )
-          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9::jsonb, now())
-          ON CONFLICT (owner) DO UPDATE SET
-            handle = EXCLUDED.handle,
-            display_name = EXCLUDED.display_name,
-            discoverability = EXCLUDED.discoverability,
-            shared_capabilities = EXCLUDED.shared_capabilities,
-            a2a_endpoint_url = EXCLUDED.a2a_endpoint_url,
-            a2a_jwks_uri = EXCLUDED.a2a_jwks_uri,
-            default_dietary_prefs = EXCLUDED.default_dietary_prefs,
-            default_area = EXCLUDED.default_area,
-            updated_at = now()
-          RETURNING *
-          `,
-          [
-            owner,
-            normalizedHandle,
-            input.displayName,
-            discoverability,
-            JSON.stringify(sharedCapabilities),
-            a2aEndpointUrl,
-            a2aJwksUri,
-            JSON.stringify(defaultDietaryPrefs),
-            defaultArea ? JSON.stringify(defaultArea) : null,
-          ],
-          client,
-        );
-        return toProfileView(result.rows[0]!);
-      });
-    } catch (error) {
-      if (isPgUniqueViolation(error)) {
-        throw new Conflict(`Handle @${normalizedHandle} is already taken`);
-      }
-      throw error;
-    }
+    const ref = await this.actions.apply(
+      access,
+      model,
+      peerCoordinationActions.upsertProfile,
+      input,
+      `peer-profile:${randomUUID()}`,
+    );
+    const obj = await new Objects(this.db, model, access).read(ref);
+    return toProfileView(obj.properties as PeerProfileObject);
   }
 
   async getPeerProfile(owner: string): Promise<PeerProfileView | null> {
-    return this.inOwnerTx(owner, async (client) => {
-      const result = await this.db.query<PeerProfileRow>(
-        `SELECT * FROM ${this.schema}.peer_profiles WHERE owner = $1`,
-        [owner],
-        client,
-      );
-      return result.rows[0] ? toProfileView(result.rows[0]) : null;
-    });
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const graph = new Objects(this.db, model, access);
+    const existing = await graph
+      .read({ type: peerProfileType, id: peerProfileObjectId(owner) })
+      .catch((error) => {
+        if (error instanceof NotFound) return undefined;
+        throw error;
+      });
+    return existing ? toProfileView(existing.properties as PeerProfileObject) : null;
   }
 
   async createPeerInvite(
@@ -455,21 +456,22 @@ export class PeerA2AService {
     expiresAt: string;
   }> {
     const input = createPeerInviteInputSchema.parse(rawInput);
-    const scopes = [...new Set(input.scopes ?? [...DEFAULT_PEER_CAPABILITIES])];
+    const scopes = [...new Set(input.scopes ?? ([...DEFAULT_PEER_CAPABILITIES] as PeerCapability[]))];
     const ttlHours = input.ttlHours ?? 72;
-    const expiresAt = new Date(this.nowFn().getTime() + ttlHours * 3600_000);
+    const now = this.nowFn();
+    const expiresAt = new Date(now.getTime() + ttlHours * 3600_000);
     const { raw, hash } = generatePeerSecretToken();
     const id = randomUUID();
 
     await this.inOwnerTx(owner, async (client) => {
       await this.db.query(
         `
-        INSERT INTO ${this.schema}.peer_connections (
-          id, owner_a, owner_b, requested_by, status, invite_code_hash, invite_expires_at, scopes
+        INSERT INTO ${this.schema}.peer_auth_tokens (
+          id, token_type, token_hash, owner_account_id, scopes, expires_at, created_at
         )
-        VALUES ($1, $2, NULL, $2, 'invite_open', $3, $4, $5::jsonb)
+        VALUES ($1, 'invite', $2, $3, $4::jsonb, $5, $6)
         `,
-        [id, owner, hash, expiresAt, JSON.stringify(scopes)],
+        [id, hash, owner, JSON.stringify(scopes), expiresAt, now],
         client,
       );
     });
@@ -488,361 +490,278 @@ export class PeerA2AService {
     const codeHash = hashPeerSecretToken(input.code);
     const now = this.nowFn();
 
-    return this.inOwnerTx(owner, async (client) => {
+    // Peek inviter from hashed token table (RLS checks exact invite hash).
+    const inviter = await this.inOwnerTx(owner, async (client) => {
       await this.db.query(
         `SELECT pg_catalog.set_config('eigos.peer_invite_hash', $1, true)`,
         [codeHash],
         client,
       );
-
-      const inviteResult = await this.db.query<PeerConnectionRow>(
+      const res = await this.db.query<{
+        owner_account_id: string;
+        expires_at: Date;
+        revoked_at: Date | null;
+        used_at: Date | null;
+      }>(
         `
-        SELECT * FROM ${this.schema}.peer_connections
-        WHERE invite_code_hash = $1
-        FOR UPDATE
+        SELECT owner_account_id, expires_at, revoked_at, used_at
+        FROM ${this.schema}.peer_auth_tokens
+        WHERE token_type = 'invite' AND token_hash = $1
         `,
         [codeHash],
         client,
       );
-      const invite = inviteResult.rows[0];
-      if (!invite || invite.status !== 'invite_open') {
+      await this.db.query(`SELECT pg_catalog.set_config('eigos.peer_invite_hash', '', true)`, [], client);
+      const row = res.rows[0];
+      if (!row || row.revoked_at || row.used_at) {
         throw new NotFound('Peer invite link is invalid or has already been used');
       }
-      if (invite.invite_expires_at && invite.invite_expires_at.getTime() <= now.getTime()) {
+      if (row.expires_at.getTime() <= now.getTime()) {
         throw new Conflict('Peer invite link has expired');
       }
-      const inviter = invite.owner_a;
-      if (inviter === owner) {
+      if (row.owner_account_id === owner) {
         throw new InvalidInput('You cannot accept your own peer invite link');
       }
-
-      const [ownerA, ownerB] = canonicalPair(inviter, owner);
-      const existingResult = await this.db.query<PeerConnectionRow>(
-        `
-        SELECT * FROM ${this.schema}.peer_connections
-        WHERE owner_a = $1 AND owner_b = $2
-        FOR UPDATE
-        `,
-        [ownerA, ownerB],
-        client,
-      );
-      const existing = existingResult.rows[0];
-      let finalRow: PeerConnectionRow;
-
-      if (existing) {
-        if (existing.status === 'blocked') {
-          throw new PermissionDenied('Connection with this peer is blocked');
-        }
-        const mergedScopes = [...new Set([...(existing.scopes ?? []), ...(invite.scopes ?? [])])];
-        await this.db.query(`DELETE FROM ${this.schema}.peer_connections WHERE id = $1`, [invite.id], client);
-        const updated = await this.db.query<PeerConnectionRow>(
-          `
-          UPDATE ${this.schema}.peer_connections
-          SET status = 'accepted', scopes = $2::jsonb, updated_at = now()
-          WHERE id = $1
-          RETURNING *
-          `,
-          [existing.id, JSON.stringify(mergedScopes)],
-          client,
-        );
-        finalRow = updated.rows[0]!;
-      } else {
-        const updated = await this.db.query<PeerConnectionRow>(
-          `
-          UPDATE ${this.schema}.peer_connections
-          SET owner_a = $2, owner_b = $3, status = 'accepted', updated_at = now()
-          WHERE id = $1
-          RETURNING *
-          `,
-          [invite.id, ownerA, ownerB],
-          client,
-        );
-        finalRow = updated.rows[0]!;
-      }
-
-      await this.db.query(`SELECT pg_catalog.set_config('eigos.peer_invite_hash', '', true)`, [], client);
-      return this.buildConnectionView(client, owner, finalRow);
+      return row.owner_account_id;
     });
+
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgId = await this.ensurePairOrganization(access, inviter);
+    const orgAccess = access.forOrganization(orgId);
+
+    const ref = await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.requestConnection,
+      { inviteCode: input.code },
+      `peer-invite-accept:${randomUUID()}`,
+    );
+    const obj = await new Objects(this.db, model, orgAccess).read(ref);
+    const connProps = obj.properties as PeerConnectionObject;
+
+    const cards = await this.readConnectedProfileCards(owner, [inviter]);
+    const card = cards.get(inviter);
+    return this.formatConnectionView(owner, connProps, card);
   }
 
   async requestPeerConnection(owner: string, rawInput: RequestPeerConnectionInput): Promise<PeerConnectionView> {
     const input = requestPeerConnectionInputSchema.parse(rawInput);
     const normalizedHandle = normalizePeerHandle(input.handle);
-    const scopes = [...new Set(input.scopes ?? [...DEFAULT_PEER_CAPABILITIES])];
 
-    return this.inOwnerTx(owner, async (client) => {
-      await this.db.query(
-        `SELECT pg_catalog.set_config('eigos.peer_lookup_handle', $1, true)`,
-        [normalizedHandle],
-        client,
-      );
-      const targetResult = await this.db.query<{
+    const target = await this.inOwnerTx(owner, async (client) => {
+      const res = await this.db.query<{
         owner: string;
         handle: string;
         display_name: string;
         discoverability: PeerDiscoverability;
       }>(
-        `
-        SELECT owner, handle, display_name, discoverability
-        FROM ${this.schema}.peer_profiles
-        WHERE handle = $1
-        `,
+        `SELECT owner, handle, display_name, discoverability FROM ${this.schema}.peer_resolve_handle($1)`,
         [normalizedHandle],
         client,
       );
-      await this.db.query(`SELECT pg_catalog.set_config('eigos.peer_lookup_handle', '', true)`, [], client);
+      return res.rows[0];
+    });
 
-      const target = targetResult.rows[0];
-      if (!target) {
-        throw new NotFound('Peer handle is unavailable for direct connection requests');
-      }
-      if (target.owner === owner) {
-        throw new InvalidInput('You cannot send a peer connection request to yourself');
-      }
+    if (!target) {
+      throw new NotFound('Peer handle is unavailable for direct connection requests');
+    }
+    if (target.owner === owner) {
+      throw new InvalidInput('You cannot send a peer connection request to yourself');
+    }
 
-      const [ownerA, ownerB] = canonicalPair(owner, target.owner);
-      const existingResult = await this.db.query<PeerConnectionRow>(
-        `
-        SELECT * FROM ${this.schema}.peer_connections
-        WHERE owner_a = $1 AND owner_b = $2
-        FOR UPDATE
-        `,
-        [ownerA, ownerB],
-        client,
-      );
-      const existing = existingResult.rows[0];
-      let finalRow: PeerConnectionRow;
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const expectedPairOrg = pairOrgId(owner, target.owner);
+    if (target.discoverability !== 'contacts_only' && !access.canReadScope(`org:${expectedPairOrg}`)) {
+      throw new NotFound('Peer handle is unavailable for direct connection requests');
+    }
 
-      if (existing) {
-        if (existing.status === 'blocked') {
-          throw new PermissionDenied('Connection with this peer is blocked');
-        }
-        if (existing.status === 'accepted') {
-          finalRow = existing;
-        } else if (existing.status === 'pending' && existing.requested_by !== owner) {
-          // Mutual request automatically becomes accepted.
-          const mergedScopes = [...new Set([...(existing.scopes ?? []), ...scopes])];
-          const updated = await this.db.query<PeerConnectionRow>(
-            `
-            UPDATE ${this.schema}.peer_connections
-            SET status = 'accepted', scopes = $2::jsonb, updated_at = now()
-            WHERE id = $1
-            RETURNING *
-            `,
-            [existing.id, JSON.stringify(mergedScopes)],
-            client,
-          );
-          finalRow = updated.rows[0]!;
-        } else if (existing.status === 'pending') {
-          finalRow = existing;
-        } else {
-          // Re-request after decline or revoke (only if target permits contacts_only).
-          if (target.discoverability !== 'contacts_only') {
-            throw new NotFound('Peer handle is unavailable for direct connection requests');
-          }
-          const updated = await this.db.query<PeerConnectionRow>(
-            `
-            UPDATE ${this.schema}.peer_connections
-            SET status = 'pending', requested_by = $2, scopes = $3::jsonb, updated_at = now()
-            WHERE id = $1
-            RETURNING *
-            `,
-            [existing.id, owner, JSON.stringify(scopes)],
-            client,
-          );
-          finalRow = updated.rows[0]!;
-        }
-      } else {
-        if (target.discoverability !== 'contacts_only') {
-          throw new NotFound('Peer handle is unavailable for direct connection requests');
-        }
-        const inserted = await this.db.query<PeerConnectionRow>(
-          `
-          INSERT INTO ${this.schema}.peer_connections (
-            id, owner_a, owner_b, requested_by, status, scopes
-          )
-          VALUES ($1, $2, $3, $4, 'pending', $5::jsonb)
-          RETURNING *
-          `,
-          [randomUUID(), ownerA, ownerB, owner, JSON.stringify(scopes)],
-          client,
-        );
-        finalRow = inserted.rows[0]!;
-      }
+    const orgId = await this.ensurePairOrganization(access, target.owner);
+    const orgAccess = access.forOrganization(orgId);
 
-      return this.buildConnectionView(client, owner, finalRow, {
-        handle: target.handle,
-        displayName: target.display_name,
-      });
+    const ref = await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.requestConnection,
+      {
+        handle: input.handle,
+        ...(input.scopes ? { scopes: input.scopes } : {}),
+      },
+      `peer-conn-request:${randomUUID()}`,
+    );
+    const obj = await new Objects(this.db, model, orgAccess).read(ref);
+    const connProps = obj.properties as PeerConnectionObject;
+
+    return this.formatConnectionView(owner, connProps, {
+      handle: target.handle,
+      displayName: target.display_name,
     });
   }
 
   async respondPeerConnection(owner: string, rawInput: RespondPeerConnectionInput): Promise<PeerConnectionView> {
     const input = respondPeerConnectionInputSchema.parse(rawInput);
+    const now = this.nowFn();
 
-    return this.inOwnerTx(owner, async (client) => {
-      const res = await this.db.query<PeerConnectionRow>(
-        `SELECT * FROM ${this.schema}.peer_connections WHERE id = $1 FOR UPDATE`,
-        [input.connectionId],
-        client,
-      );
-      const row = res.rows[0];
-      if (!row || (row.owner_a !== owner && row.owner_b !== owner)) {
-        throw new NotFound('Peer connection not found');
-      }
-
-      if (row.status === 'invite_open') {
-        if (input.action === 'revoke' && row.owner_a === owner) {
-          await this.db.query(`DELETE FROM ${this.schema}.peer_connections WHERE id = $1`, [row.id], client);
-          return {
-            id: row.id,
-            status: 'revoked',
-            requestedByMe: true,
-            scopes: row.scopes ?? [],
-            inviteExpiresAt: row.invite_expires_at ? row.invite_expires_at.toISOString() : null,
-            createdAt: row.created_at.toISOString(),
-            updatedAt: this.nowFn().toISOString(),
-          };
+    // 1. Check if connectionId refers to an open invite token owned by the caller.
+    if (uuidPattern.test(input.connectionId)) {
+      const inviteOutcome = await this.inOwnerTx(owner, async (client) => {
+        const res = await this.db.query<{
+          id: string;
+          scopes: string[];
+          expires_at: Date;
+          revoked_at: Date | null;
+          used_at: Date | null;
+          created_at: Date;
+        }>(
+          `
+          SELECT id, scopes, expires_at, revoked_at, used_at, created_at
+          FROM ${this.schema}.peer_auth_tokens
+          WHERE id = $1 AND token_type = 'invite' AND owner_account_id = $2
+          FOR UPDATE
+          `,
+          [input.connectionId, owner],
+          client,
+        );
+        const row = res.rows[0];
+        if (!row || row.used_at || row.revoked_at) return null;
+        if (input.action !== 'revoke') {
+          throw new Conflict('Open invite links can only be revoked by their creator');
         }
-        throw new Conflict('Open invite links can only be revoked by their creator');
-      }
+        await this.db.query(
+          `UPDATE ${this.schema}.peer_auth_tokens SET revoked_at = $2 WHERE id = $1`,
+          [row.id, now],
+          client,
+        );
+        return {
+          id: row.id,
+          status: 'revoked' as const,
+          requestedByMe: true,
+          scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],
+          inviteExpiresAt: row.expires_at.toISOString(),
+          createdAt: row.created_at.toISOString(),
+          updatedAt: now.toISOString(),
+        };
+      });
+      if (inviteOutcome) return inviteOutcome;
+    }
 
-      if (input.action === 'accept' || input.action === 'decline') {
-        if (row.status !== 'pending') {
-          throw new Conflict(`Cannot ${input.action} a connection in status ${row.status}`);
-        }
-        if (row.requested_by === owner) {
-          throw new PermissionDenied(`Only the recipient can ${input.action} a pending connection request`);
-        }
-      } else if (input.action === 'revoke') {
-        if (row.status !== 'accepted' && row.status !== 'pending') {
-          throw new Conflict(`Cannot revoke a connection in status ${row.status}`);
-        }
-      }
+    // 2. Otherwise locate the bilateral PeerConnection object across the caller's pair_* orgs.
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const existing = await new Objects(this.db, model, access)
+      .read({ type: peerConnectionType, id: input.connectionId })
+      .catch((error) => {
+        if (error instanceof NotFound) throw new NotFound('Peer connection not found');
+        throw error;
+      });
 
-      const nextStatus: PeerConnectionStatus =
-        input.action === 'accept'
-          ? 'accepted'
-          : input.action === 'decline'
-            ? 'declined'
-            : input.action === 'block'
-              ? 'blocked'
-              : 'revoked';
+    const existingProps = existing.properties as PeerConnectionObject;
+    const orgAccess = access.forOrganization(existingProps.organizationId);
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.respondConnection,
+      { connection: existing.ref, action: input.action },
+      `peer-conn-respond:${randomUUID()}`,
+    );
+    const updatedObj = await new Objects(this.db, model, orgAccess).read(existing.ref);
+    const updatedProps = updatedObj.properties as PeerConnectionObject;
 
-      const updated = await this.db.query<PeerConnectionRow>(
-        `
-        UPDATE ${this.schema}.peer_connections
-        SET status = $2,
-            requested_by = CASE WHEN $2 = 'blocked' THEN $3 ELSE requested_by END,
-            updated_at = now()
-        WHERE id = $1
-        RETURNING *
-        `,
-        [row.id, nextStatus, owner],
-        client,
-      );
-      return this.buildConnectionView(client, owner, updated.rows[0]!);
-    });
+    const peerOwner = updatedProps.ownerA === owner ? updatedProps.ownerB : updatedProps.ownerA;
+    const cards =
+      updatedProps.status === 'accepted'
+        ? await this.readConnectedProfileCards(owner, [peerOwner])
+        : new Map();
+    return this.formatConnectionView(owner, updatedProps, cards.get(peerOwner));
   }
 
   async listPeerConnections(owner: string): Promise<PeerConnectionView[]> {
-    return this.inOwnerTx(owner, async (client) => {
-      const res = await this.db.query<PeerConnectionRow>(
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+
+    const page = await new Objects(this.db, model, access).query({ type: peerConnectionType, limit: 100 });
+    const connections = page.items.map((item) => item.properties as PeerConnectionObject);
+
+    const acceptedPeerOwners = connections
+      .filter((c) => c.status === 'accepted')
+      .map((c) => (c.ownerA === owner ? c.ownerB : c.ownerA));
+    const cards = await this.readConnectedProfileCards(owner, acceptedPeerOwners);
+
+    const openInvites = await this.inOwnerTx(owner, async (client) => {
+      const res = await this.db.query<{
+        id: string;
+        scopes: string[];
+        expires_at: Date;
+        created_at: Date;
+      }>(
         `
-        SELECT * FROM ${this.schema}.peer_connections
-        WHERE owner_a = $1 OR owner_b = $1
-        ORDER BY updated_at DESC
+        SELECT id, scopes, expires_at, created_at
+        FROM ${this.schema}.peer_auth_tokens
+        WHERE token_type = 'invite'
+          AND owner_account_id = $1
+          AND used_at IS NULL
+          AND revoked_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 50
         `,
         [owner],
         client,
       );
-      const views: PeerConnectionView[] = [];
-      for (const row of res.rows) {
-        views.push(await this.buildConnectionView(client, owner, row));
-      }
-      return views;
+      return res.rows.map<PeerConnectionView>((row) => ({
+        id: row.id,
+        status: 'invite_open',
+        requestedByMe: true,
+        scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],
+        inviteExpiresAt: row.expires_at.toISOString(),
+        createdAt: row.created_at.toISOString(),
+        updatedAt: row.created_at.toISOString(),
+      }));
     });
+
+    const views: PeerConnectionView[] = [
+      ...connections.map((c) => {
+        const peerOwner = c.ownerA === owner ? c.ownerB : c.ownerA;
+        return this.formatConnectionView(owner, c, c.status === 'accepted' ? cards.get(peerOwner) : undefined);
+      }),
+      ...openInvites,
+    ];
+
+    views.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return views;
   }
 
   async discoverPeerAgents(owner: string, rawInput: DiscoverPeerAgentsInput = {}): Promise<PeerAgentCard[]> {
     const input = discoverPeerAgentsInputSchema.parse(rawInput);
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
 
-    return this.inOwnerTx(owner, async (client) => {
-      const res = await this.db.query<{
-        handle: string;
-        display_name: string;
-        shared_capabilities: string[];
-        a2a_endpoint_url: string | null;
-        default_area: ApproxArea | null;
-      }>(
-        `
-        SELECT p.handle, p.display_name, p.shared_capabilities, p.a2a_endpoint_url, p.default_area
-        FROM ${this.schema}.peer_connections c
-        JOIN ${this.schema}.peer_profiles p
-          ON p.owner = CASE WHEN c.owner_a = $1 THEN c.owner_b ELSE c.owner_a END
-        WHERE c.status = 'accepted'
-          AND (c.owner_a = $1 OR c.owner_b = $1)
-        ORDER BY p.handle ASC
-        `,
-        [owner],
-        client,
-      );
-
-      const queryLower = input.query?.trim().toLowerCase();
-      return res.rows
-        .filter((row) => {
-          const caps = Array.isArray(row.shared_capabilities) ? row.shared_capabilities : [];
-          if (input.capability && !caps.includes(input.capability)) return false;
-          if (
-            queryLower &&
-            !row.handle.toLowerCase().includes(queryLower) &&
-            !row.display_name.toLowerCase().includes(queryLower)
-          ) {
-            return false;
-          }
-          return true;
-        })
-        .map((row) => ({
-          handle: row.handle,
-          displayName: row.display_name,
-          sharedCapabilities: Array.isArray(row.shared_capabilities) ? [...row.shared_capabilities] : [],
-          deliveryMode: row.a2a_endpoint_url ? ('a2a_push' as const) : ('inbox' as const),
-          ...(row.default_area?.city ? { city: row.default_area.city } : {}),
-        }));
+    const page = await new Objects(this.db, model, access).query({
+      type: peerConnectionType,
+      where: { status: 'accepted' },
+      limit: 100,
     });
-  }
+    const accepted = page.items.map((item) => item.properties as PeerConnectionObject);
 
-  private async buildConnectionView(
-    client: PoolClient,
-    viewerOwner: string,
-    row: PeerConnectionRow,
-    knownPeer?: { handle: string; displayName: string },
-  ): Promise<PeerConnectionView> {
-    const peerOwner = row.owner_a === viewerOwner ? row.owner_b : row.owner_a;
-    let peerHandle = knownPeer?.handle;
-    let peerDisplayName = knownPeer?.displayName;
+    const peerOwners = accepted.map((c) => (c.ownerA === owner ? c.ownerB : c.ownerA));
+    const cards = await this.readConnectedProfileCards(owner, peerOwners);
+    const queryLower = input.query?.trim().toLowerCase();
 
-    if (!peerHandle && peerOwner && row.status === 'accepted') {
-      const pRes = await this.db.query<{ handle: string; display_name: string }>(
-        `SELECT handle, display_name FROM ${this.schema}.peer_profiles WHERE owner = $1`,
-        [peerOwner],
-        client,
-      );
-      peerHandle = pRes.rows[0]?.handle;
-      peerDisplayName = pRes.rows[0]?.display_name;
-    }
-
-    return {
-      id: row.id,
-      status: row.status,
-      requestedByMe: row.requested_by === viewerOwner,
-      ...(peerHandle ? { peerHandle } : {}),
-      ...(peerDisplayName ? { peerDisplayName } : {}),
-      scopes: Array.isArray(row.scopes) ? [...row.scopes] : [],
-      inviteExpiresAt: row.invite_expires_at ? row.invite_expires_at.toISOString() : null,
-      createdAt: row.created_at.toISOString(),
-      updatedAt: row.updated_at.toISOString(),
-    };
+    return [...cards.values()]
+      .filter((card) => {
+        if (input.capability && !card.sharedCapabilities.includes(input.capability)) return false;
+        if (
+          queryLower &&
+          !card.handle.toLowerCase().includes(queryLower) &&
+          !card.displayName.toLowerCase().includes(queryLower)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.handle.localeCompare(b.handle))
+      .map<PeerAgentCard>((card) => ({
+        handle: card.handle,
+        displayName: card.displayName,
+        sharedCapabilities: [...card.sharedCapabilities],
+        deliveryMode: card.federatedEndpointUrl ? 'a2a_push' : 'inbox',
+        ...(card.defaultCity ? { city: card.defaultCity } : {}),
+      }));
   }
 
   // ---------------------------------------------------------------------------
@@ -857,188 +776,173 @@ export class PeerA2AService {
     const now = this.nowFn();
     const expiresAt = new Date(now.getTime() + input.expiresInHours * 3600_000);
     const sessionId = randomUUID();
+    const orgId = coordOrgId(sessionId);
     const uniquePeerHandles = [...new Set(input.peerHandles.map(normalizePeerHandle))];
 
-    const guestInvites: GuestInviteLink[] = [];
-    const pushTargets: Array<{
-      participantId: string;
-      endpointUrl: string;
-      peerHandle: string;
+    const [access, model] = await Promise.all([this.loadOwnerAccess(hostOwner), this.activeModel()]);
+    const hostProfile = await this.getPeerProfile(hostOwner);
+
+    // Pre-verify every invited peer has an accepted PeerConnection BEFORE creating coord_<sessionId>.
+    const resolvedPeers: Array<{
+      owner: string;
+      handle: string;
+      displayName: string;
+      federatedEndpointUrl: string | null;
     }> = [];
 
-    let hostHandle = 'host';
-    let hostDisplayName = 'Host';
+    if (uniquePeerHandles.length > 0) {
+      await this.inOwnerTx(hostOwner, async (client) => {
+        const resolvedOwners: Array<{ owner: string; handle: string; displayName: string }> = [];
+        for (const handle of uniquePeerHandles) {
+          const res = await this.db.query<{ owner: string; handle: string; display_name: string }>(
+            `SELECT owner, handle, display_name FROM ${this.schema}.peer_resolve_handle($1)`,
+            [handle],
+            client,
+          );
+          const found = res.rows[0];
+          if (!found || found.owner === hostOwner) {
+            throw new PermissionDenied(`Cannot invite @${handle}: an accepted peer connection is required`);
+          }
+          resolvedOwners.push({ owner: found.owner, handle: found.handle, displayName: found.display_name });
+        }
 
-    await this.inOwnerTx(hostOwner, async (client) => {
-      const hostProfileRes = await this.db.query<PeerProfileRow>(
-        `SELECT * FROM ${this.schema}.peer_profiles WHERE owner = $1`,
-        [hostOwner],
-        client,
-      );
-      const hostProfile = hostProfileRes.rows[0];
-      if (hostProfile) {
-        hostHandle = hostProfile.handle;
-        hostDisplayName = hostProfile.display_name;
-      }
-
-      // Resolve and strictly verify every invited peer has an `accepted` connection with hostOwner.
-      const resolvedPeers: Array<{
-        owner: string;
-        handle: string;
-        displayName: string;
-        a2aEndpointUrl: string | null;
-      }> = [];
-
-      if (uniquePeerHandles.length > 0) {
-        const peerRes = await this.db.query<{
+        const cardsRes = await this.db.query<{
           owner: string;
           handle: string;
           display_name: string;
-          a2a_endpoint_url: string | null;
+          federated_endpoint_url: string | null;
         }>(
-          `
-          SELECT p.owner, p.handle, p.display_name, p.a2a_endpoint_url
-          FROM ${this.schema}.peer_connections c
-          JOIN ${this.schema}.peer_profiles p
-            ON p.owner = CASE WHEN c.owner_a = $1 THEN c.owner_b ELSE c.owner_a END
-          WHERE c.status = 'accepted'
-            AND (c.owner_a = $1 OR c.owner_b = $1)
-            AND p.handle = ANY($2::text[])
-          `,
-          [hostOwner, uniquePeerHandles],
+          `SELECT owner, handle, display_name, federated_endpoint_url
+           FROM ${this.schema}.peer_read_connected_profiles($1::text[])`,
+          [resolvedOwners.map((p) => p.owner)],
           client,
         );
-        const byHandle = new Map(peerRes.rows.map((r) => [r.handle, r]));
-        for (const handle of uniquePeerHandles) {
-          const peer = byHandle.get(handle);
-          if (!peer) {
-            throw new PermissionDenied(
-              `Cannot invite @${handle}: an accepted peer connection is required`,
-            );
+        const cardByOwner = new Map(cardsRes.rows.map((r) => [r.owner, r]));
+
+        for (const peer of resolvedOwners) {
+          const pOrg = pairOrgId(hostOwner, peer.owner);
+          let pairAccess: Access;
+          try {
+            pairAccess = access.forOrganization(pOrg);
+          } catch {
+            throw new PermissionDenied(`Cannot invite @${peer.handle}: an accepted peer connection is required`);
           }
+          const accepted = await new Objects(this.db, model, pairAccess, client).query({
+            type: peerConnectionType,
+            where: { status: 'accepted' },
+            limit: 1,
+          });
+          if (accepted.items.length === 0) {
+            throw new PermissionDenied(`Cannot invite @${peer.handle}: an accepted peer connection is required`);
+          }
+          const card = cardByOwner.get(peer.owner);
           resolvedPeers.push({
             owner: peer.owner,
-            handle: peer.handle,
-            displayName: peer.display_name,
-            a2aEndpointUrl: peer.a2a_endpoint_url,
+            handle: card?.handle ?? peer.handle,
+            displayName: card?.display_name ?? peer.displayName,
+            federatedEndpointUrl: card?.federated_endpoint_url ?? null,
           });
         }
-      }
-
-      const guestTokens = input.guestLabels.map((label) => {
-        const { raw, hash } = generatePeerSecretToken();
-        const participantId = randomUUID();
-        return { participantId, displayLabel: label, raw, hash };
       });
+    }
 
-      const participantOwners = [...new Set([hostOwner, ...resolvedPeers.map((p) => p.owner)])];
-      const guestTokenHashes = guestTokens.map((g) => g.hash);
-
-      await this.db.query(
-        `
-        INSERT INTO ${this.schema}.coordination_sessions (
-          id, host_owner, participant_owners, guest_token_hashes, kind, title, city,
-          duration_minutes, budget_minor_min, budget_minor_max, currency,
-          candidate_windows, venue_candidates, status, proposals, expires_at
-        )
-        VALUES (
-          $1, $2, $3::text[], $4::text[], 'dinner', $5, $6,
-          $7, $8, $9, $10,
-          $11::jsonb, $12::jsonb, 'collecting', '[]'::jsonb, $13
-        )
-        `,
-        [
-          sessionId,
-          hostOwner,
-          participantOwners,
-          guestTokenHashes,
-          input.title,
-          input.city,
-          input.durationMinutes,
-          input.budgetMinorMin ?? null,
-          input.budgetMinorMax ?? null,
-          input.currency,
-          JSON.stringify(input.candidateWindows),
-          JSON.stringify(input.venueCandidates ?? []),
-          expiresAt,
-        ],
-        client,
-      );
-
-      // Host participant row (auto-responded with hostFreeWindows or candidateWindows)
-      const hostWindows = input.hostFreeWindows ?? input.candidateWindows;
-      const hostDietary = input.hostDietaryPrefs ?? hostProfile?.default_dietary_prefs ?? {};
-      const hostArea = quantizeApproxArea(input.hostApproxArea ?? hostProfile?.default_area);
-
-      await this.db.query(
-        `
-        INSERT INTO ${this.schema}.coordination_participants (
-          id, session_id, participant_owner, display_label, role, delivery_mode, push_status,
-          status, free_windows, dietary_prefs, approx_area, responded_at
-        )
-        VALUES ($1, $2, $3, $4, 'host', 'inbox', 'not_applicable', 'responded', $5::jsonb, $6::jsonb, $7::jsonb, now())
-        `,
-        [
-          randomUUID(),
-          sessionId,
-          hostOwner,
-          hostProfile ? `@${hostProfile.handle}` : hostDisplayName,
-          JSON.stringify(hostWindows),
-          JSON.stringify(hostDietary),
-          hostArea ? JSON.stringify(hostArea) : null,
-        ],
-        client,
-      );
-
-      for (const peer of resolvedPeers) {
-        const participantId = randomUUID();
-        const deliveryMode: DeliveryMode = peer.a2aEndpointUrl ? 'a2a_push' : 'inbox';
-        const initialPushStatus: PushStatus | null = peer.a2aEndpointUrl ? null : 'not_applicable';
-
-        await this.db.query(
-          `
-          INSERT INTO ${this.schema}.coordination_participants (
-            id, session_id, participant_owner, display_label, role, delivery_mode, push_status, status
-          )
-          VALUES ($1, $2, $3, $4, 'peer', $5, $6, 'invited')
-          `,
-          [participantId, sessionId, peer.owner, `@${peer.handle}`, deliveryMode, initialPushStatus],
-          client,
-        );
-
-        if (peer.a2aEndpointUrl) {
-          pushTargets.push({
-            participantId,
-            endpointUrl: peer.a2aEndpointUrl,
-            peerHandle: peer.handle,
-          });
-        }
-      }
-
-      for (const guest of guestTokens) {
-        await this.db.query(
-          `
-          INSERT INTO ${this.schema}.coordination_participants (
-            id, session_id, participant_owner, guest_token_hash, guest_token_expires_at,
-            display_label, role, delivery_mode, push_status, status
-          )
-          VALUES ($1, $2, NULL, $3, $4, $5, 'guest', 'guest_link', 'not_applicable', 'invited')
-          `,
-          [guest.participantId, sessionId, guest.hash, expiresAt, guest.displayLabel],
-          client,
-        );
-        guestInvites.push({
-          participantId: guest.participantId,
-          displayLabel: guest.displayLabel,
-          guestToken: guest.raw,
-          guestUrl: `${this.publicUrl}/c/${encodeURIComponent(guest.raw)}`,
-          expiresAt: expiresAt.toISOString(),
-        });
-      }
+    const guestTokens = input.guestLabels.map((label) => {
+      const { raw, hash } = generatePeerSecretToken();
+      const participantId = randomUUID();
+      return { participantId, displayLabel: label, raw, hash };
     });
 
+    const orgMembers: Array<{ memberOwner: string; role: 'editor' | 'admin' | 'viewer' }> = [
+      ...resolvedPeers.map((peer) => ({ memberOwner: peer.owner, role: 'editor' as const })),
+      { memberOwner: PEER_SOLVER_ACTOR, role: 'editor' as const },
+      ...(guestTokens.length > 0 ? [{ memberOwner: PEER_GUEST_ACTOR, role: 'editor' as const }] : []),
+    ];
+
+    await this.organizations.create(access, {
+      id: orgId,
+      displayName: input.title,
+      description: `Peer A2A dinner coordination (${input.city})`,
+      members: orgMembers,
+    });
+
+    const dwellSeconds = Math.max(
+      1,
+      Math.min(31 * 86400, Math.ceil((expiresAt.getTime() - now.getTime()) / 1000)),
+    );
+    await ensureCoordinationSessionExpiryRules(this.db, this.metadata, this.actions, access, orgId, {
+      dwellSeconds,
+    });
+
+    const orgAccess = access.forOrganization(orgId);
+    const hostDietaryPrefs = input.hostDietaryPrefs ?? hostProfile?.defaultDietaryPrefs;
+    const hostApproxArea = input.hostApproxArea ?? hostProfile?.defaultArea ?? undefined;
+
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.proposeDinner,
+      {
+        sessionId,
+        title: input.title,
+        city: input.city,
+        durationMinutes: input.durationMinutes,
+        ...(input.budgetMinorMin !== undefined ? { budgetMinorMin: input.budgetMinorMin } : {}),
+        ...(input.budgetMinorMax !== undefined ? { budgetMinorMax: input.budgetMinorMax } : {}),
+        currency: input.currency,
+        candidateWindows: input.candidateWindows,
+        peerHandles: uniquePeerHandles,
+        guestLabels: input.guestLabels,
+        ...(guestTokens.length > 0
+          ? { guestParticipantIds: guestTokens.map((g) => g.participantId) }
+          : {}),
+        ...(input.hostFreeWindows ? { hostFreeWindows: input.hostFreeWindows } : {}),
+        ...(hostDietaryPrefs ? { hostDietaryPrefs } : {}),
+        ...(hostApproxArea ? { hostApproxArea } : {}),
+        ...(input.venueCandidates ? { venueCandidates: input.venueCandidates } : {}),
+        expiresInHours: input.expiresInHours,
+        expiresAt: expiresAt.toISOString(),
+      },
+      `peer-propose:${sessionId}`,
+    );
+
+    const guestInvites: GuestInviteLink[] = [];
+    if (guestTokens.length > 0) {
+      await this.inOwnerTx(hostOwner, async (client) => {
+        for (const guest of guestTokens) {
+          await this.db.query(
+            `
+            INSERT INTO ${this.schema}.peer_auth_tokens (
+              id, token_type, token_hash, session_id, org_id, participant_id, owner_account_id, expires_at, created_at
+            )
+            VALUES ($1, 'guest', $2, $3, $4, $5, $6, $7, $8)
+            `,
+            [randomUUID(), guest.hash, sessionId, orgId, guest.participantId, hostOwner, expiresAt, now],
+            client,
+          );
+          guestInvites.push({
+            participantId: guest.participantId,
+            displayLabel: guest.displayLabel,
+            guestToken: guest.raw,
+            guestUrl: `${this.publicUrl}/c/${encodeURIComponent(guest.raw)}`,
+            expiresAt: expiresAt.toISOString(),
+          });
+        }
+      });
+    }
+
     // Mode 2 Federated A2A Push runs AFTER DB commit so unreachable peers never block session creation.
-    if (pushTargets.length > 0) {
+    const pushPeers = resolvedPeers.filter((p) => Boolean(p.federatedEndpointUrl));
+    if (pushPeers.length > 0) {
+      const participants = await new Objects(this.db, model, orgAccess).follow(
+        { type: coordinationSessionType, id: sessionId },
+        'participants',
+        coordinationSessionType,
+        100,
+      );
+      const participantByOwner = new Map(
+        participants.map((item) => [(item.properties as CoordinationParticipantObject).participantOwner, item]),
+      );
+
       const inquiry: PeerA2aInquiryPayload = {
         kind: 'eigos.peer.coordination_inquiry',
         version: '1',
@@ -1047,8 +951,8 @@ export class PeerA2AService {
         city: input.city,
         durationMinutes: input.durationMinutes,
         candidateWindows: input.candidateWindows,
-        hostHandle,
-        hostDisplayName,
+        hostHandle: hostProfile?.handle ?? 'host',
+        hostDisplayName: hostProfile?.displayName ?? 'Host',
         budgetMinorMax: input.budgetMinorMax ?? null,
         currency: input.currency,
         expiresAt: expiresAt.toISOString(),
@@ -1057,27 +961,24 @@ export class PeerA2AService {
       };
 
       const pushOutcomes = await Promise.all(
-        pushTargets.map(async (target) => ({
-          participantId: target.participantId,
-          result: await dispatchPeerA2aPush(target.endpointUrl, inquiry, {
+        pushPeers.map(async (peer) => ({
+          peerOwner: peer.owner,
+          result: await dispatchPeerA2aPush(peer.federatedEndpointUrl!, inquiry, {
             allowLoopbackHttp: this.allowLoopbackHttp,
           }),
         })),
       );
 
-      await this.inOwnerTx(hostOwner, async (client) => {
-        for (const outcome of pushOutcomes) {
-          await this.db.query(
-            `
-            UPDATE ${this.schema}.coordination_participants
-            SET push_status = $2, updated_at = now()
-            WHERE id = $1 AND session_id = $3
-            `,
-            [outcome.participantId, outcome.result.status, sessionId],
-            client,
-          );
-        }
-      });
+      const graph = new Objects(this.db, model, orgAccess);
+      const updatedAt = this.nowFn().toISOString();
+      for (const outcome of pushOutcomes) {
+        const participant = participantByOwner.get(outcome.peerOwner);
+        if (!participant) continue;
+        await graph.edit(participant.ref, participant.revision, {
+          pushStatus: outcome.result.status,
+          updatedAt,
+        });
+      }
     }
 
     const session = await this.getCoordinationSession(hostOwner, sessionId);
@@ -1085,60 +986,64 @@ export class PeerA2AService {
   }
 
   async listPendingCoordinations(owner: string): Promise<CoordinationSessionView[]> {
-    return this.inOwnerTx(owner, async (client) => {
-      const sessionsRes = await this.db.query<CoordinationSessionRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_sessions
-        WHERE status IN ('collecting', 'proposed', 'confirmed')
-        ORDER BY updated_at DESC
-        LIMIT 50
-        `,
-        [],
-        client,
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const graph = new Objects(this.db, model, access);
+    const page = await graph.query({ type: coordinationSessionType, limit: 100 });
+    const activeSessions = page.items
+      .map((item) => item.properties as CoordinationSessionObject)
+      .filter((s) => s.status === 'collecting' || s.status === 'proposed' || s.status === 'confirmed')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 50);
+
+    const views: CoordinationSessionView[] = [];
+    for (const session of activeSessions) {
+      const orgAccess = access.forOrganization(session.organizationId);
+      const orgGraph = new Objects(this.db, model, orgAccess);
+      const linked = await orgGraph.follow(
+        { type: coordinationSessionType, id: session.id },
+        'participants',
+        coordinationSessionType,
+        100,
       );
-      if (sessionsRes.rows.length === 0) return [];
-      const ids = sessionsRes.rows.map((s) => s.id);
-      const participantsRes = await this.db.query<CoordinationParticipantRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_participants
-        WHERE session_id = ANY($1::text[])
-        ORDER BY created_at ASC
-        `,
-        [ids],
-        client,
+      views.push(
+        toSessionView(
+          session,
+          linked.map((item) => item.properties as CoordinationParticipantObject),
+          owner,
+        ),
       );
-      const bySession = new Map<string, CoordinationParticipantRow[]>();
-      for (const row of participantsRes.rows) {
-        const list = bySession.get(row.session_id);
-        if (list) list.push(row);
-        else bySession.set(row.session_id, [row]);
-      }
-      return sessionsRes.rows.map((session) =>
-        toSessionView(session, bySession.get(session.id) ?? [], owner),
-      );
-    });
+    }
+    return views;
+  }
+
+  private resolveSessionOrgAccess(access: Access, sessionId: string): Access {
+    if (!uuidPattern.test(sessionId)) {
+      throw new NotFound('Coordination session not found');
+    }
+    try {
+      return access.forOrganization(coordOrgId(sessionId));
+    } catch {
+      throw new NotFound('Coordination session not found');
+    }
   }
 
   async getCoordinationSession(owner: string, sessionId: string): Promise<CoordinationSessionView> {
-    return this.inOwnerTx(owner, async (client) => {
-      const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1`,
-        [sessionId],
-        client,
-      );
-      const session = sessionRes.rows[0];
-      if (!session) throw new NotFound('Coordination session not found');
-      const participantsRes = await this.db.query<CoordinationParticipantRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_participants
-        WHERE session_id = $1
-        ORDER BY created_at ASC
-        `,
-        [sessionId],
-        client,
-      );
-      return toSessionView(session, participantsRes.rows, owner);
-    });
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, sessionId);
+
+    const graph = new Objects(this.db, model, orgAccess);
+    const sessionObj = await graph
+      .read({ type: coordinationSessionType, id: sessionId })
+      .catch((error) => {
+        if (error instanceof NotFound) throw new NotFound('Coordination session not found');
+        throw error;
+      });
+    const linked = await graph.follow(sessionObj.ref, 'participants', coordinationSessionType, 100);
+    return toSessionView(
+      sessionObj.properties as CoordinationSessionObject,
+      linked.map((item) => item.properties as CoordinationParticipantObject),
+      owner,
+    );
   }
 
   async submitCoordinationResponse(
@@ -1146,75 +1051,37 @@ export class PeerA2AService {
     rawInput: SubmitCoordinationResponseInput,
   ): Promise<CoordinationSessionView> {
     const input = submitCoordinationResponseInputSchema.parse(rawInput);
-    const area = quantizeApproxArea(input.approxArea);
-    const now = this.nowFn();
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, input.sessionId);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: input.sessionId };
 
-    const { shouldCompute, sessionSnapshot, participantsSnapshot } = await this.inOwnerTx(
-      owner,
-      async (client) => {
-        const sessionRes = await this.db.query<CoordinationSessionRow>(
-          `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
-          [input.sessionId],
-          client,
-        );
-        const session = sessionRes.rows[0];
-        if (!session) throw new NotFound('Coordination session not found');
-        this.assertSessionMutable(session, now);
-
-        const updateRes = await this.db.query<CoordinationParticipantRow>(
-          `
-          UPDATE ${this.schema}.coordination_participants
-          SET status = $3,
-              free_windows = $4::jsonb,
-              dietary_prefs = $5::jsonb,
-              approx_area = $6::jsonb,
-              approved_terms_digest = NULL,
-              confirmed_at = NULL,
-              responded_at = now(),
-              updated_at = now()
-          WHERE session_id = $1 AND participant_owner = $2
-          RETURNING *
-          `,
-          [
-            input.sessionId,
-            owner,
-            input.status,
-            input.freeWindows ? JSON.stringify(input.freeWindows) : null,
-            input.dietaryPrefs ? JSON.stringify(input.dietaryPrefs) : null,
-            area ? JSON.stringify(area) : null,
-          ],
-          client,
-        );
-        if (!updateRes.rowCount) {
-          throw new PermissionDenied('You are not a participant in this coordination session');
-        }
-
-        const allRes = await this.db.query<CoordinationParticipantRow>(
-          `
-          SELECT * FROM ${this.schema}.coordination_participants
-          WHERE session_id = $1
-          ORDER BY created_at ASC
-          `,
-          [input.sessionId],
-          client,
-        );
-        const allResponded = allRes.rows.every((p) => p.status !== 'invited');
-        const hasActive = allRes.rows.some((p) => p.status !== 'declined');
-        return {
-          shouldCompute: allResponded && hasActive,
-          sessionSnapshot: session,
-          participantsSnapshot: allRes.rows,
-        };
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.respondCoordination,
+      {
+        session: sessionRef,
+        status: input.status,
+        ...(input.freeWindows ? { freeWindows: input.freeWindows } : {}),
+        ...(input.dietaryPrefs ? { dietaryPrefs: input.dietaryPrefs } : {}),
+        ...(input.approxArea ? { approxArea: input.approxArea } : {}),
       },
+      `peer-respond:${randomUUID()}`,
     );
 
-    if (shouldCompute) {
-      const venues = await this.resolveVenueCandidates(sessionSnapshot, participantsSnapshot);
-      await this.persistComputedProposals(
-        (fn) => this.inOwnerTx(owner, fn),
-        input.sessionId,
-        venues,
-        false,
+    const graph = new Objects(this.db, model, orgAccess);
+    const linked = await graph.follow(sessionRef, 'participants', coordinationSessionType, 100);
+    const participants = linked.map((item) => item.properties as CoordinationParticipantObject);
+    const allResponded = participants.every((p) => p.responseStatus !== 'invited');
+    const hasActive = participants.some((p) => p.responseStatus !== 'declined');
+
+    if (allResponded && hasActive) {
+      await this.actions.apply(
+        orgAccess,
+        model,
+        peerCoordinationActions.computeProposals,
+        { session: sessionRef },
+        `peer-autocompute:${randomUUID()}`,
       );
     }
 
@@ -1226,45 +1093,19 @@ export class PeerA2AService {
     rawInput: ComputeCoordinationProposalsInput,
   ): Promise<CoordinationSessionView> {
     const input = computeCoordinationProposalsInputSchema.parse(rawInput);
-    const now = this.nowFn();
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, input.sessionId);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: input.sessionId };
 
-    const { sessionSnapshot, participantsSnapshot } = await this.inOwnerTx(owner, async (client) => {
-      const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_sessions
-        WHERE id = $1
-          AND (host_owner = $2 OR $2 = ANY(participant_owners))
-        `,
-        [input.sessionId, owner],
-        client,
-      );
-      const session = sessionRes.rows[0];
-      if (!session) throw new NotFound('Coordination session not found');
-      this.assertSessionMutable(session, now);
-
-      const participantsRes = await this.db.query<CoordinationParticipantRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_participants
-        WHERE session_id = $1
-        ORDER BY created_at ASC
-        `,
-        [input.sessionId],
-        client,
-      );
-      return { sessionSnapshot: session, participantsSnapshot: participantsRes.rows };
-    });
-
-    const venues = await this.resolveVenueCandidates(
-      sessionSnapshot,
-      participantsSnapshot,
-      input.venueCandidates,
-    );
-
-    await this.persistComputedProposals(
-      (fn) => this.inOwnerTx(owner, fn),
-      input.sessionId,
-      venues,
-      Boolean(input.venueCandidates && input.venueCandidates.length > 0),
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.computeProposals,
+      {
+        session: sessionRef,
+        ...(input.venueCandidates ? { venueCandidates: input.venueCandidates } : {}),
+      },
+      `peer-compute:${randomUUID()}`,
     );
 
     return this.getCoordinationSession(owner, input.sessionId);
@@ -1283,18 +1124,20 @@ export class PeerA2AService {
     rawInput: ConfirmCoordinationProposalInput,
   ): Promise<CoordinationSessionView> {
     const input = confirmCoordinationProposalInputSchema.parse(rawInput);
-    const now = this.nowFn();
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, input.sessionId);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: input.sessionId };
 
-    await this.inOwnerTx(owner, async (client) => {
-      await this.confirmInsideTx(
-        client,
-        input.sessionId,
-        input.termsDigest,
-        now,
-        (p) => p.participant_owner === owner,
-        owner,
-      );
-    });
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.confirmProposal,
+      {
+        session: sessionRef,
+        termsDigest: input.termsDigest,
+      },
+      `peer-confirm:${randomUUID()}`,
+    );
 
     return this.getCoordinationSession(owner, input.sessionId);
   }
@@ -1304,43 +1147,51 @@ export class PeerA2AService {
     rawInput: CancelCoordinationSessionInput,
   ): Promise<CoordinationSessionView> {
     const input = cancelCoordinationSessionInputSchema.parse(rawInput);
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, input.sessionId);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: input.sessionId };
 
-    await this.inOwnerTx(owner, async (client) => {
-      const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_sessions
-        WHERE id = $1
-          AND (host_owner = $2 OR $2 = ANY(participant_owners))
-        FOR UPDATE
-        `,
-        [input.sessionId, owner],
-        client,
-      );
-      const session = sessionRes.rows[0];
-      if (!session) throw new NotFound('Coordination session not found');
-      if (session.host_owner !== owner) {
-        throw new PermissionDenied('Only the session host can cancel a coordination session');
-      }
-      if (session.status === 'canceled') return;
-      await this.db.query(
-        `
-        UPDATE ${this.schema}.coordination_sessions
-        SET status = 'canceled', updated_at = now()
-        WHERE id = $1
-        `,
-        [input.sessionId],
-        client,
-      );
-    });
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.cancelSession,
+      {
+        session: sessionRef,
+        ...(input.reason ? { reason: input.reason } : {}),
+      },
+      `peer-cancel:${randomUUID()}`,
+    );
 
     return this.getCoordinationSession(owner, input.sessionId);
   }
 
+  async expireCoordinationSession(owner: string, sessionId: string): Promise<CoordinationSessionView> {
+    const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
+    const orgAccess = this.resolveSessionOrgAccess(access, sessionId);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: sessionId };
+
+    await this.actions.apply(
+      orgAccess,
+      model,
+      peerCoordinationActions.expireSession,
+      { session: sessionRef },
+      `peer-expire:${randomUUID()}`,
+    );
+
+    return this.getCoordinationSession(owner, sessionId);
+  }
+
   // ---------------------------------------------------------------------------
-  // 3. External Guest Token Backend API (Ready for PR B /c/:token Web UI)
+  // 3. Thin /c/:token Guest BFF (Backed by peer_auth_tokens + Governed Actions)
   // ---------------------------------------------------------------------------
 
-  async readGuestCoordinationByToken(rawToken: string): Promise<GuestCoordinationView> {
+  private async resolveGuestPrincipal(rawToken: string): Promise<{
+    sessionId: string;
+    orgId: string;
+    participantId: string;
+    guestOrgAccess: Access;
+    model: PublishedOntology;
+  }> {
     const token = rawToken.trim();
     if (token.length < 16 || token.length > 256) {
       throw new NotFound('Guest coordination link is invalid');
@@ -1348,9 +1199,82 @@ export class PeerA2AService {
     const tokenHash = hashPeerSecretToken(token);
     const now = this.nowFn();
 
-    return this.inGuestTx(tokenHash, async (client) => {
-      const { session, participants, guest } = await this.loadGuestContext(client, tokenHash, now, false);
-      return toGuestView(session, participants, guest);
+    const row = await this.db.transaction(async (client) => {
+      await this.db.query(
+        `SELECT pg_catalog.set_config('eigos.peer_guest_token_hash', $1, true)`,
+        [tokenHash],
+        client,
+      );
+      const res = await this.db.query<{
+        session_id: string | null;
+        org_id: string | null;
+        participant_id: string | null;
+        expires_at: Date;
+        revoked_at: Date | null;
+      }>(
+        `
+        SELECT session_id, org_id, participant_id, expires_at, revoked_at
+        FROM ${this.schema}.peer_auth_tokens
+        WHERE token_type = 'guest' AND token_hash = $1
+        `,
+        [tokenHash],
+        client,
+      );
+      return res.rows[0];
+    });
+
+    if (!row || !row.session_id || !row.org_id || !row.participant_id) {
+      throw new NotFound('Guest coordination link is invalid');
+    }
+    if (row.revoked_at) {
+      throw new Conflict('Coordination session has been canceled');
+    }
+    if (row.expires_at.getTime() <= now.getTime()) {
+      throw new Conflict('Guest coordination link has expired');
+    }
+
+    const model = await this.activeModel();
+    const baseGuestAccess = await Access.load(this.db, {
+      owner: PEER_GUEST_ACTOR,
+      clientId: `guest:${row.participant_id}`,
+      scopes: ['ontology:read', 'ontology:write'],
+    });
+    const guestOrgAccess = baseGuestAccess.forOrganization(row.org_id);
+    return {
+      sessionId: row.session_id,
+      orgId: row.org_id,
+      participantId: row.participant_id,
+      guestOrgAccess,
+      model,
+    };
+  }
+
+  async readGuestCoordinationByToken(rawToken: string): Promise<GuestCoordinationView> {
+    const { sessionId, participantId, guestOrgAccess, model } = await this.resolveGuestPrincipal(rawToken);
+    const now = this.nowFn();
+
+    return this.db.withOwner(PEER_GUEST_ACTOR, async () => {
+      const graph = new Objects(this.db, model, guestOrgAccess);
+      const sessionObj = await graph
+        .read({ type: coordinationSessionType, id: sessionId })
+        .catch((error) => {
+          if (error instanceof NotFound) throw new NotFound('Coordination session not found');
+          throw error;
+        });
+      const session = sessionObj.properties as CoordinationSessionObject;
+      if (session.status === 'canceled') {
+        throw new Conflict('Coordination session has been canceled');
+      }
+      if (session.status === 'expired' || Date.parse(session.expiresAt) <= now.getTime()) {
+        throw new Conflict('Coordination session has expired');
+      }
+      const linked = await graph.follow(sessionObj.ref, 'participants', coordinationSessionType, 100);
+      const participants = linked.map((item) => item.properties as CoordinationParticipantObject);
+      const guestRow = participants.find((p) => p.id === participantId && p.role === 'guest');
+      if (!guestRow) {
+        throw new NotFound('Guest coordination link is invalid');
+      }
+      return toGuestView(session, participants, guestRow);
     });
   }
 
@@ -1358,72 +1282,42 @@ export class PeerA2AService {
     rawToken: string,
     rawInput: SubmitGuestCoordinationResponseInput,
   ): Promise<GuestCoordinationView> {
-    const token = rawToken.trim();
-    if (token.length < 16 || token.length > 256) {
-      throw new NotFound('Guest coordination link is invalid');
-    }
     const input = submitGuestCoordinationResponseInputSchema.parse(rawInput);
-    const tokenHash = hashPeerSecretToken(token);
-    const area = quantizeApproxArea(input.approxArea);
-    const now = this.nowFn();
+    const { sessionId, participantId, guestOrgAccess, model } = await this.resolveGuestPrincipal(rawToken);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: sessionId };
 
-    const { shouldCompute, sessionSnapshot, participantsSnapshot } = await this.inGuestTx(
-      tokenHash,
-      async (client) => {
-        const { session, guest } = await this.loadGuestContext(client, tokenHash, now, true);
-        this.assertSessionMutable(session, now);
-
-        await this.db.query(
-          `
-          UPDATE ${this.schema}.coordination_participants
-          SET status = $2,
-              free_windows = $3::jsonb,
-              dietary_prefs = $4::jsonb,
-              approx_area = $5::jsonb,
-              approved_terms_digest = NULL,
-              confirmed_at = NULL,
-              responded_at = now(),
-              updated_at = now()
-          WHERE id = $1
-          `,
-          [
-            guest.id,
-            input.status,
-            input.freeWindows ? JSON.stringify(input.freeWindows) : null,
-            input.dietaryPrefs ? JSON.stringify(input.dietaryPrefs) : null,
-            area ? JSON.stringify(area) : null,
-          ],
-          client,
-        );
-
-        const allRes = await this.db.query<CoordinationParticipantRow>(
-          `
-          SELECT * FROM ${this.schema}.coordination_participants
-          WHERE session_id = $1
-          ORDER BY created_at ASC
-          `,
-          [session.id],
-          client,
-        );
-        const allResponded = allRes.rows.every((p) => p.status !== 'invited');
-        const hasActive = allRes.rows.some((p) => p.status !== 'declined');
-        return {
-          shouldCompute: allResponded && hasActive,
-          sessionSnapshot: session,
-          participantsSnapshot: allRes.rows,
-        };
-      },
-    );
-
-    if (shouldCompute) {
-      const venues = await this.resolveVenueCandidates(sessionSnapshot, participantsSnapshot);
-      await this.persistComputedProposals(
-        (fn) => this.inGuestTx(tokenHash, fn),
-        sessionSnapshot.id,
-        venues,
-        false,
+    await this.db.withOwner(PEER_GUEST_ACTOR, async () => {
+      await this.actions.apply(
+        guestOrgAccess,
+        model,
+        peerCoordinationActions.respondCoordination,
+        {
+          session: sessionRef,
+          status: input.status,
+          participantId,
+          ...(input.freeWindows ? { freeWindows: input.freeWindows } : {}),
+          ...(input.dietaryPrefs ? { dietaryPrefs: input.dietaryPrefs } : {}),
+          ...(input.approxArea ? { approxArea: input.approxArea } : {}),
+        },
+        `peer-guest-respond:${randomUUID()}`,
       );
-    }
+
+      const graph = new Objects(this.db, model, guestOrgAccess);
+      const linked = await graph.follow(sessionRef, 'participants', coordinationSessionType, 100);
+      const participants = linked.map((item) => item.properties as CoordinationParticipantObject);
+      const allResponded = participants.every((p) => p.responseStatus !== 'invited');
+      const hasActive = participants.some((p) => p.responseStatus !== 'declined');
+
+      if (allResponded && hasActive) {
+        await this.actions.apply(
+          guestOrgAccess,
+          model,
+          peerCoordinationActions.computeProposals,
+          { session: sessionRef },
+          `peer-guest-autocompute:${randomUUID()}`,
+        );
+      }
+    });
 
     return this.readGuestCoordinationByToken(rawToken);
   }
@@ -1432,334 +1326,24 @@ export class PeerA2AService {
     rawToken: string,
     rawInput: ConfirmGuestCoordinationProposalInput,
   ): Promise<GuestCoordinationView> {
-    const token = rawToken.trim();
-    if (token.length < 16 || token.length > 256) {
-      throw new NotFound('Guest coordination link is invalid');
-    }
     const input = confirmGuestCoordinationProposalInputSchema.parse(rawInput);
-    const tokenHash = hashPeerSecretToken(token);
-    const now = this.nowFn();
+    const { sessionId, participantId, guestOrgAccess, model } = await this.resolveGuestPrincipal(rawToken);
+    const sessionRef: ObjectRef = { type: coordinationSessionType, id: sessionId };
 
-    await this.inGuestTx(tokenHash, async (client) => {
-      const { session, guest } = await this.loadGuestContext(client, tokenHash, now, true);
-      await this.confirmInsideTx(
-        client,
-        session.id,
-        input.termsDigest,
-        now,
-        (p) => p.id === guest.id,
+    await this.db.withOwner(PEER_GUEST_ACTOR, async () => {
+      await this.actions.apply(
+        guestOrgAccess,
+        model,
+        peerCoordinationActions.confirmProposal,
+        {
+          session: sessionRef,
+          termsDigest: input.termsDigest,
+          participantId,
+        },
+        `peer-guest-confirm:${randomUUID()}`,
       );
     });
 
     return this.readGuestCoordinationByToken(rawToken);
-  }
-
-  // ---------------------------------------------------------------------------
-  // Internal Helpers
-  // ---------------------------------------------------------------------------
-
-  private assertSessionMutable(session: CoordinationSessionRow, now: Date): void {
-    if (session.status === 'canceled') {
-      throw new Conflict('Coordination session has been canceled');
-    }
-    if (session.status === 'confirmed') {
-      throw new Conflict('Coordination session is already confirmed and locked');
-    }
-    if (session.status === 'expired' || session.expires_at.getTime() <= now.getTime()) {
-      throw new Conflict('Coordination session has expired');
-    }
-  }
-
-  private async loadGuestContext(
-    client: PoolClient,
-    tokenHash: string,
-    now: Date,
-    forUpdate: boolean,
-  ): Promise<{
-    session: CoordinationSessionRow;
-    participants: CoordinationParticipantRow[];
-    guest: CoordinationParticipantRow;
-  }> {
-    const guestRes = await this.db.query<CoordinationParticipantRow>(
-      `SELECT * FROM ${this.schema}.coordination_participants WHERE guest_token_hash = $1`,
-      [tokenHash],
-      client,
-    );
-    const guest = guestRes.rows[0];
-    if (!guest) {
-      throw new NotFound('Guest coordination link is invalid');
-    }
-    if (guest.guest_token_expires_at && guest.guest_token_expires_at.getTime() <= now.getTime()) {
-      throw new Conflict('Guest coordination link has expired');
-    }
-
-    const sessionRes = await this.db.query<CoordinationSessionRow>(
-      `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 ${forUpdate ? 'FOR UPDATE' : ''}`,
-      [guest.session_id],
-      client,
-    );
-    const session = sessionRes.rows[0];
-    if (!session) {
-      throw new NotFound('Coordination session not found');
-    }
-    if (session.status === 'canceled') {
-      throw new Conflict('Coordination session has been canceled');
-    }
-    if (session.status === 'expired' || session.expires_at.getTime() <= now.getTime()) {
-      throw new Conflict('Coordination session has expired');
-    }
-
-    const participantsRes = await this.db.query<CoordinationParticipantRow>(
-      `
-      SELECT * FROM ${this.schema}.coordination_participants
-      WHERE session_id = $1
-      ORDER BY created_at ASC
-      `,
-      [session.id],
-      client,
-    );
-    return { session, participants: participantsRes.rows, guest };
-  }
-
-  private async resolveVenueCandidates(
-    session: CoordinationSessionRow,
-    participants: readonly CoordinationParticipantRow[],
-    explicitCandidates?: VenueCandidate[],
-  ): Promise<VenueCandidate[]> {
-    if (explicitCandidates && explicitCandidates.length > 0) return explicitCandidates;
-    if (Array.isArray(session.venue_candidates) && session.venue_candidates.length > 0) {
-      return session.venue_candidates;
-    }
-    if (!this.venueDiscovery) return [];
-
-    const solverParticipants = toSolverParticipants(participants);
-    const merged = mergeDietaryAndBudget(session.budget_minor_max, solverParticipants);
-    const midpoint = computeCoarseMidpoint(solverParticipants);
-    const dominantDistrict = solverParticipants.find((p) => !p.declined && p.approxArea?.district)
-      ?.approxArea?.district;
-    try {
-      const provided = await this.venueDiscovery.discoverVenues({
-        city: session.city,
-        ...(dominantDistrict ? { district: dominantDistrict } : {}),
-        ...(midpoint ? { centerLat: midpoint.lat, centerLng: midpoint.lng } : {}),
-        preferredCuisines: merged.preferredCuisinesRanked.map((c) => c.label),
-        hardExclusions: merged.hardExclusionLabels,
-        ...(merged.effectiveBudgetMaxMinor !== undefined
-          ? { maxBudgetMinor: merged.effectiveBudgetMaxMinor }
-          : {}),
-        currency: session.currency,
-        limit: LIVE_VENUE_DEFAULT_LIMIT,
-      });
-      const sanitized: VenueCandidate[] = [];
-      for (const item of provided) {
-        if (sanitized.length >= LIVE_VENUE_DEFAULT_LIMIT) break;
-        const parsed = venueCandidateSchema.safeParse(item);
-        if (parsed.success) sanitized.push(parsed.data);
-      }
-      return sanitized;
-    } catch {
-      return [];
-    }
-  }
-
-  private async persistComputedProposals(
-    runTx: <T>(fn: (client: PoolClient) => Promise<T>) => Promise<T>,
-    sessionId: string,
-    venueCandidates: VenueCandidate[],
-    saveVenueCandidates: boolean,
-  ): Promise<void> {
-    const now = this.nowFn();
-    await runTx(async (client) => {
-      const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
-        [sessionId],
-        client,
-      );
-      const session = sessionRes.rows[0];
-      if (!session) throw new NotFound('Coordination session not found');
-      this.assertSessionMutable(session, now);
-
-      const participantsRes = await this.db.query<CoordinationParticipantRow>(
-        `
-        SELECT * FROM ${this.schema}.coordination_participants
-        WHERE session_id = $1
-        ORDER BY created_at ASC
-        `,
-        [sessionId],
-        client,
-      );
-
-      const proposals = solveDinnerProposals({
-        sessionId: session.id,
-        title: session.title,
-        city: session.city,
-        durationMinutes: session.duration_minutes,
-        budgetMinorMin: session.budget_minor_min,
-        budgetMinorMax: session.budget_minor_max,
-        currency: session.currency,
-        candidateWindows: session.candidate_windows,
-        participants: toSolverParticipants(participantsRes.rows),
-        venueCandidates,
-      });
-
-      const oldDigests = new Set((session.proposals ?? []).map((p) => p.termsDigest));
-      const newDigests = new Set(proposals.map((p) => p.termsDigest));
-      const proposalsChanged =
-        oldDigests.size !== newDigests.size || [...newDigests].some((d) => !oldDigests.has(d));
-
-      await this.db.query(
-        `
-        UPDATE ${this.schema}.coordination_sessions
-        SET status = 'proposed',
-            proposals = $2::jsonb,
-            venue_candidates = CASE WHEN $3::boolean THEN $4::jsonb ELSE venue_candidates END,
-            updated_at = now()
-        WHERE id = $1
-        `,
-        [sessionId, JSON.stringify(proposals), saveVenueCandidates, JSON.stringify(venueCandidates)],
-        client,
-      );
-
-      // If proposals changed and caller is host, clear any stale confirmations.
-      if (proposalsChanged) {
-        for (const p of participantsRes.rows) {
-          if (p.approved_terms_digest && !newDigests.has(p.approved_terms_digest)) {
-            await this.db.query(
-              `
-              UPDATE ${this.schema}.coordination_participants
-              SET approved_terms_digest = NULL,
-                  confirmed_at = NULL,
-                  status = CASE WHEN status = 'confirmed' THEN 'responded' ELSE status END,
-                  updated_at = now()
-              WHERE id = $1
-              `,
-              [p.id],
-              client,
-            );
-          }
-        }
-      }
-    });
-  }
-
-  private async confirmInsideTx(
-    client: PoolClient,
-    sessionId: string,
-    termsDigest: string,
-    now: Date,
-    matchParticipant: (row: CoordinationParticipantRow) => boolean,
-    ownerGuard?: string,
-  ): Promise<void> {
-    const sessionRes = await this.db.query<CoordinationSessionRow>(
-      ownerGuard
-        ? `
-          SELECT * FROM ${this.schema}.coordination_sessions
-          WHERE id = $1
-            AND (host_owner = $2 OR $2 = ANY(participant_owners))
-          FOR UPDATE
-          `
-        : `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
-      ownerGuard ? [sessionId, ownerGuard] : [sessionId],
-      client,
-    );
-    const session = sessionRes.rows[0];
-    if (!session) throw new NotFound('Coordination session not found');
-    if (session.status === 'canceled') {
-      throw new Conflict('Coordination session has been canceled');
-    }
-    if (session.status === 'expired' || session.expires_at.getTime() <= now.getTime()) {
-      throw new Conflict('Coordination session has expired');
-    }
-    if (session.status === 'confirmed') {
-      if (session.confirmed_terms_digest === termsDigest) return;
-      throw new Conflict('Coordination session is already confirmed with a different proposal');
-    }
-    if (session.status !== 'proposed' || !Array.isArray(session.proposals) || session.proposals.length === 0) {
-      throw new Conflict('Coordination session has no computed proposals to confirm yet');
-    }
-
-    const matchedProposal = session.proposals.find((p) => p.termsDigest === termsDigest);
-    if (!matchedProposal) {
-      throw new Conflict('Provided termsDigest does not match any active proposal');
-    }
-
-    const participantsRes = await this.db.query<CoordinationParticipantRow>(
-      `
-      SELECT * FROM ${this.schema}.coordination_participants
-      WHERE session_id = $1
-      ORDER BY created_at ASC
-      `,
-      [sessionId],
-      client,
-    );
-    const target = participantsRes.rows.find(matchParticipant);
-    if (!target) {
-      throw new PermissionDenied('You are not a participant in this coordination session');
-    }
-    if (target.status === 'declined') {
-      throw new Conflict('Declined participants cannot confirm a proposal without responding as available');
-    }
-
-    await this.db.query(
-      `
-      UPDATE ${this.schema}.coordination_participants
-      SET status = 'confirmed',
-          approved_terms_digest = $2,
-          confirmed_at = now(),
-          updated_at = now()
-      WHERE id = $1
-      `,
-      [target.id, termsDigest],
-      client,
-    );
-
-    const refreshedRes = await this.db.query<CoordinationParticipantRow>(
-      `
-      SELECT * FROM ${this.schema}.coordination_participants
-      WHERE session_id = $1
-      ORDER BY created_at ASC
-      `,
-      [sessionId],
-      client,
-    );
-    const active = refreshedRes.rows.filter((p) => p.status !== 'declined');
-    const allConfirmedSameDigest =
-      active.length > 0 &&
-      active.every((p) => p.status === 'confirmed' && p.approved_terms_digest === termsDigest);
-
-    if (allConfirmedSameDigest) {
-      const icsContent = buildDinnerIcs({
-        sessionId: session.id,
-        title: session.title,
-        proposal: matchedProposal,
-        participantLabels: active.map((p) => p.display_label),
-        generatedAt: now,
-      });
-      const handoffs = buildCoordinationHandoffs({
-        proposal: matchedProposal,
-        participants: toSolverParticipants(refreshedRes.rows),
-      });
-
-      await this.db.query(
-        `
-        UPDATE ${this.schema}.coordination_sessions
-        SET status = 'confirmed',
-            confirmed_proposal_index = $2,
-            confirmed_terms_digest = $3,
-            ics_content = $4,
-            handoffs = $5::jsonb,
-            updated_at = now()
-        WHERE id = $1
-        `,
-        [
-          session.id,
-          matchedProposal.proposalIndex,
-          matchedProposal.termsDigest,
-          icsContent,
-          JSON.stringify(handoffs),
-        ],
-        client,
-      );
-    }
   }
 }

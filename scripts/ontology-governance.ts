@@ -40,25 +40,10 @@ export const APP_SQL_TABLE_ALLOWLIST: Readonly<Record<string, ShadowSqlAllowlist
     file: 'packages/capabilities/didi/account-credentials.ts',
     reason: 'AES-256-GCM sealed per-owner DiDi MCP credentials under strict private RLS',
   },
-  peer_profiles: {
-    category: 'grandfathered_pending_p1_ontology',
+  peer_auth_tokens: {
+    category: 'auth_iam',
     file: 'packages/capabilities/peer-a2a/schema.ts',
-    reason: 'Peer A2A discovery profile under participant-scoped FORCE RLS (pending P1 Ontology migration)',
-  },
-  peer_connections: {
-    category: 'grandfathered_pending_p1_ontology',
-    file: 'packages/capabilities/peer-a2a/schema.ts',
-    reason: 'Peer A2A consent graph & invite digests under FORCE RLS (pending P1 Ontology migration)',
-  },
-  coordination_sessions: {
-    category: 'grandfathered_pending_p1_ontology',
-    file: 'packages/capabilities/peer-a2a/schema.ts',
-    reason: 'Peer A2A dinner coordination sessions under FORCE RLS (pending P1 Ontology migration)',
-  },
-  coordination_participants: {
-    category: 'grandfathered_pending_p1_ontology',
-    file: 'packages/capabilities/peer-a2a/schema.ts',
-    reason: 'Peer A2A participant & guest responses under FORCE RLS (pending P1 Ontology migration)',
+    reason: 'Minimal SHA-256 hashed Peer A2A invite & /c/:token guest auth secrets under FORCE RLS',
   },
   vm_installation: {
     category: 'ops_runtime',

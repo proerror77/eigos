@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PeerA2AService, assertPeerA2AIsolation, type VenueCandidate } from '../packages/capabilities/peer-a2a/index.js';
 import { syncAccountGrants } from '../packages/runtime/access.js';
+import { syncPeerCoordinationAccountGrants } from '../packages/solutions/eigos/installation.js';
 import { Database } from '../packages/runtime/database.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
@@ -27,6 +28,7 @@ test('Peer A2A /account UI: handle, HTTPS endpoint validation, one-time invite f
   try {
     g = await accountGateway(f, { signup: 'open' });
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     const alice = await createApprovedMember(g, 'portal-alice', 'portal-alice@example.test');
     const bob = await createApprovedMember(g, 'portal-bob', 'portal-bob@example.test');
@@ -361,6 +363,7 @@ test('Guest web fallback /c/:token: security headers, 404 on invalid/canceled, X
     const gw = await accountGateway(f, { signup: 'open' });
     g = gw;
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     const host = await createApprovedMember(gw, 'guest-host', 'guest-host@example.test');
     const peerService = new PeerA2AService(f.db, { publicUrl: gw.config.PUBLIC_URL });
@@ -625,6 +628,7 @@ test('Peer A2A /account portal and /c/:token guest flow work end-to-end under re
     await assertOwnerIsolation(restricted);
     await assertPeerA2AIsolation(restricted);
     await syncAccountGrants(f.db, f.model);
+    await syncPeerCoordinationAccountGrants(f.db, f.model);
 
     const restrictedFixture = { ...f, db: restricted };
     const gw = await accountGateway(restrictedFixture, { signup: 'open' });

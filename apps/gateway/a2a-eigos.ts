@@ -95,6 +95,10 @@ export const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = 
     name: 'Pet-Friendly Ride',
     summary: 'Prepare and record pet-friendly ride handoffs.',
   },
+  PeerCoordination: {
+    name: 'Peer Agent Coordination',
+    summary: 'Discover consented peer agents, exchange privacy-bounded free/busy windows and dietary preferences, compute Top-3 dinner proposals, and lock mutual confirmation with RFC 5545 .ics and Route 1 handoffs.',
+  },
 };
 
 function humanizeApiName(apiName: string): string {
@@ -127,12 +131,6 @@ export function eigosAgentCard(publicUrl: string, capabilities?: InstalledRuntim
     const skill = summarizeProfile(profile);
     skillsById.set(skill.id, skill);
   }
-  skillsById.set('peerCoordination', {
-    id: 'peerCoordination',
-    name: 'Peer Agent Coordination',
-    description: 'Discover consented peer agents, exchange privacy-bounded free/busy windows and dietary preferences, compute Top-3 dinner proposals, and lock mutual confirmation with RFC 5545 .ics and Route 1 handoffs.',
-    tags: ['peer', 'a2a', 'coordination', 'dinner', 'calendar', 'free-busy'],
-  });
   for (const extra of capabilities?.publicSkills ?? []) {
     if (!skillsById.has(extra.id)) {
       skillsById.set(extra.id, {
