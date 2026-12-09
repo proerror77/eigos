@@ -1397,11 +1397,16 @@ export function mergeOutcomesIntoTrainingSamples(
 
     const scenarioId =
       outcome.scenarioId ??
-      `outcome-${outcome.tripId}-${dedupKey ?? digest([idx, outcome.tripId, outcome.outcomeType, outcome.candidates]).slice(0, 12)}`;
+      (outcome.invocationId
+        ? `outcome-inv-${outcome.invocationId}`
+        : `outcome-${outcome.tripId}-${dedupKey ?? digest([idx, outcome.tripId, outcome.outcomeType, outcome.candidates]).slice(0, 12)}`);
 
     const matchesChosen = (cand: ReplanOutcomeSample['candidates'][number]): boolean => {
-      if (outcome.chosenTermsDigest && cand.termsDigest) {
-        return timingSafeHexEquals(cand.termsDigest, outcome.chosenTermsDigest);
+      if (outcome.chosenTermsDigest) {
+        if (!cand.termsDigest || !timingSafeHexEquals(cand.termsDigest, outcome.chosenTermsDigest)) {
+          return false;
+        }
+        return outcome.chosenStrategyKind ? cand.strategyKind === outcome.chosenStrategyKind : true;
       }
       if (outcome.chosenStrategyKind) {
         return cand.strategyKind === outcome.chosenStrategyKind;
@@ -1413,7 +1418,12 @@ export function mergeOutcomesIntoTrainingSamples(
 
     if (outcome.outcomeType === 'adopted_rank_1' || outcome.outcomeType === 'adopted_lower_rank') {
       let chosenIndex = sortedByRank.findIndex(matchesChosen);
-      if (chosenIndex < 0 && outcome.outcomeType === 'adopted_rank_1') {
+      if (
+        chosenIndex < 0 &&
+        outcome.outcomeType === 'adopted_rank_1' &&
+        !outcome.chosenTermsDigest &&
+        !outcome.chosenStrategyKind
+      ) {
         chosenIndex = 0;
       }
       if (chosenIndex < 0) {

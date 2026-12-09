@@ -11,15 +11,20 @@ import { jwtVerifier } from '../apps/gateway/auth.js';
 import { HEALTH_ROUTE, PREDICT_ROUTE, RELOAD_ROUTE } from '../apps/compute-ml/server.js';
 import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import { ensurePeerA2ATables } from '../packages/capabilities/peer-a2a/schema.js';
-import { REPLAN_FEATURE_SPEC_DIGEST } from '../packages/capabilities/scheduling/multi-leg-replan-candidates.js';
+import { REPLAN_FEATURE_SPEC_DIGEST, generateMultiLegReplanCandidates } from '../packages/capabilities/scheduling/multi-leg-replan-candidates.js';
 import {
   DEFAULT_REPLAN_MODEL_NAME,
   generateBootstrapReplanDataset,
+  scoreReplanCandidates,
   trainReplanRankerModel,
 } from '../packages/capabilities/scheduling/multi-leg-replan-model.js';
-import { DEFAULT_MULTILEG_REPLAN_ENDPOINT_NAME } from '../packages/capabilities/scheduling/multi-leg-trip.js';
+import {
+  DEFAULT_MULTILEG_REPLAN_ENDPOINT_NAME,
+  multiLegTripFunctions,
+  normalizeTripLegs,
+} from '../packages/capabilities/scheduling/multi-leg-trip.js';
 import { readConfig } from '../packages/core/config.js';
-import { digest } from '../packages/core/identity.js';
+import { Conflict, digest } from '../packages/core/identity.js';
 import {
   multiLegTripActions,
   multiLegTripFunctionNames,
@@ -357,6 +362,8 @@ test('Production createApp keeps allowLocalHttp strictly disabled (SSRF fail-clo
     jwtVerifier(config.OAUTH_ISSUER!, config.PUBLIC_URL, identity.jwks, config.OAUTH_TENANT_CLAIM, config.PUBLIC_URL + '/mcp'),
   );
   server = gateway.app.listen(0, '127.0.0.1');
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
   await new Promise<void>((resolve) => server!.once('listening', resolve));
   const port = (server.address() as AddressInfo).port;
   const gatewayUrl = `http://127.0.0.1:${port}`;
@@ -521,6 +528,8 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
     },
   );
   gatewayServer = gateway.app.listen(0, '127.0.0.1');
+  gatewayServer.keepAliveTimeout = 60_000;
+  gatewayServer.headersTimeout = 65_000;
   await new Promise<void>((resolve) => gatewayServer!.once('listening', resolve));
   const gatewayPort = (gatewayServer.address() as AddressInfo).port;
   const gatewayUrl = `http://127.0.0.1:${gatewayPort}`;
@@ -745,6 +754,47 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   // 6a. ApplyTripReplanProposal adopting Rank 2 (adopted_lower_rank, rankRegret = 1)
   const rank2Proposal = rank1.proposals.find((p) => p.rank === 2);
   assert.ok(rank2Proposal, 'Expected Rank 2 proposal in rankMultiLegTripReplans response');
+
+  // P1 #1 regression: forged selectedRank, predictedAdoptProbability, or modelBindingId MUST fail closed with 409 Conflict
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.applyReplanProposal,
+        requestId: 'req-e2e-forged-rank-trip1',
+        input: {
+          trip: trip1Ref,
+          revision: rank1.revision,
+          ...DELAY_150M_DISRUPTION,
+          termsDigest: rank2Proposal.termsDigest,
+          strategyKind: rank2Proposal.strategyKind,
+          selectedRank: 1,
+          predictedAdoptProbability: 0.99,
+          computeInvocationId: inv1Id,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Forged selectedRank=1 / predictedAdoptProbability=0.99 on a Rank 2 proposal must fail closed with 409 Conflict',
+  );
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.applyReplanProposal,
+        requestId: 'req-e2e-forged-binding-trip1',
+        input: {
+          trip: trip1Ref,
+          revision: rank1.revision,
+          ...DELAY_150M_DISRUPTION,
+          termsDigest: rank2Proposal.termsDigest,
+          strategyKind: rank2Proposal.strategyKind,
+          computeInvocationId: inv1Id,
+          modelBindingId: randomUUID(),
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Forged modelBindingId on ApplyTripReplanProposal must fail closed with 409 Conflict',
+  );
+
+  // Apply Rank 2 omitting caller-supplied rank/probability/binding: server MUST derive all metrics & provenance authoritatively from persisted compute_invocations!
   const applyRank2DecisionId = 'dec-apply-rank2-trip1';
   await clientA.apply({
     action: multiLegTripActions.applyReplanProposal,
@@ -755,20 +805,12 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
       ...DELAY_150M_DISRUPTION,
       termsDigest: rank2Proposal.termsDigest,
       strategyKind: rank2Proposal.strategyKind,
-      selectedRank: 2,
-      predictedAdoptProbability: rank2Proposal.predictedAdoptProbability,
-      riskScore: rank2Proposal.riskScore,
-      contributors: rank2Proposal.contributors,
       computeInvocationId: inv1Id,
-      modelArtifactDigest: v10Digest,
-      modelName: DEFAULT_REPLAN_MODEL_NAME,
-      modelVersion: '1.0.0',
-      modelBindingId: bootstrapRes.binding.binding.id,
       decisionId: applyRank2DecisionId,
     },
   });
 
-  // Confirm MultiLegTrip persisted lastComputeInvocationId + lastModelArtifactDigest (v1.0.0)
+  // Confirm MultiLegTrip persisted authoritative provenance from compute_invocations (even though caller omitted modelBindingId/selectedRank/etc.)
   const trip1Query = await clientA.query({
     type: multiLegTripType,
     where: { id: trip1Input.id },
@@ -781,6 +823,10 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   assert.equal(trip1AfterApply.lastModelName, DEFAULT_REPLAN_MODEL_NAME);
   assert.equal(trip1AfterApply.lastModelVersion, '1.0.0');
   assert.equal(trip1AfterApply.lastModelBindingId, bootstrapRes.binding.binding.id);
+  const lastAppliedProposal = trip1AfterApply.replanProposals[trip1AfterApply.replanProposals.length - 1]!;
+  assert.equal(lastAppliedProposal.rank, 2);
+  assert.equal(lastAppliedProposal.predictedAdoptProbability, rank2Proposal.predictedAdoptProbability);
+  assert.equal(lastAppliedProposal.modelBindingId, bootstrapRes.binding.binding.id);
 
   // Confirm get_compute_invocation(inv1Id, { includeOutcomes: true }), list_compute_outcomes, summarize_compute_outcomes
   const inv1WithOutcomes = await clientA.getComputeInvocation<
@@ -844,20 +890,81 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   });
 
   // 6c. RecordTripReplanOutcome records explicit post-trip ground truth with decisionId
+  const postTripOutcomeInput = {
+    trip: trip1Ref,
+    arrivedOnTime: true,
+    actualBufferMinutes: 28,
+    replanSucceeded: true,
+    decisionId: 'dec-post-trip-actual-01',
+    observedAt: '2027-06-14T21:30:00+09:00',
+    notes: 'Arrived cleanly at Conrad Osaka and made Peer A2A dinner',
+  };
   await clientA.apply({
     action: multiLegTripActions.recordReplanOutcome,
     requestId: 'req-e2e-record-post-trip-outcome-1',
-    input: {
-      trip: trip1Ref,
-      arrivedOnTime: true,
-      actualBufferMinutes: 28,
-      replanSucceeded: true,
-      decisionId: 'dec-post-trip-actual-01',
-      notes: 'Arrived cleanly at Conrad Osaka and made Peer A2A dinner',
-    },
+    input: postTripOutcomeInput,
   });
 
-  // 6d. Create trip #2, rank with v1.0.0, apply Rank 1 (adopted_rank_1), then CancelMultiLegTrip (trip_canceled)
+  // P1 #2 regression: retrying identical RecordTripReplanOutcome (fresh requestId, NO revision) must succeed idempotently without bumping trip revision or throwing 409!
+  const trip1BeforeRetry = await clientA.query({
+    type: multiLegTripType,
+    where: { id: trip1Input.id },
+    limit: 1,
+  });
+  const revBeforeRetry = trip1BeforeRetry.items[0]!.revision;
+  const outcomesCountBeforeRetry = (
+    await clientA.listComputeOutcomes<PredictionOutcomeRecord>({
+      invocationId: inv1Id,
+      outcomeLabel: 'replan_succeeded_on_time',
+    })
+  ).items.length;
+  assert.equal(outcomesCountBeforeRetry, 1);
+
+  await clientA.apply({
+    action: multiLegTripActions.recordReplanOutcome,
+    requestId: 'req-e2e-record-post-trip-outcome-1-retry',
+    input: postTripOutcomeInput,
+  });
+
+  const trip1AfterRetry = await clientA.query({
+    type: multiLegTripType,
+    where: { id: trip1Input.id },
+    limit: 1,
+  });
+  assert.equal(
+    trip1AfterRetry.items[0]!.revision,
+    revBeforeRetry,
+    'Idempotent duplicate RecordTripReplanOutcome retry must NOT bump MultiLegTrip revision',
+  );
+  const outcomesCountAfterRetry = (
+    await clientA.listComputeOutcomes<PredictionOutcomeRecord>({
+      invocationId: inv1Id,
+      outcomeLabel: 'replan_succeeded_on_time',
+    })
+  ).items.length;
+  assert.equal(outcomesCountAfterRetry, 1, 'Idempotent retry must reuse existing outcome row cleanly');
+
+  // P1 #2 regression: identical flags/buffer/timestamp/decisionId with DIFFERENT notes and NO explicit idempotencyKey must NOT collide with 409!
+  await clientA.apply({
+    action: multiLegTripActions.recordReplanOutcome,
+    requestId: 'req-e2e-record-post-trip-outcome-1-notes2',
+    input: {
+      ...postTripOutcomeInput,
+      notes: 'Follow-up confirmation: hotel check-in completed smoothly with 28m buffer',
+    },
+  });
+  const outcomesAfterDistinctNotes = await clientA.listComputeOutcomes<PredictionOutcomeRecord>({
+    invocationId: inv1Id,
+    outcomeLabel: 'replan_succeeded_on_time',
+  });
+  assert.equal(
+    outcomesAfterDistinctNotes.items.length,
+    2,
+    'Distinct notes without explicit idempotencyKey must produce distinct auto-generated idempotency keys',
+  );
+
+  // 6d. Create trip #2, prove same-owner cross-trip computeInvocationId spoofing fails closed with 409 across ALL 4 Actions,
+  // then rank with v1.0.0, apply Rank 1 (adopted_rank_1), and CancelMultiLegTrip (trip_canceled)
   const trip2Input = buildTokyoOsakaTripInput('trip-e2e-ml-02');
   await clientA.apply({
     action: multiLegTripActions.create,
@@ -876,6 +983,74 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
 
   const trip2Rank1 = rank2OnTrip2.proposals.find((p) => p.rank === 1)!;
   assert.ok(trip2Rank1);
+
+  // P1 #1 regression: passing trip-1's computeInvocationId (inv1Id) on trip-2 MUST fail closed with 409 across all 4 Actions!
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.applyReplanProposal,
+        requestId: 'req-e2e-spoof-apply-trip2',
+        input: {
+          trip: trip2Ref,
+          revision: rank2OnTrip2.revision,
+          ...DELAY_150M_DISRUPTION,
+          termsDigest: trip2Rank1.termsDigest,
+          strategyKind: trip2Rank1.strategyKind,
+          computeInvocationId: inv1Id,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-trip computeInvocationId spoof on ApplyTripReplanProposal must fail closed with 409',
+  );
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.upsertLeg,
+        requestId: 'req-e2e-spoof-upsert-trip2',
+        input: {
+          trip: trip2Ref,
+          leg: {
+            ...trip2Input.legs.find((l) => l.legId === 'dinner-osaka-a2a')!,
+            startAt: '2027-06-14T19:35:00+09:00',
+            endAt: '2027-06-14T21:20:00+09:00',
+          },
+          computeInvocationId: inv1Id,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-trip computeInvocationId spoof on UpsertTripLeg must fail closed with 409',
+  );
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.recordReplanOutcome,
+        requestId: 'req-e2e-spoof-outcome-trip2',
+        input: {
+          trip: trip2Ref,
+          computeInvocationId: inv1Id,
+          arrivedOnTime: true,
+          actualBufferMinutes: 20,
+          replanSucceeded: true,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-trip computeInvocationId spoof on RecordTripReplanOutcome must fail closed with 409',
+  );
+  await assert.rejects(
+    () =>
+      clientA.apply({
+        action: multiLegTripActions.cancel,
+        requestId: 'req-e2e-spoof-cancel-trip2',
+        input: {
+          trip: trip2Ref,
+          computeInvocationId: inv1Id,
+          reason: 'Spoofed cross-trip cancellation test',
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-trip computeInvocationId spoof on CancelMultiLegTrip must fail closed with 409',
+  );
+
   await clientA.apply({
     action: multiLegTripActions.applyReplanProposal,
     requestId: 'req-e2e-apply-trip2',
@@ -904,7 +1079,7 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
     },
   });
 
-  // Verify all 5 real outcomes persisted in ml_prediction_outcomes and Owner B sees 0 under RLS
+  // Verify all 6 real outcomes persisted in ml_prediction_outcomes (4 choice + 2 post-trip) and Owner B sees 0 under RLS
   const allOutcomesPage = await clientA.listComputeOutcomes<PredictionOutcomeRecord>({
     endpointName: DEFAULT_MULTILEG_REPLAN_ENDPOINT_NAME,
     limit: 100,
@@ -915,7 +1090,7 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   assert.ok(recordedLabels.includes('overridden_via_upsert'), `Missing overridden_via_upsert in ${JSON.stringify(recordedLabels)}`);
   assert.ok(recordedLabels.includes('replan_succeeded_on_time'), `Missing replan_succeeded_on_time in ${JSON.stringify(recordedLabels)}`);
   assert.ok(recordedLabels.includes('trip_canceled'), `Missing trip_canceled in ${JSON.stringify(recordedLabels)}`);
-  assert.equal(allOutcomesPage.items.length, 5);
+  assert.equal(allOutcomesPage.items.length, 6);
 
   const ownerBOutcomes = await clientB.listComputeOutcomes<PredictionOutcomeRecord>();
   assert.equal(ownerBOutcomes.items.length, 0);
@@ -948,9 +1123,9 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   });
 
   const v11Digest = retrainRes.artifact.artifactDigest;
-  assert.equal(retrainRes.outcomesFetched, 5);
+  assert.equal(retrainRes.outcomesFetched, 6);
   assert.equal(retrainRes.distinctInvocationsVerified, 2);
-  assert.equal(retrainRes.skippedNonChoiceOutcomes, 1);
+  assert.equal(retrainRes.skippedNonChoiceOutcomes, 2);
   assert.equal(retrainRes.choiceOutcomesUsed, 4);
   assert.notEqual(v11Digest, v10Digest, 'Retrained v1.1.0 artifactDigest MUST differ from v1.0.0');
   assert.ok(
@@ -1026,6 +1201,34 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   assert.equal(traceV11Event.modelArtifactDigest, v11Digest);
   assert.equal(traceV11Event.servedModelArtifactDigest, v11Digest);
 
+  // P1 #1 regression: RecordTripReplanOutcome on trip3 (which has no prior lastModelBindingId) MUST synchronize lastModelBindingId from compute_invocations!
+  await clientA.apply({
+    action: multiLegTripActions.recordReplanOutcome,
+    requestId: 'req-e2e-trip3-sync-binding',
+    input: {
+      trip: trip3Ref,
+      computeInvocationId: invV11Id,
+      arrivedOnTime: true,
+      actualBufferMinutes: 35,
+      replanSucceeded: true,
+      decisionId: 'dec-trip3-v11-outcome',
+      notes: 'Verify RecordTripReplanOutcome syncs lastModelBindingId',
+    },
+  });
+  const trip3AfterOutcome = multiLegTripRecordSchema.parse(
+    (
+      await clientA.query({
+        type: multiLegTripType,
+        where: { id: trip3Input.id },
+        limit: 1,
+      })
+    ).items[0]!.properties,
+  );
+  assert.equal(trip3AfterOutcome.lastComputeInvocationId, invV11Id);
+  assert.equal(trip3AfterOutcome.lastModelArtifactDigest, v11Digest);
+  assert.equal(trip3AfterOutcome.lastModelVersion, '1.1.0');
+  assert.equal(trip3AfterOutcome.lastModelBindingId, retrainRes.binding.binding.id);
+
   // 9. Governed rollback_endpoint_model back to v1.0.0 + Third invocation stamps v1.0.0 digest again
   const rollbackRes = await clientA.rollbackEndpointModel<EndpointModelBindingTransitionResult>({
     endpointId: bootstrapRes.endpoint.id,
@@ -1092,5 +1295,125 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
       totalComputeRequests: healthFinal.body.requestCount,
       totalComputeReloads: healthFinal.body.reloadCount,
     }),
+  );
+});
+
+test('P2 #3 regression: rankMultiLegTripReplans fails closed on missing, duplicate, or topStrategyKind-mismatched rankedCandidates', async () => {
+  const rankHandler = multiLegTripFunctions().get(multiLegTripFunctionNames.rankReplans);
+  assert.ok(rankHandler, 'Expected rankMultiLegTripReplans handler');
+
+  const tripInput = buildTokyoOsakaTripInput('trip-p2-3-consistency');
+  const tripRecord = multiLegTripRecordSchema.parse({
+    id: tripInput.id,
+    title: tripInput.title,
+    homeTimeZone: tripInput.homeTimeZone,
+    startDate: tripInput.startDate,
+    endDate: tripInput.endDate,
+    status: 'active',
+    legs: normalizeTripLegs(tripInput.legs),
+    warnings: [],
+    replanProposals: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  });
+  const stage1Candidates = generateMultiLegReplanCandidates(tripRecord, {
+    ...DELAY_150M_DISRUPTION,
+    alternativeFlights: [...DELAY_150M_DISRUPTION.alternativeFlights],
+  });
+  assert.ok(stage1Candidates.length >= 4);
+
+  const boot = generateBootstrapReplanDataset(42, 32);
+  const artifact = trainReplanRankerModel(boot.samples, {
+    modelName: DEFAULT_REPLAN_MODEL_NAME,
+    modelVersion: '1.0.0',
+    l2Lambda: 0.1,
+    cvFolds: 3,
+    seed: 42,
+    trainedAt: '2026-12-09T00:00:00.000Z',
+  });
+  const validRanked = scoreReplanCandidates(artifact, stage1Candidates);
+
+  const makeMockContext = (tamperedResult: Record<string, unknown>) =>
+    ({
+      principal: { owner: 'user:p2-3-check', scopes: ['ontology:read'] },
+      objects: {
+        read: async () => ({
+          ref: { type: multiLegTripType, id: tripRecord.id },
+          revision: 1,
+          properties: tripRecord,
+        }),
+      },
+      signal: AbortSignal.timeout(5_000),
+      compute: {
+        invoke: async () => ({
+          id: randomUUID(),
+          invocationId: randomUUID(),
+          owner: 'user:p2-3-check',
+          ontology: 'Eigos',
+          endpointId: randomUUID(),
+          endpointRid: 'ri.foundry.main.compute-endpoint.test',
+          functionName: multiLegTripFunctionNames.rankReplans,
+          status: 'succeeded',
+          modelArtifactDigest: artifact.artifactDigest,
+          servedModelArtifactDigest: artifact.artifactDigest,
+          servedDigestMismatch: false,
+          modelName: artifact.modelName,
+          modelVersion: artifact.modelVersion,
+          modelBindingId: randomUUID(),
+          result: tamperedResult,
+        }),
+      },
+    }) as unknown as Parameters<typeof rankHandler>[1];
+
+  const baseResp = {
+    modelName: artifact.modelName,
+    modelVersion: artifact.modelVersion,
+    modelArtifactDigest: artifact.artifactDigest,
+    featureSpecDigest: REPLAN_FEATURE_SPEC_DIGEST,
+    invocationId: null,
+    latencyMs: 1.5,
+    topStrategyKind: validRanked[0]!.strategyKind,
+    rankedCandidates: validRanked,
+  };
+
+  const fnInput = {
+    trip: { type: multiLegTripType, id: tripRecord.id },
+    ...DELAY_150M_DISRUPTION,
+  };
+
+  // 1. Missing / partial rankedCandidates -> Conflict
+  await assert.rejects(
+    () =>
+      Promise.resolve(
+        rankHandler(fnInput, makeMockContext({ ...baseResp, rankedCandidates: validRanked.slice(0, 2) })),
+      ),
+    (err: unknown) => err instanceof Conflict,
+    'Partial rankedCandidates response must fail closed with Conflict',
+  );
+
+  // 2. Duplicate candidate (same length, one candidate duplicated & another dropped) -> Conflict
+  const duplicated = [
+    validRanked[0]!,
+    { ...validRanked[0]!, rank: 2 },
+    ...validRanked.slice(2),
+  ];
+  await assert.rejects(
+    () =>
+      Promise.resolve(
+        rankHandler(fnInput, makeMockContext({ ...baseResp, rankedCandidates: duplicated })),
+      ),
+    (err: unknown) => err instanceof Conflict,
+    'Duplicate candidate in rankedCandidates must fail closed with Conflict',
+  );
+
+  // 3. topStrategyKind contradicting rankedCandidates[0].strategyKind -> Conflict
+  const mismatchedTop = validRanked.find((c) => c.strategyKind !== validRanked[0]!.strategyKind)!.strategyKind;
+  await assert.rejects(
+    () =>
+      Promise.resolve(
+        rankHandler(fnInput, makeMockContext({ ...baseResp, topStrategyKind: mismatchedTop })),
+      ),
+    (err: unknown) => err instanceof Conflict,
+    'topStrategyKind mismatching rankedCandidates[0].strategyKind must fail closed with Conflict',
   );
 });

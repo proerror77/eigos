@@ -31,6 +31,7 @@ import { toFunctionName } from '../../ontology/primitives.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import { ComputeRegistry, type PredictionOutcomeRecord } from '../../runtime/compute-registry.js';
 import type { FunctionHandler } from '../../runtime/functions.js';
+import type { Objects } from '../../runtime/objects.js';
 import {
   analyzeMultiLegTrip,
   assertValidTimeZone,
@@ -49,6 +50,7 @@ import {
 import {
   replanScoreResponseSchema,
   timingSafeHexEquals,
+  type ReplanScoreResponse,
 } from './multi-leg-replan-model.js';
 
 export * from './multi-leg-trip-core.js';
@@ -71,6 +73,108 @@ function assertTripRef(ref: ObjectRef): void {
 function compactTripKeyPart(tripId: string): string {
   const safe = tripId.replace(/[\u0000-\u001F\u007F]/g, '');
   return safe.length <= 40 ? safe : digest([safe]).slice(0, 20);
+}
+
+interface VerifiedReplanInvocation {
+  id: string;
+  modelArtifactDigest: string | null;
+  modelName: string | null;
+  modelVersion: string | null;
+  modelBindingId: string | null;
+  scoreResult: ReplanScoreResponse | null;
+}
+
+/**
+ * Authoritatively verifies that a persisted `compute_invocations` record in the active
+ * `(owner, ontology)` scope succeeded for `rankMultiLegTripReplans` and was generated
+ * for `expectedTripId`. Fails closed with `Conflict` on cross-trip / cross-function spoofing.
+ */
+async function verifyReplanComputeInvocation(
+  graph: Objects,
+  invocationId: string,
+  expectedTripId: string,
+  options?: { requireScoreResult?: boolean },
+): Promise<VerifiedReplanInvocation> {
+  const scopeOwner = graph.access.principal.owner;
+  const { rows } = await graph.db.withOwner(graph.access.actorOwner, () =>
+    graph.db.query<{
+      id: string;
+      status: string;
+      function_name: string | null;
+      classification: unknown;
+      model_artifact_digest: string | null;
+      model_name: string | null;
+      model_version: string | null;
+      model_binding_id: string | null;
+      request_payload: unknown;
+      result: unknown;
+    }>(
+      `SELECT id, status, function_name, classification,
+              model_artifact_digest, model_name, model_version, model_binding_id,
+              request_payload, result
+         FROM ${graph.db.schema}.compute_invocations
+        WHERE id = $1 AND owner = $2 AND ontology = $3`,
+      [invocationId, scopeOwner, graph.model.document.id],
+      graph.client,
+    ),
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new Conflict(`Compute invocation '${invocationId}' was not found in the active scope`);
+  }
+  if (row.classification && typeof row.classification === 'object') {
+    graph.access.requireDataClassification(
+      row.classification as Parameters<typeof graph.access.requireDataClassification>[0],
+    );
+  }
+  if (row.status !== 'succeeded') {
+    throw new Conflict(
+      `Compute invocation '${invocationId}' has status '${row.status}' (requires 'succeeded')`,
+    );
+  }
+  if (row.function_name !== multiLegTripFunctionNames.rankReplans) {
+    throw new Conflict(
+      `Compute invocation '${invocationId}' belongs to function '${row.function_name ?? '(none)'}', expected '${multiLegTripFunctionNames.rankReplans}'`,
+    );
+  }
+  const reqPayload =
+    row.request_payload && typeof row.request_payload === 'object' && !Array.isArray(row.request_payload)
+      ? (row.request_payload as Record<string, unknown>)
+      : null;
+  const reqInput =
+    reqPayload?.input && typeof reqPayload.input === 'object' && !Array.isArray(reqPayload.input)
+      ? (reqPayload.input as Record<string, unknown>)
+      : null;
+  const tripSummary =
+    reqInput?.tripSummary && typeof reqInput.tripSummary === 'object' && !Array.isArray(reqInput.tripSummary)
+      ? (reqInput.tripSummary as Record<string, unknown>)
+      : null;
+  const recordedTripId = typeof tripSummary?.tripId === 'string' ? tripSummary.tripId : null;
+  if (recordedTripId !== expectedTripId) {
+    throw new Conflict(
+      `Compute invocation '${invocationId}' is bound to MultiLegTrip '${recordedTripId ?? '(unknown)'}', not '${expectedTripId}'`,
+    );
+  }
+
+  let scoreResult: ReplanScoreResponse | null = null;
+  if (options?.requireScoreResult) {
+    const parsedScore = replanScoreResponseSchema.safeParse(row.result);
+    if (!parsedScore.success) {
+      throw new Conflict(
+        `Compute invocation '${invocationId}' does not contain a valid replan ranker score result`,
+      );
+    }
+    scoreResult = parsedScore.data;
+  }
+
+  return {
+    id: String(row.id),
+    modelArtifactDigest: row.model_artifact_digest ? String(row.model_artifact_digest).toLowerCase() : null,
+    modelName: row.model_name ? String(row.model_name) : null,
+    modelVersion: row.model_version ? String(row.model_version) : null,
+    modelBindingId: row.model_binding_id ? String(row.model_binding_id) : null,
+    scoreResult,
+  };
 }
 
 function resolveMatchingReplanCandidate(
@@ -222,6 +326,9 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
           }
 
           const targetInvocationId = input.computeInvocationId ?? trip.lastComputeInvocationId;
+          if (targetInvocationId && (input.computeInvocationId !== undefined || (!graph.model.scenario && timingOrStatusChanged))) {
+            await verifyReplanComputeInvocation(graph, targetInvocationId, trip.id);
+          }
           if (!graph.model.scenario && timingOrStatusChanged && targetInvocationId) {
             const legChangeDigest = digest([
               normalizedLeg.legId,
@@ -312,66 +419,149 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
           const { proposal, strategyKind } = matched;
 
           let recordedOutcome: PredictionOutcomeRecord | undefined;
-          if (!graph.model.scenario && input.computeInvocationId) {
-            const effectiveRank = input.selectedRank ?? 1;
-            const outcomeLabel = effectiveRank === 1 ? 'adopted_rank_1' : 'adopted_lower_rank';
-            const top1Hit = effectiveRank === 1 ? 1 : 0;
-            const rankRegret = Math.max(0, effectiveRank - 1);
-            const errorMetrics: Record<string, number> = {
-              top1Hit,
-              rankRegret,
-              ...(input.predictedAdoptProbability !== undefined
-                ? {
-                    brierError:
-                      Math.round((1 - input.predictedAdoptProbability) ** 2 * 1_000_000) / 1_000_000,
-                  }
-                : {}),
-            };
-            const idempotencyKey = `eigos:apply-replan:${compactTripKeyPart(trip.id)}:${proposal.termsDigest.slice(0, 16)}:${input.computeInvocationId.slice(0, 24)}`;
-            const computeRegistry = new ComputeRegistry(graph.db);
-            recordedOutcome = await computeRegistry.recordComputeOutcome(
-              graph.access,
-              graph.model,
-              {
-                invocationId: input.computeInvocationId,
-                outcomeLabel,
-                actualValue: {
-                  tripId: trip.id,
-                  termsDigest: proposal.termsDigest,
-                  strategyKind,
-                  selectedRank: effectiveRank,
-                  adopted: true,
-                  ...(matched.features ? { candidateFeatures: matched.features } : {}),
-                },
-                errorMetrics,
-                linkedObjectType: multiLegTripType,
-                linkedObjectId: trip.id,
-                ...(input.decisionId ? { decisionId: input.decisionId } : {}),
-                metadata: {
-                  action: multiLegTripActions.applyReplanProposal,
-                  tripRevision: existing.revision,
-                  sourceLegId: input.legId,
-                  strategyKind,
-                },
-                idempotencyKey,
-              },
-              graph.client,
+          let verifiedInv: VerifiedReplanInvocation | undefined;
+          let matchedRanked: ReplanScoreResponse['rankedCandidates'][number] | undefined;
+
+          if (input.computeInvocationId) {
+            verifiedInv = await verifyReplanComputeInvocation(graph, input.computeInvocationId, trip.id, {
+              requireScoreResult: true,
+            });
+            matchedRanked = verifiedInv.scoreResult!.rankedCandidates.find(
+              (cand) =>
+                timingSafeHexEquals(cand.termsDigest, proposal.termsDigest) &&
+                cand.strategyKind === strategyKind,
             );
+            if (!matchedRanked) {
+              throw new Conflict(
+                `Proposal (${strategyKind}, ${proposal.termsDigest}) does not match any candidate scored by compute invocation '${input.computeInvocationId}'`,
+              );
+            }
+            if (input.selectedRank !== undefined && input.selectedRank !== matchedRanked.rank) {
+              throw new Conflict(
+                `Supplied selectedRank ${input.selectedRank} contradicts persisted rank ${matchedRanked.rank} for compute invocation '${input.computeInvocationId}'`,
+              );
+            }
             if (
-              input.modelArtifactDigest &&
-              recordedOutcome.modelArtifactDigest &&
-              !timingSafeHexEquals(input.modelArtifactDigest, recordedOutcome.modelArtifactDigest)
+              input.predictedAdoptProbability !== undefined &&
+              Math.abs(input.predictedAdoptProbability - matchedRanked.predictedAdoptProbability) > 1e-6
             ) {
               throw new Conflict(
-                `Supplied modelArtifactDigest '${input.modelArtifactDigest}' does not match compute invocation digest '${recordedOutcome.modelArtifactDigest}'`,
+                `Supplied predictedAdoptProbability ${input.predictedAdoptProbability} contradicts persisted score ${matchedRanked.predictedAdoptProbability} for compute invocation '${input.computeInvocationId}'`,
+              );
+            }
+            if (
+              input.riskScore !== undefined &&
+              Math.abs(input.riskScore - matchedRanked.riskScore) > 1e-6
+            ) {
+              throw new Conflict(
+                `Supplied riskScore ${input.riskScore} contradicts persisted riskScore ${matchedRanked.riskScore} for compute invocation '${input.computeInvocationId}'`,
+              );
+            }
+            if (
+              input.contributors !== undefined &&
+              JSON.stringify(input.contributors) !== JSON.stringify(matchedRanked.contributors)
+            ) {
+              throw new Conflict(
+                `Supplied contributors contradict persisted contributors for compute invocation '${input.computeInvocationId}'`,
+              );
+            }
+            if (
+              input.modelBindingId !== undefined &&
+              verifiedInv.modelBindingId !== input.modelBindingId
+            ) {
+              throw new Conflict(
+                `Supplied modelBindingId '${input.modelBindingId}' contradicts persisted binding '${verifiedInv.modelBindingId ?? '(none)'}' for compute invocation '${input.computeInvocationId}'`,
+              );
+            }
+            const persistedDigest = verifiedInv.modelArtifactDigest ?? verifiedInv.scoreResult!.modelArtifactDigest;
+            if (
+              input.modelArtifactDigest !== undefined &&
+              persistedDigest &&
+              !timingSafeHexEquals(input.modelArtifactDigest, persistedDigest)
+            ) {
+              throw new Conflict(
+                `Supplied modelArtifactDigest '${input.modelArtifactDigest}' does not match compute invocation digest '${persistedDigest}'`,
+              );
+            }
+            const persistedModelName = verifiedInv.modelName ?? verifiedInv.scoreResult!.modelName;
+            if (input.modelName !== undefined && persistedModelName && input.modelName !== persistedModelName) {
+              throw new Conflict(
+                `Supplied modelName '${input.modelName}' does not match compute invocation modelName '${persistedModelName}'`,
+              );
+            }
+            const persistedModelVersion = verifiedInv.modelVersion ?? verifiedInv.scoreResult!.modelVersion;
+            if (
+              input.modelVersion !== undefined &&
+              persistedModelVersion &&
+              input.modelVersion !== persistedModelVersion
+            ) {
+              throw new Conflict(
+                `Supplied modelVersion '${input.modelVersion}' does not match compute invocation modelVersion '${persistedModelVersion}'`,
+              );
+            }
+
+            if (!graph.model.scenario) {
+              const authoritativeRank = matchedRanked.rank;
+              const authoritativeAdoptProb = matchedRanked.predictedAdoptProbability;
+              const outcomeLabel = authoritativeRank === 1 ? 'adopted_rank_1' : 'adopted_lower_rank';
+              const top1Hit = authoritativeRank === 1 ? 1 : 0;
+              const rankRegret = Math.max(0, authoritativeRank - 1);
+              const errorMetrics: Record<string, number> = {
+                top1Hit,
+                rankRegret,
+                brierError: Math.round((1 - authoritativeAdoptProb) ** 2 * 1_000_000) / 1_000_000,
+              };
+              const idempotencyKey = `eigos:apply-replan:${compactTripKeyPart(trip.id)}:${proposal.termsDigest.slice(0, 16)}:${input.computeInvocationId.slice(0, 24)}`;
+              const computeRegistry = new ComputeRegistry(graph.db);
+              recordedOutcome = await computeRegistry.recordComputeOutcome(
+                graph.access,
+                graph.model,
+                {
+                  invocationId: input.computeInvocationId,
+                  outcomeLabel,
+                  actualValue: {
+                    tripId: trip.id,
+                    termsDigest: proposal.termsDigest,
+                    strategyKind,
+                    selectedRank: authoritativeRank,
+                    adopted: true,
+                    ...(matched.features ? { candidateFeatures: matched.features } : {}),
+                  },
+                  errorMetrics,
+                  linkedObjectType: multiLegTripType,
+                  linkedObjectId: trip.id,
+                  ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+                  metadata: {
+                    action: multiLegTripActions.applyReplanProposal,
+                    tripRevision: existing.revision,
+                    sourceLegId: input.legId,
+                    strategyKind,
+                  },
+                  idempotencyKey,
+                },
+                graph.client,
               );
             }
           }
 
-          const effectiveModelDigest = recordedOutcome?.modelArtifactDigest ?? input.modelArtifactDigest;
-          const effectiveModelName = recordedOutcome?.modelName ?? input.modelName;
-          const effectiveModelVersion = recordedOutcome?.modelVersion ?? input.modelVersion;
-          const effectiveModelBindingId = input.modelBindingId;
+          const effectiveModelDigest = verifiedInv
+            ? (recordedOutcome?.modelArtifactDigest ?? verifiedInv.modelArtifactDigest ?? verifiedInv.scoreResult!.modelArtifactDigest)
+            : input.modelArtifactDigest;
+          const effectiveModelName = verifiedInv
+            ? (recordedOutcome?.modelName ?? verifiedInv.modelName ?? verifiedInv.scoreResult!.modelName)
+            : input.modelName;
+          const effectiveModelVersion = verifiedInv
+            ? (recordedOutcome?.modelVersion ?? verifiedInv.modelVersion ?? verifiedInv.scoreResult!.modelVersion)
+            : input.modelVersion;
+          const effectiveModelBindingId = verifiedInv
+            ? (verifiedInv.modelBindingId ?? undefined)
+            : input.modelBindingId;
+          const effectiveRank = matchedRanked ? matchedRanked.rank : input.selectedRank;
+          const effectiveAdoptProb = matchedRanked
+            ? matchedRanked.predictedAdoptProbability
+            : input.predictedAdoptProbability;
+          const effectiveRiskScore = matchedRanked ? matchedRanked.riskScore : input.riskScore;
+          const effectiveContributors = matchedRanked ? matchedRanked.contributors : input.contributors;
 
           const nowIso = new Date().toISOString();
           const appliedProposal: TripReplanProposal = {
@@ -381,12 +571,10 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
             ...(input.strategyKind !== undefined || input.computeInvocationId !== undefined
               ? { strategyKind }
               : {}),
-            ...(input.selectedRank !== undefined ? { rank: input.selectedRank } : {}),
-            ...(input.predictedAdoptProbability !== undefined
-              ? { predictedAdoptProbability: input.predictedAdoptProbability }
-              : {}),
-            ...(input.riskScore !== undefined ? { riskScore: input.riskScore } : {}),
-            ...(input.contributors !== undefined ? { contributors: input.contributors } : {}),
+            ...(effectiveRank !== undefined ? { rank: effectiveRank } : {}),
+            ...(effectiveAdoptProb !== undefined ? { predictedAdoptProbability: effectiveAdoptProb } : {}),
+            ...(effectiveRiskScore !== undefined ? { riskScore: effectiveRiskScore } : {}),
+            ...(effectiveContributors !== undefined ? { contributors: effectiveContributors } : {}),
             ...(input.computeInvocationId !== undefined
               ? { computeInvocationId: input.computeInvocationId }
               : {}),
@@ -433,6 +621,9 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
           }
 
           const targetInvocationId = input.computeInvocationId ?? trip.lastComputeInvocationId;
+          if (targetInvocationId && (input.computeInvocationId !== undefined || !graph.model.scenario)) {
+            await verifyReplanComputeInvocation(graph, targetInvocationId, trip.id);
+          }
           if (!graph.model.scenario && targetInvocationId) {
             const idempotencyKey = `eigos:trip-canceled:${compactTripKeyPart(trip.id)}:r${existing.revision}:${targetInvocationId.slice(0, 24)}`;
             const computeRegistry = new ComputeRegistry(graph.db);
@@ -489,7 +680,9 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
             );
           }
 
-          let recordedOutcome: PredictionOutcomeRecord | undefined;
+          const verifiedInv = await verifyReplanComputeInvocation(graph, targetInvocationId, trip.id);
+
+          let recordedOutcome: (PredictionOutcomeRecord & { duplicate?: boolean }) | undefined;
           if (!graph.model.scenario) {
             const outcomeLabel =
               input.replanSucceeded && input.arrivedOnTime
@@ -503,6 +696,7 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
               input.actualBufferMinutes,
               input.replanSucceeded,
               input.decisionId ?? null,
+              input.notes ?? null,
               input.observedAt ?? null,
             ]).slice(0, 20);
             const idempotencyKey =
@@ -534,7 +728,6 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
                 ...(input.decisionId ? { decisionId: input.decisionId } : {}),
                 metadata: {
                   action: multiLegTripActions.recordReplanOutcome,
-                  tripRevision: existing.revision,
                 },
                 idempotencyKey,
               },
@@ -542,13 +735,31 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
             );
           }
 
+          const authoritativeModelDigest =
+            recordedOutcome?.modelArtifactDigest ?? verifiedInv.modelArtifactDigest ?? undefined;
+          const authoritativeModelName = recordedOutcome?.modelName ?? verifiedInv.modelName ?? undefined;
+          const authoritativeModelVersion =
+            recordedOutcome?.modelVersion ?? verifiedInv.modelVersion ?? undefined;
+          const authoritativeModelBindingId = verifiedInv.modelBindingId ?? undefined;
+
+          const alreadySynced =
+            trip.lastComputeInvocationId === targetInvocationId &&
+            (authoritativeModelDigest === undefined || trip.lastModelArtifactDigest === authoritativeModelDigest) &&
+            (authoritativeModelName === undefined || trip.lastModelName === authoritativeModelName) &&
+            (authoritativeModelVersion === undefined || trip.lastModelVersion === authoritativeModelVersion) &&
+            (authoritativeModelBindingId === undefined ||
+              trip.lastModelBindingId === authoritativeModelBindingId);
+
+          if (recordedOutcome?.duplicate && alreadySynced) {
+            return;
+          }
+
           await graph.edit(existing.ref, existing.revision, {
             lastComputeInvocationId: targetInvocationId,
-            ...(recordedOutcome?.modelArtifactDigest
-              ? { lastModelArtifactDigest: recordedOutcome.modelArtifactDigest }
-              : {}),
-            ...(recordedOutcome?.modelName ? { lastModelName: recordedOutcome.modelName } : {}),
-            ...(recordedOutcome?.modelVersion ? { lastModelVersion: recordedOutcome.modelVersion } : {}),
+            ...(authoritativeModelDigest ? { lastModelArtifactDigest: authoritativeModelDigest } : {}),
+            ...(authoritativeModelName ? { lastModelName: authoritativeModelName } : {}),
+            ...(authoritativeModelVersion ? { lastModelVersion: authoritativeModelVersion } : {}),
+            ...(authoritativeModelBindingId ? { lastModelBindingId: authoritativeModelBindingId } : {}),
             updatedAt: new Date().toISOString(),
           });
         });
@@ -701,16 +912,42 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
         const authoritativeModelVersion = invocation.modelVersion ?? scoreResp.modelVersion;
         const authoritativeBindingId = invocation.modelBindingId ?? null;
 
+        if (scoreResp.rankedCandidates.length !== candidates.length) {
+          throw new Conflict(
+            `Compute endpoint "${endpointName}" returned ${scoreResp.rankedCandidates.length} ranked candidate(s), expected ${candidates.length}`,
+          );
+        }
+        const topRanked = scoreResp.rankedCandidates[0];
+        if (!topRanked || topRanked.rank !== 1 || scoreResp.topStrategyKind !== topRanked.strategyKind) {
+          throw new Conflict(
+            `Compute endpoint "${endpointName}" returned inconsistent topStrategyKind '${scoreResp.topStrategyKind}' vs rank-1 candidate '${topRanked?.strategyKind ?? '(missing)'}' (rank=${topRanked?.rank ?? 'none'})`,
+          );
+        }
+
         const proposals: TripReplanProposal[] = [];
         const mergedCandidates: RankedTripReplanCandidateSummary[] = [];
+        const seenCandidateKeys = new Set<string>();
 
-        for (const ranked of scoreResp.rankedCandidates) {
-          const source = candidateByKey.get(`${ranked.strategyKind}:${ranked.termsDigest}`);
+        for (let idx = 0; idx < scoreResp.rankedCandidates.length; idx++) {
+          const ranked = scoreResp.rankedCandidates[idx]!;
+          if (ranked.rank !== idx + 1) {
+            throw new Conflict(
+              `Compute endpoint "${endpointName}" returned non-sequential rank ${ranked.rank} at position ${idx + 1}`,
+            );
+          }
+          const candidateKey = `${ranked.strategyKind}:${ranked.termsDigest}`;
+          if (seenCandidateKeys.has(candidateKey)) {
+            throw new Conflict(
+              `Compute endpoint "${endpointName}" returned duplicate candidate (${ranked.strategyKind}, ${ranked.termsDigest})`,
+            );
+          }
+          const source = candidateByKey.get(candidateKey);
           if (!source) {
             throw new Conflict(
               `Compute endpoint "${endpointName}" returned unrecognized candidate (${ranked.strategyKind}, ${ranked.termsDigest})`,
             );
           }
+          seenCandidateKeys.add(candidateKey);
           proposals.push({
             ...source.proposal,
             strategyKind: ranked.strategyKind,
@@ -739,6 +976,11 @@ export function multiLegTripFunctions(): ReadonlyMap<string, FunctionHandler> {
             estimatedIncrementalCostCny: source.estimatedIncrementalCostCny,
             handoffActions: source.handoffActions,
           });
+        }
+        if (seenCandidateKeys.size !== candidates.length) {
+          throw new Conflict(
+            `Compute endpoint "${endpointName}" returned ${seenCandidateKeys.size} unique candidate(s), expected ${candidates.length}`,
+          );
         }
 
         return {

@@ -234,6 +234,20 @@ export function loadVerifiedArtifactFromDisk(
 }
 
 async function readJsonBody(req: IncomingMessage, maxBodyBytes: number): Promise<unknown> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const rawLength = Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader;
+    const declaredLength = Number(rawLength);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      req.resume();
+      throw new HttpRouteError(
+        413,
+        'payload_too_large',
+        `Declared Content-Length (${declaredLength} bytes) exceeds maximum allowed size of ${maxBodyBytes} bytes`,
+      );
+    }
+  }
+
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
@@ -387,7 +401,7 @@ export async function startComputeMlServer(
     void (async () => {
       const startedNs = process.hrtime.bigint();
       try {
-        const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
         const pathname = url.pathname;
         const method = (req.method ?? 'GET').toUpperCase();
 
@@ -667,7 +681,7 @@ export async function startComputeMlServer(
               message: err.message,
               ...(err.details !== undefined ? { details: err.details } : {}),
             },
-            err.extraHeaders,
+            err.statusCode === 413 ? { connection: 'close', ...err.extraHeaders } : err.extraHeaders,
           );
           return;
         }

@@ -36,6 +36,7 @@ import {
   buildDinnerHandoff,
   buildFlightSearchHandoff,
   buildTransferRideHandoff,
+  getCachedLocalTimeFormatter,
   localDateInTimeZone,
   localDateTimeToUtcMs,
   normalizeTripLegs,
@@ -638,12 +639,7 @@ function findNextConflictFreeSlotInCity(
 }
 
 function toLocalHourMinuteNumber(epochMs: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(epochMs));
+  const parts = getCachedLocalTimeFormatter(timeZone).formatToParts(new Date(epochMs));
   const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
   const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   return (hh === 24 ? 0 : hh) * 100 + mm;

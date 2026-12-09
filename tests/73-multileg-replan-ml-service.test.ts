@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { digest } from '../packages/core/identity.js';
+import { InvalidInput, digest } from '../packages/core/identity.js';
 import { tripReplanProposalSchema } from '../packages/ontology/multi-leg-trip.js';
 import {
   REPLAN_FEATURE_NAMES,
@@ -411,6 +412,86 @@ test('Offline L2 logistic trainer achieves strong deterministic 5-fold group CV 
       },
     ]),
   );
+
+  // P1 #3 regression: adopted_rank_1 with mismatched chosenTermsDigest or chosenStrategyKind MUST fail closed (never fabricate rank 1)
+  const sampleTrip = sampleTokyoOsakaTrip('trip-p1-3-regression');
+  const sampleCands = generateMultiLegReplanCandidates(sampleTrip, {
+    legId: 'flight-1',
+    newStartAt: '2027-05-10T18:10:00+09:00',
+    newEndAt: '2027-05-10T19:25:00+09:00',
+    reason: 'ATC weather delay +130m',
+  }).map((c, idx) => ({
+    strategyKind: c.strategyKind,
+    termsDigest: c.termsDigest,
+    features: c.features,
+    rank: idx + 1,
+  }));
+
+  assert.throws(
+    () =>
+      mergeOutcomesIntoTrainingSamples([], [
+        {
+          tripId: 'trip-mismatch-digest',
+          outcomeType: 'adopted_rank_1',
+          chosenTermsDigest: '0'.repeat(64),
+          candidates: sampleCands,
+        },
+      ]),
+    (err: unknown) => err instanceof InvalidInput,
+    'adopted_rank_1 with non-matching chosenTermsDigest must throw InvalidInput instead of fabricating rank 1',
+  );
+
+  assert.throws(
+    () =>
+      mergeOutcomesIntoTrainingSamples([], [
+        {
+          tripId: 'trip-mismatch-strategy',
+          outcomeType: 'adopted_rank_1',
+          chosenStrategyKind: 'hybrid_rebook_and_shift',
+          candidates: sampleCands.filter((c) => c.strategyKind !== 'hybrid_rebook_and_shift'),
+        },
+      ]),
+    (err: unknown) => err instanceof InvalidInput,
+    'adopted_rank_1 with non-matching chosenStrategyKind must throw InvalidInput instead of fabricating rank 1',
+  );
+
+  // Legacy adopted_rank_1 with neither chosenTermsDigest nor chosenStrategyKind still falls back to rank 1
+  const legacyRes = mergeOutcomesIntoTrainingSamples([], [
+    {
+      tripId: 'trip-legacy-rank1',
+      outcomeType: 'adopted_rank_1',
+      candidates: sampleCands,
+    },
+  ]);
+  assert.equal(legacyRes.outcomeSamplesAdded, sampleCands.length);
+  assert.equal(legacyRes.samples[0]!.label, 1);
+
+  // P1 #3 regression: two distinct outcomes sharing the same invocationId MUST share one scenarioId CV group
+  const sharedInvocationId = 'inv-shared-cv-group-001';
+  const groupedRes = mergeOutcomesIntoTrainingSamples([], [
+    {
+      outcomeId: 'out-group-1',
+      idempotencyKey: 'idem-group-1',
+      invocationId: sharedInvocationId,
+      tripId: 'trip-cv-group',
+      outcomeType: 'adopted_lower_rank',
+      chosenStrategyKind: sampleCands[1]!.strategyKind,
+      chosenTermsDigest: sampleCands[1]!.termsDigest,
+      candidates: sampleCands,
+    },
+    {
+      outcomeId: 'out-group-2',
+      idempotencyKey: 'idem-group-2',
+      invocationId: sharedInvocationId,
+      tripId: 'trip-cv-group',
+      outcomeType: 'overridden_via_upsert',
+      candidates: sampleCands,
+    },
+  ]);
+  assert.equal(groupedRes.outcomeScenariosAdded, 2);
+  const distinctScenarioIds = new Set(groupedRes.samples.map((s) => s.scenarioId));
+  assert.equal(distinctScenarioIds.size, 1, 'Outcomes sharing invocationId must map to one CV scenarioId group');
+  assert.equal([...distinctScenarioIds][0], `outcome-inv-${sharedInvocationId}`);
 });
 
 test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/reloadUrl, path allowlist, and outcome retraining v1.0.0 -> v1.1.0', async (t) => {
@@ -660,7 +741,7 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
   const bodyDriftJson = (await bodyDriftRes.json()) as { error: string };
   assert.equal(bodyDriftJson.error, 'model_artifact_digest_mismatch');
 
-  // 9. Oversized payload > 512KB -> 413
+  // 9. Oversized payload > 512KB -> 413 (both full body and upfront Content-Length rejection)
   const oversizeRes = await fetch(`${proc.baseUrl}/v1/models/multileg-replan-ranker/predict`, {
     method: 'POST',
     headers: {
@@ -670,6 +751,66 @@ test('Real compute HTTP process enforces auth, integrity, Foundry PR B headers/r
     body: JSON.stringify({ padding: 'x'.repeat(530 * 1024) }),
   });
   assert.equal(oversizeRes.status, 413);
+
+  // Nit #7 regression: upfront Content-Length > 512KB rejects with 413 immediately, and malformed Host header never returns 500
+  const upfrontOversize = await new Promise<{ statusCode: number; body: string }>((resolveReq, rejectReq) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: proc.port,
+        path: '/v1/models/multileg-replan-ranker/predict',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${authToken}`,
+          'content-length': String(1024 * 1024),
+          connection: 'close',
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          req.destroy();
+          resolveReq({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+    req.on('error', (err) => {
+      // Ignore EPIPE/ECONNRESET if server closed socket after already sending 413
+      if ((err as NodeJS.ErrnoException).code === 'EPIPE' || (err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+        return;
+      }
+      rejectReq(err);
+    });
+    req.write('{}');
+  });
+  assert.equal(upfrontOversize.statusCode, 413);
+  assert.equal((JSON.parse(upfrontOversize.body) as { error: string }).error, 'payload_too_large');
+
+  const malformedHostHealth = await new Promise<{ statusCode: number; body: string }>((resolveReq, rejectReq) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: proc.port,
+        path: '/healthz',
+        method: 'GET',
+        headers: {
+          host: 'bad host name:notaport',
+          connection: 'close',
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolveReq({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('error', rejectReq);
+    req.end();
+  });
+  assert.equal(malformedHostHealth.statusCode, 200, `Malformed Host header must not trigger 500: ${malformedHostHealth.body}`);
+  assert.equal((JSON.parse(malformedHostHealth.body) as { ok: boolean }).ok, true);
 
   // 10. Reload with 1-byte tampered artifact -> 409, and v1.0.0 remains active
   const reloadTamperedRes = await fetch(`${proc.baseUrl}/v1/models/multileg-replan-ranker/reload`, {

@@ -48,9 +48,45 @@ function legDestinationCity(leg: TripLeg): string {
   return leg.city;
 }
 
+const MAX_INTL_CACHE_ENTRIES = 512;
+const tzValidCache = new Set<string>();
+const dateYmdFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const timeHmFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const wallClockFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getOrCreateFormatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  timeZone: string,
+  factory: () => Intl.DateTimeFormat,
+): Intl.DateTimeFormat {
+  const cached = cache.get(timeZone);
+  if (cached) return cached;
+  const created = factory();
+  if (cache.size >= MAX_INTL_CACHE_ENTRIES) {
+    cache.clear();
+  }
+  cache.set(timeZone, created);
+  return created;
+}
+
 export function assertValidTimeZone(timeZone: string): void {
+  if (tzValidCache.has(timeZone)) return;
   try {
-    new Intl.DateTimeFormat('en-CA', { timeZone });
+    getOrCreateFormatter(
+      dateYmdFormatterCache,
+      timeZone,
+      () =>
+        new Intl.DateTimeFormat('en-CA', {
+          timeZone,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }),
+    );
+    if (tzValidCache.size >= MAX_INTL_CACHE_ENTRIES) {
+      tzValidCache.clear();
+    }
+    tzValidCache.add(timeZone);
   } catch {
     throw new InvalidInput(`Invalid IANA time zone: ${timeZone}`);
   }
@@ -61,16 +97,36 @@ export function localDateInTimeZone(isoTimestamp: string, timeZone: string): str
   if (Number.isNaN(date.getTime())) {
     throw new InvalidInput(`Invalid ISO timestamp: ${isoTimestamp}`);
   }
-  const parts = new Intl.DateTimeFormat('en-CA', {
+  const formatter = getOrCreateFormatter(
+    dateYmdFormatterCache,
     timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
+    () =>
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }),
+  );
+  const parts = formatter.formatToParts(date);
   const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
   const month = parts.find((p) => p.type === 'month')?.value ?? '01';
   const day = parts.find((p) => p.type === 'day')?.value ?? '01';
   return `${year}-${month}-${day}`;
+}
+
+export function getCachedLocalTimeFormatter(timeZone: string): Intl.DateTimeFormat {
+  return getOrCreateFormatter(
+    timeHmFormatterCache,
+    timeZone,
+    () =>
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }),
+  );
 }
 
 export function localTimeInTimeZone(isoTimestamp: string, timeZone: string): string {
@@ -78,28 +134,29 @@ export function localTimeInTimeZone(isoTimestamp: string, timeZone: string): str
   if (Number.isNaN(date.getTime())) {
     throw new InvalidInput(`Invalid ISO timestamp: ${isoTimestamp}`);
   }
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
+  const parts = getCachedLocalTimeFormatter(timeZone).formatToParts(date);
   const hour = parts.find((p) => p.type === 'hour')?.value ?? '00';
   const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
   return `${hour}:${minute}`;
 }
 
 function renderedWallClockAsUtcMs(epochMs: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat('en-US', {
+  const formatter = getOrCreateFormatter(
+    wallClockFormatterCache,
     timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(epochMs));
+    () =>
+      new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }),
+  );
+  const parts = formatter.formatToParts(new Date(epochMs));
   const num = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
   const hour = num('hour') === 24 ? 0 : num('hour');
   return Date.UTC(num('year'), num('month') - 1, num('day'), hour, num('minute'), num('second'));

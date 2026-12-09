@@ -122,6 +122,16 @@ function writeArtifactAtomically(outPath: string, artifact: ReplanRankerArtifact
   return verifyArtifactIntegrity(JSON.parse(readFileSync(absPath, 'utf8')), artifact.artifactDigest);
 }
 
+function createCloseConnectionFetch(baseFetch: typeof fetch = globalThis.fetch): typeof fetch {
+  return (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('connection')) {
+      headers.set('connection', 'close');
+    }
+    return baseFetch(input, { ...init, headers });
+  };
+}
+
 function resolveEndpointUrls(options: Pick<BootstrapLoopOptions, 'endpointBaseUrl' | 'endpointUrl' | 'reloadUrl' | 'healthUrl'>): {
   endpointUrl: string;
   reloadUrl: string;
@@ -172,7 +182,7 @@ export async function runBootstrapMultilegMlLoop(options: BootstrapLoopOptions):
     baseUrl: options.gatewayUrl,
     token: options.token,
     ontology,
-    ...(options.fetch ? { fetch: options.fetch } : {}),
+    fetch: createCloseConnectionFetch(options.fetch),
   });
 
   const urls = resolveEndpointUrls(options);
@@ -281,7 +291,7 @@ export async function runRetrainMultilegMlLoop(options: RetrainLoopOptions): Pro
     baseUrl: options.gatewayUrl,
     token: options.token,
     ontology,
-    ...(options.fetch ? { fetch: options.fetch } : {}),
+    fetch: createCloseConnectionFetch(options.fetch),
   });
 
   // 1. Page through all real prediction outcomes from Foundry ComputeRegistry

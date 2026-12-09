@@ -1,16 +1,15 @@
 # Tokyo Production Runbook: `eigos-ml-compute` over Cloudflare Tunnel & `agentgateway`
 
-This runbook deploys the standalone EIGOS `MultiLegTrip` ML compute service (`eigos-multileg-replan-ranker`) on the Tokyo ECS origin and exposes it exclusively over HTTPS at `https://compute.eigos.mandonothing.com` through Cloudflare Access, Cloudflare Tunnel, and local `agentgateway`.
+This runbook deploys the standalone EIGOS `MultiLegTrip` ML compute service (`eigos-multileg-replan-ranker`) on the Tokyo ECS origin and exposes it exclusively over HTTPS at `https://compute.eigos.mandonothing.com` through Cloudflare WAF / IP allowlist, Cloudflare Tunnel, and local `agentgateway`.
 
 ## Traffic & Security Boundary
 
 ```text
 EIGOS Gateway / Worker (Foundry ComputeRegistry)
   │  Authorization: Bearer <secretRef: eigos_ml_compute_token>
-  │  CF-Access-Client-Id / CF-Access-Client-Secret (Service Token)
   │  x-mdn-model-artifact-digest: <pinned sha256>
   ▼
-Cloudflare Edge (TLS + Cloudflare Access Service Token policy)
+Cloudflare Edge (TLS + WAF / Tokyo origin egress IP allowlist; optional mTLS / Origin Rule)
   │  hostname: compute.eigos.mandonothing.com
   ▼
 Cloudflare Tunnel (cloudflared on Tokyo origin)
@@ -136,7 +135,7 @@ curl -sS -i -H 'Host: compute.eigos.mandonothing.com' http://127.0.0.1:13212/hea
 
 ---
 
-## 5. Configure Cloudflare Tunnel & Cloudflare Access
+## 5. Configure Cloudflare Tunnel & Edge Perimeter Security
 
 1. **Cloudflare Tunnel ingress rule** (save current tunnel config privately first as rollback input):
    Add an ingress rule **before** the catch-all `http_status:404` rule:
@@ -145,10 +144,11 @@ curl -sS -i -H 'Host: compute.eigos.mandonothing.com' http://127.0.0.1:13212/hea
      service: http://127.0.0.1:13212
    ```
    Create the matching proxied CNAME DNS record `compute.eigos.mandonothing.com` pointing to `<TUNNEL_ID>.cfargotunnel.com`.
-2. **Cloudflare Access Application**:
-   - Create a Self-Hosted Access application for `compute.eigos.mandonothing.com`.
-   - Attach a **Service Auth** policy allowing only the dedicated EIGOS Compute Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`).
-   - Block public interactive browser access (default deny for all other identities).
+2. **Cloudflare WAF / IP Allowlist + Single-Header Bearer Auth**:
+   - Create a Cloudflare WAF Custom Rule for `http.host eq "compute.eigos.mandonothing.com"` that **allows only** the Tokyo EIGOS VM egress IP(s) (and optionally enforces Cloudflare mTLS / Origin Rule) and blocks all other source IPs with `403`.
+   - Rely on the mandatory single-header `Authorization: Bearer <secretRef: eigos_ml_compute_token>` enforced in constant time by `apps/compute-ml` for every `/predict` and `/reload` call.
+   - > **WARNING — Do NOT enable Cloudflare Access Service Token policy (`CF-Access-Client-Id` + `CF-Access-Client-Secret`) on `compute.eigos.mandonothing.com`:**
+     > `MDN-Foundry v0.20.0` `ComputeRegistry.resolveEndpointAuthHeaders` emits a **single** configured auth header (`Authorization: Bearer <secretRef>`) and rejects HTTP `3xx` redirects. Enabling a Cloudflare Access dual-header Service Token policy on this hostname will cause Cloudflare Edge to reject Foundry `invoke` / `reloadUrl` / `healthUrl` calls with `302` / `403` until upstream Foundry adds multi-header endpoint authentication.
 
 ---
 
@@ -181,7 +181,7 @@ When promoting a retrained artifact (`v1.1.0`) via MDN-Foundry v0.20.0 PR B lock
        "artifactDigest": "<V1_1_0_SHA256>",
        "modelName": "eigos-multileg-replan-ranker",
        "modelVersion": "1.1.0",
-       "transition": "bind_endpoint_model",
+       "transition": "promote",
        "idempotencyKey": "promote-v1-1-0"
      }' \
      http://127.0.0.1:3271/v1/models/multileg-replan-ranker/reload
