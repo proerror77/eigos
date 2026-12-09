@@ -9,11 +9,17 @@ import { didiMcpConsole, didiPATokenSchema } from '../../packages/capabilities/d
 import {
   confirmGuestCoordinationProposalInputSchema,
   peerDiscoverabilitySchema,
+  sha256HexSchema,
+  type ApproxArea,
   type CoordinationSessionView,
+  type DietaryPrefs,
+  type DinnerProposal,
+  type FreeWindow,
   type PeerA2AService,
   type PeerConnectionAction,
   type PeerConnectionView,
   type PeerProfileView,
+  type ProposeDinnerCoordinationInput,
 } from '../../packages/capabilities/peer-a2a/index.js';
 import { Accounts, emailDigest, newAccountSecret, type Account } from '../../packages/runtime/accounts.js';
 import type { Auth0Management } from './auth0-management.js';
@@ -41,8 +47,13 @@ export type AccountPortalPeerA2A = Pick<
   | 'requestPeerConnection'
   | 'respondPeerConnection'
   | 'listPeerConnections'
+  | 'proposeDinnerCoordination'
   | 'listPendingCoordinations'
   | 'getCoordinationSession'
+  | 'computeCoordinationProposals'
+  | 'computeProposals'
+  | 'confirmCoordinationProposal'
+  | 'cancelCoordinationSession'
   | 'readGuestCoordinationByToken'
   | 'submitGuestCoordinationResponse'
   | 'confirmGuestCoordinationProposal'
@@ -86,6 +97,19 @@ const peerInviteFlashSchema = z.strictObject({
   expiresAt: z.string().min(1),
 });
 type PeerInviteFlash = z.infer<typeof peerInviteFlashSchema>;
+const peerCoordFlashSchema = z.strictObject({
+  owner: z.string().min(1),
+  sessionId: z.uuid(),
+  title: z.string().min(1).max(120),
+  expiresAt: z.string().min(1),
+  guestInvites: z.array(
+    z.strictObject({
+      displayLabel: z.string().min(1).max(60),
+      guestToken: z.string().min(16).max(256),
+    }),
+  ).min(1).max(12),
+});
+type PeerCoordFlash = z.infer<typeof peerCoordFlashSchema>;
 const ttl = 300_000;
 const verifyTtl = 600_000;
 const tokenTtl = 60_000;
@@ -99,6 +123,7 @@ const linkCookie = '__Host-eigos-account-link';
 const verifyCookie = '__Host-eigos-account-verify';
 const tokenCookie = '__Host-eigos-account-token';
 const peerInviteCookie = '__Host-eigos-peer-invite';
+const peerCoordCookie = '__Host-eigos-peer-coord';
 const reauthCookie = '__Host-eigos-account-reauth';
 const sessionShape = /^[A-Za-z0-9_-]{43}$/, sealedShape = /^[A-Za-z0-9_-]{1,4096}$/, reauthShape = /^1$/;
 const peerInviteQueryShape = /^[A-Za-z0-9_-]{16,256}$/;
@@ -149,6 +174,15 @@ const statuses = {
   peer_request_failed: '无法向该 @handle 发送连接请求（不存在、仅限邀请链接、被拉黑或格式无效）。',
   peer_connection_updated: '已更新好友连接状态。',
   peer_action_failed: '无法执行该好友连接操作，请刷新页面后重试。',
+  peer_coord_created: '已发起聚餐协调。若包含外部访客，一次性 /c/... 访客链接仅在下方显示这一次，请立即复制分享。',
+  peer_coord_invalid: '聚餐协调信息无效：请填写主题、城市、至少一个有效候选时段（结束晚于开始且不短于时长），并邀请至少一位已连接好友或外部访客。',
+  peer_coord_peer_denied: '只能邀请已建立双向互联（accepted）的 @handle 好友，请先同意好友连接或改用外部访客链接。',
+  peer_coord_computed: '已根据当前参与方约束与实时餐厅发现更新候选方案。',
+  peer_coord_compute_failed: '暂时无法生成候选方案（请确认至少有一位未拒绝参与者提供与时长匹配的空闲时段，且预算与忌口条件有可用餐厅）。',
+  peer_coord_confirmed: '已记录你对该方案的确认，等待其他参与方确认同一方案后自动锁定。',
+  peer_coord_locked: '全员已确认同一方案！聚餐计划已锁定，现在可下载 .ics 日历文件并查看 Route 1 餐厅与滴滴交接。',
+  peer_coord_confirm_failed: '无法确认该方案（方案指纹不匹配、已更新或会话已锁定/取消），请刷新页面后核对最新候选。',
+  peer_coord_canceled: '已取消该聚餐协调会话，相关外部访客链接已同步失效。',
 } as const;
 
 /**
@@ -246,11 +280,12 @@ async function ensureApproved(accounts: Accounts, owner: string, current?: Accou
 }
 
 function copyableField(id: string, label: string, value: string, multiline = false) {
+  const safeLabel = attribute(label);
   const control = multiline
     ? `<textarea id="${id}" rows="8" readonly>${attribute(value)}</textarea>`
     : `<input id="${id}" readonly value="${attribute(value)}">`;
-  return `<div class="token-field"><label for="${id}">${label}</label>${control}
-    <div class="actions"><button type="button" data-copy-prompt="${id}" hidden>复制${label}</button>
+  return `<div class="token-field"><label for="${id}">${safeLabel}</label>${control}
+    <div class="actions"><button type="button" data-copy-prompt="${id}" hidden>复制${safeLabel}</button>
     <span class="copy-status" aria-live="polite"></span></div></div>`;
 }
 
@@ -452,14 +487,293 @@ function peerCoordinationStatusBadge(status: CoordinationSessionView['status']):
   }
 }
 
+const portalIsoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+const portalIsoTimePattern = /^\d{2}:\d{2}(?::\d{2})?$/;
+const portalTzOffsetPattern = /^(?:Z|[+-]\d{2}:\d{2})$/;
+const portalCurrencyPattern = /^[A-Z]{3,8}$/;
+
+function splitPortalList(raw: unknown, maxItems: number, maxLen: number): string[] {
+  const rawValues = Array.isArray(raw)
+    ? raw.filter((v): v is string => typeof v === 'string')
+    : typeof raw === 'string'
+      ? [raw]
+      : [];
+  const items: string[] = [];
+  const seen = new Set<string>();
+  for (const chunk of rawValues) {
+    for (const part of chunk.split(/[,，、;\r\n]+/)) {
+      const cleaned = part.trim();
+      if (!cleaned || cleaned.length > maxLen) continue;
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      items.push(cleaned);
+      if (items.length >= maxItems) return items;
+    }
+  }
+  return items;
+}
+
+function parsePortalBudgetMinor(rawMajor: unknown, rawMinor: unknown): number | undefined | null {
+  const minorStr = typeof rawMinor === 'string' ? rawMinor.trim() : '';
+  const majorStr = typeof rawMajor === 'string' ? rawMajor.trim() : '';
+  if (minorStr !== '') {
+    const parsed = Number(minorStr);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 10_000_000) return null;
+    return parsed;
+  }
+  if (majorStr !== '') {
+    const parsed = Number(majorStr);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    const minor = Math.round(parsed * 100);
+    if (minor < 0 || minor > 10_000_000) return null;
+    return minor;
+  }
+  return undefined;
+}
+
+function defaultTomorrowDateIso(): string {
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(tomorrow);
+  } catch {
+    return tomorrow.toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Parses URL-encoded HTML form input from `POST /account/peer/coordinations` into
+ * a strict `ProposeDinnerCoordinationInput` payload for `PeerA2AService`.
+ */
+export function parsePortalCoordinationForm(
+  body: Record<string, unknown>,
+  existingProfile?: PeerProfileView | null,
+): ProposeDinnerCoordinationInput | null {
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  const city = typeof body.city === 'string' ? body.city.trim() : '';
+  if (!title || title.length > 120 || !city || city.length > 80) return null;
+
+  const rawDuration = typeof body.durationMinutes === 'string' ? body.durationMinutes.trim() : '';
+  const durationMinutes = rawDuration === '' ? 120 : Number(rawDuration);
+  if (!Number.isInteger(durationMinutes) || durationMinutes < 30 || durationMinutes > 360) return null;
+
+  const rawCurrency = typeof body.currency === 'string' && body.currency.trim()
+    ? body.currency.trim().toUpperCase()
+    : 'CNY';
+  if (!portalCurrencyPattern.test(rawCurrency)) return null;
+
+  const budgetMinorMin = parsePortalBudgetMinor(body.budgetMin, body.budgetMinorMin);
+  const budgetMinorMax = parsePortalBudgetMinor(body.budgetMax, body.budgetMinorMax);
+  if (budgetMinorMin === null || budgetMinorMax === null) return null;
+  if (budgetMinorMin !== undefined && budgetMinorMax !== undefined && budgetMinorMin > budgetMinorMax) return null;
+
+  const tzOffset = typeof body.tzOffset === 'string' && body.tzOffset.trim() ? body.tzOffset.trim() : '+08:00';
+  const timeZone = typeof body.timeZone === 'string' && body.timeZone.trim()
+    ? body.timeZone.trim().slice(0, 64)
+    : 'Asia/Shanghai';
+  if (!portalTzOffsetPattern.test(tzOffset)) return null;
+
+  const slotTriples: Array<[unknown, unknown, unknown]> = [
+    [body.slot1Date ?? body.date, body.slot1Start ?? body.startTime, body.slot1End ?? body.endTime],
+    [body.slot2Date, body.slot2Start, body.slot2End],
+    [body.slot3Date, body.slot3Start, body.slot3End],
+  ];
+
+  const candidateWindows: FreeWindow[] = [];
+  const seenWindows = new Set<string>();
+  const minDurationMs = durationMinutes * 60_000;
+
+  for (const [rawDate, rawStart, rawEnd] of slotTriples) {
+    const d = typeof rawDate === 'string' ? rawDate.trim() : '';
+    const s = typeof rawStart === 'string' ? rawStart.trim() : '';
+    const e = typeof rawEnd === 'string' ? rawEnd.trim() : '';
+    if (!d && !s && !e) continue;
+    if (!portalIsoDatePattern.test(d) || !portalIsoTimePattern.test(s) || !portalIsoTimePattern.test(e)) {
+      return null;
+    }
+    const startNorm = s.length === 5 ? `${s}:00` : s;
+    const endNorm = e.length === 5 ? `${e}:00` : e;
+    const startIso = `${d}T${startNorm}${tzOffset}`;
+    const endIso = `${d}T${endNorm}${tzOffset}`;
+    const startMs = Date.parse(startIso);
+    const endMs = Date.parse(endIso);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs - startMs < minDurationMs) {
+      return null;
+    }
+    const key = `${startMs}|${endMs}`;
+    if (seenWindows.has(key)) continue;
+    seenWindows.add(key);
+    candidateWindows.push({ start: startIso, end: endIso, timeZone });
+  }
+
+  if (candidateWindows.length === 0) return null;
+
+  const peerHandles = splitPortalList(body.peerHandles, 12, 34);
+  const guestLabels = splitPortalList(body.guestLabels, 12, 60);
+  if (peerHandles.length + guestLabels.length < 1) return null;
+
+  const hostPreferredCuisines = splitPortalList(body.hostPreferredCuisines, 12, 40);
+  const hostAllergies = splitPortalList(body.hostAllergies, 20, 40);
+  const hostExclusions = splitPortalList(body.hostExclusions, 20, 40);
+  const hostDietaryPrefs: DietaryPrefs | undefined =
+    hostPreferredCuisines.length > 0 || hostAllergies.length > 0 || hostExclusions.length > 0
+      ? {
+          ...(hostPreferredCuisines.length > 0 ? { preferredCuisines: hostPreferredCuisines } : {}),
+          ...(hostAllergies.length > 0 ? { allergies: hostAllergies } : {}),
+          ...(hostExclusions.length > 0 ? { exclusions: hostExclusions } : {}),
+          ...(budgetMinorMax !== undefined ? { maxBudgetMinor: budgetMinorMax } : {}),
+        }
+      : undefined;
+
+  const hostAreaDistrict = typeof body.hostAreaDistrict === 'string' ? body.hostAreaDistrict.trim().slice(0, 80) : '';
+  let hostApproxArea: ApproxArea | undefined;
+  if (hostAreaDistrict) {
+    const existing = existingProfile?.defaultArea;
+    const reuseCoords =
+      existing &&
+      existing.city.toLowerCase() === city.toLowerCase() &&
+      existing.district?.toLowerCase() === hostAreaDistrict.toLowerCase() &&
+      existing.lat !== undefined &&
+      existing.lng !== undefined;
+    hostApproxArea = {
+      city,
+      district: hostAreaDistrict,
+      ...(reuseCoords ? { lat: existing.lat, lng: existing.lng } : {}),
+    };
+  }
+
+  return {
+    title,
+    city,
+    durationMinutes,
+    ...(budgetMinorMin !== undefined ? { budgetMinorMin } : {}),
+    ...(budgetMinorMax !== undefined ? { budgetMinorMax } : {}),
+    currency: rawCurrency,
+    candidateWindows,
+    peerHandles,
+    guestLabels,
+    ...(hostDietaryPrefs ? { hostDietaryPrefs } : {}),
+    ...(hostApproxArea ? { hostApproxArea } : {}),
+  };
+}
+
+function buildPeerCoordFlashCookie(
+  secret: string,
+  owner: string,
+  sessionId: string,
+  title: string,
+  expiresAt: string,
+  guestInvites: ReadonlyArray<{ displayLabel: string; guestToken: string }>,
+): string | null {
+  if (guestInvites.length === 0) return null;
+  const payload: PeerCoordFlash = {
+    owner,
+    sessionId,
+    title: title.slice(0, 80),
+    expiresAt,
+    guestInvites: guestInvites.slice(0, 12).map((inv) => ({
+      displayLabel: inv.displayLabel.slice(0, 36),
+      guestToken: inv.guestToken,
+    })),
+  };
+  let sealed = seal(secret, 'peer-coord', payload, ttl);
+  if (sealed.length <= 4096) return sealed;
+  // Shrink labels if multi-byte characters pushed payload close to the 4096 cookie bound.
+  const compact: PeerCoordFlash = {
+    ...payload,
+    title: title.slice(0, 32),
+    guestInvites: payload.guestInvites.map((inv, idx) => ({
+      displayLabel: inv.displayLabel.slice(0, 12) || `Guest ${idx + 1}`,
+      guestToken: inv.guestToken,
+    })),
+  };
+  sealed = seal(secret, 'peer-coord', compact, ttl);
+  return sealed.length <= 4096 ? sealed : null;
+}
+
+function renderPortalProposalCard(
+  session: CoordinationSessionView,
+  proposal: DinnerProposal,
+  canConfirm: boolean,
+  myApprovedDigest: string | null,
+): string {
+  const isApprovedByMe = myApprovedDigest === proposal.termsDigest;
+  const activeParticipants = session.participants.filter((p) => p.status !== 'declined');
+  const confirmedCount = activeParticipants.filter(
+    (p) => p.status === 'confirmed' && p.approvedTermsDigest === proposal.termsDigest,
+  ).length;
+  const venueHref = safeHttpsUrl(proposal.venue.bookingUrl);
+  const cuisinesText =
+    proposal.venue.cuisines.length > 0 ? proposal.venue.cuisines.map(attribute).join(' · ') : '综合';
+  const matchedText =
+    proposal.matchedCuisines.length > 0
+      ? `匹配口味：${proposal.matchedCuisines.map(attribute).join('、')}`
+      : '';
+  const exclusionsText =
+    proposal.respectedExclusions.length > 0
+      ? `已避开忌口/过敏原：${proposal.respectedExclusions.map(attribute).join('、')}`
+      : '';
+  const commuteText =
+    proposal.commuteSummary.averageKm !== undefined
+      ? `平均约 ${proposal.commuteSummary.averageKm} km${proposal.commuteSummary.maxKm !== undefined ? `（最远 ${proposal.commuteSummary.maxKm} km）` : ''}`
+      : proposal.venue.district
+        ? `区域：${proposal.venue.district}`
+        : '';
+  const providerBadge = proposal.venue.provider
+    ? `<span class="peer-badge">${attribute(proposal.venue.provider === 'curated_fallback' ? '精选推荐' : proposal.venue.provider)}</span>`
+    : '';
+  const missingText =
+    proposal.missingParticipants.length > 0
+      ? `暂未覆盖：${proposal.missingParticipants.map(attribute).join('、')}`
+      : '全员可出席';
+
+  const actionControls: string[] = [];
+  if (canConfirm) {
+    actionControls.push(
+      `<form method="post" action="/account/peer/coordinations/${encodeURIComponent(session.id)}/confirm">
+        <input type="hidden" name="termsDigest" value="${attribute(proposal.termsDigest)}">
+        <button class="${isApprovedByMe ? '' : 'primary'}">${isApprovedByMe ? `已确认方案 #${proposal.proposalIndex + 1}` : `确认方案 #${proposal.proposalIndex + 1}`}</button>
+      </form>`,
+    );
+  }
+  if (venueHref) {
+    actionControls.push(
+      `<a class="button" href="${attribute(venueHref)}" target="_blank" rel="noopener noreferrer">查看地图 / 餐厅 ↗</a>`,
+    );
+  }
+
+  return `<div class="peer-proposal-item" data-selected="${isApprovedByMe ? 'true' : 'false'}">
+    <div class="peer-proposal-top">
+      <span class="peer-proposal-title">方案 #${proposal.proposalIndex + 1} · ${attribute(proposal.venue.name)} ${providerBadge}</span>
+      <span class="peer-proposal-cost">${attribute(formatMinorCurrency(proposal.estimatedPerPersonMinor, proposal.currency))} / 人</span>
+    </div>
+    <div class="peer-coord-meta">
+      <div><strong>时间：</strong>${attribute(formatWindowRange({ start: proposal.start, end: proposal.end, timeZone: proposal.timeZone }))}</div>
+      <div><strong>地点：</strong>${attribute(proposal.venue.city)}${proposal.venue.district ? ` · ${attribute(proposal.venue.district)}` : ''}${proposal.venue.address ? ` · ${attribute(proposal.venue.address)}` : ''}</div>
+      <div><strong>菜系与评分：</strong>${cuisinesText}${proposal.venue.rating !== undefined ? ` · ${proposal.venue.rating.toFixed(1)} 分` : ''}</div>
+      <div><strong>出席与确认：</strong>${proposal.attendanceCount} / ${proposal.totalParticipants} 人可出席（${missingText}） · 已确认 ${confirmedCount} / ${activeParticipants.length} 人</div>
+      ${matchedText ? `<div><strong>饮食匹配：</strong>${matchedText}</div>` : ''}
+      ${exclusionsText ? `<div><strong>安全避忌：</strong>${exclusionsText}</div>` : ''}
+      ${commuteText ? `<div><strong>通勤估算：</strong>${attribute(commuteText)}</div>` : ''}
+    </div>
+    ${actionControls.length > 0 ? `<div class="peer-inline-actions">${actionControls.join('')}</div>` : ''}
+  </div>`;
+}
+
 function renderPeerA2ASection(params: {
+  publicUrl: string;
   profile: PeerProfileView | null;
   connections: PeerConnectionView[];
   coordinations: CoordinationSessionView[];
   issuedInvite?: PeerInviteFlash;
+  issuedCoord?: PeerCoordFlash;
   prefillInvite?: string;
 }): string {
-  const { profile, connections, coordinations, issuedInvite, prefillInvite } = params;
+  const { publicUrl, profile, connections, coordinations, issuedInvite, issuedCoord, prefillInvite } = params;
   const incomingPending = connections.filter((c) => c.status === 'pending' && !c.requestedByMe);
   const outgoingPending = connections.filter((c) => c.status === 'pending' && c.requestedByMe);
   const activePeers = connections.filter((c) => c.status === 'accepted');
@@ -471,6 +785,19 @@ function renderPeerA2ASection(params: {
         <p>邀请码与邀请链接仅显示这一次（服务端仅存储 SHA-256 摘要，刷新页面后不再展示）。有效期至 <code>${attribute(issuedInvite.expiresAt)}</code>。</p>
         ${copyableField('peer-invite-code', '一次性邀请码', issuedInvite.inviteCode)}
         ${copyableField('peer-invite-url', '一次性邀请链接', issuedInvite.inviteUrl)}
+      </div>`
+    : '';
+
+  const coordFlashPanel = issuedCoord
+    ? `<div class="peer-flash" role="region" aria-labelledby="peer-coord-flash-heading">
+        <h3 id="peer-coord-flash-heading">聚餐协调「${attribute(issuedCoord.title)}」已创建 · 外部访客链接仅显示这一次</h3>
+        <p>以下免注册 <code>/c/...</code> 访客链接仅在本次展示（服务端仅保存 SHA-256 摘要，刷新页面后即清除），请立即复制发送到微信或飞书。有效期至 <code>${attribute(issuedCoord.expiresAt)}</code>。</p>
+        ${issuedCoord.guestInvites
+          .map((inv, idx) => {
+            const guestUrl = new URL(`/c/${encodeURIComponent(inv.guestToken)}`, publicUrl).href;
+            return copyableField(`peer-guest-url-${idx}`, `${inv.displayLabel} 访客链接`, guestUrl);
+          })
+          .join('')}
       </div>`
     : '';
 
@@ -517,12 +844,138 @@ function renderPeerA2ASection(params: {
       <button${primary ? ' class="primary"' : ''}>${label}</button>
     </form>`;
 
+  const defaultDate = defaultTomorrowDateIso();
+  const connectedPeerCheckboxes = activePeers.filter((c) => c.peerHandle);
+  const peerSelectorHtml =
+    connectedPeerCheckboxes.length > 0
+      ? `<div>
+          <label>邀请已连接的 EIGOS 好友（可选）</label>
+          <div class="peer-checkbox-group">
+            ${connectedPeerCheckboxes
+              .map(
+                (conn) => `<label class="peer-checkbox-pill">
+                  <input type="checkbox" name="peerHandles" value="${attribute(conn.peerHandle!)}">
+                  <span>@${attribute(conn.peerHandle!)}${conn.peerDisplayName ? ` · ${attribute(conn.peerDisplayName)}` : ''}</span>
+                </label>`,
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+  const createCoordinationCard = `<article class="card peer-coord-card" aria-labelledby="peer-create-coord-heading">
+    <h3 id="peer-create-coord-heading">发起聚餐协调（直接生成免注册 /c/... 访客链接）</h3>
+    <p>无需先写 Prompt，直接在这里发起一次多方聚餐协调：邀请已连接的 <code>@handle</code> 好友，或填写 1–3 位外部朋友称呼自动生成 30 秒免注册的 <code>/c/...</code> 链接。后续将结合多方中心位置与忌口通过高德实时发现餐厅。</p>
+    <form class="peer-form" method="post" action="/account/peer/coordinations">
+      <div class="peer-field-grid">
+        <label for="coord-title">聚餐主题
+          <input id="coord-title" name="title" placeholder="例如 周五老友聚餐" maxlength="120" required>
+        </label>
+        <label for="coord-city">城市
+          <input id="coord-city" name="city" value="${attribute(profile?.defaultArea?.city ?? '上海')}" placeholder="例如 上海" maxlength="80" required>
+        </label>
+      </div>
+
+      <fieldset class="peer-slot-fieldset">
+        <legend>候选时段 1（必填）</legend>
+        <div class="peer-field-grid-3">
+          <label for="coord-slot1-date">日期
+            <input id="coord-slot1-date" type="date" name="slot1Date" value="${attribute(defaultDate)}" required>
+          </label>
+          <label for="coord-slot1-start">开始时间
+            <input id="coord-slot1-start" type="time" name="slot1Start" value="18:30" required>
+          </label>
+          <label for="coord-slot1-end">结束时间
+            <input id="coord-slot1-end" type="time" name="slot1End" value="21:30" required>
+          </label>
+        </div>
+      </fieldset>
+
+      <details class="peer-more-slots">
+        <summary>添加更多候选时段与时区（可选）</summary>
+        <div class="peer-more-slots-body">
+          <fieldset class="peer-slot-fieldset">
+            <legend>候选时段 2（可选）</legend>
+            <div class="peer-field-grid-3">
+              <label>日期 <input type="date" name="slot2Date"></label>
+              <label>开始时间 <input type="time" name="slot2Start"></label>
+              <label>结束时间 <input type="time" name="slot2End"></label>
+            </div>
+          </fieldset>
+          <fieldset class="peer-slot-fieldset">
+            <legend>候选时段 3（可选）</legend>
+            <div class="peer-field-grid-3">
+              <label>日期 <input type="date" name="slot3Date"></label>
+              <label>开始时间 <input type="time" name="slot3Start"></label>
+              <label>结束时间 <input type="time" name="slot3End"></label>
+            </div>
+          </fieldset>
+          <div class="peer-field-grid">
+            <label for="coord-tz-offset">时区偏移
+              <select id="coord-tz-offset" name="tzOffset">
+                <option value="+08:00" selected>UTC+08:00 (Asia/Shanghai)</option>
+                <option value="+09:00">UTC+09:00 (Asia/Tokyo)</option>
+                <option value="+00:00">UTC+00:00 (UTC)</option>
+                <option value="-05:00">UTC-05:00 (America/New_York)</option>
+                <option value="-08:00">UTC-08:00 (America/Los_Angeles)</option>
+              </select>
+            </label>
+            <label for="coord-timezone">IANA 时区名称
+              <input id="coord-timezone" name="timeZone" value="Asia/Shanghai" maxlength="64">
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div class="peer-field-grid-3">
+        <label for="coord-duration">预计时长（分钟）
+          <select id="coord-duration" name="durationMinutes">
+            <option value="60">60 分钟</option>
+            <option value="90">90 分钟</option>
+            <option value="120" selected>120 分钟</option>
+            <option value="150">150 分钟</option>
+            <option value="180">180 分钟</option>
+          </select>
+        </label>
+        <label for="coord-budget-min">人均预算下限（可选）
+          <input id="coord-budget-min" type="number" name="budgetMin" min="0" max="100000" step="1" placeholder="例如 100">
+        </label>
+        <label for="coord-budget-max">人均预算上限（可选）
+          <input id="coord-budget-max" type="number" name="budgetMax" min="0" max="100000" step="1" placeholder="例如 250">
+        </label>
+      </div>
+
+      <div class="peer-field-grid-3">
+        <label for="coord-cuisines">你的偏好菜系（可选）
+          <input id="coord-cuisines" name="hostPreferredCuisines" placeholder="例如 粤菜, 日料" maxlength="160">
+        </label>
+        <label for="coord-allergies">你的过敏原 / 忌口（可选）
+          <input id="coord-allergies" name="hostAllergies" placeholder="例如 花生, 海鲜" maxlength="160">
+        </label>
+        <label for="coord-district">你的粗略出发城区（可选）
+          <input id="coord-district" name="hostAreaDistrict" value="${attribute(profile?.defaultArea?.district ?? '')}" placeholder="例如 静安区（切勿填门牌号）" maxlength="80">
+        </label>
+      </div>
+
+      ${peerSelectorHtml}
+
+      <label for="coord-guest-labels">外部免注册访客称呼（可选，逗号或换行分隔，支持 1–12 位）
+        <textarea id="coord-guest-labels" name="guestLabels" rows="2" placeholder="例如 小明, 小红（提交后立即生成一次性 /c/... 链接，可直接粘贴到微信或飞书）"></textarea>
+        <span class="peer-hint">至少勾选一位已连接好友，或填写至少一位外部访客称呼。</span>
+      </label>
+
+      <input type="hidden" name="currency" value="CNY">
+      <button class="primary">发起聚餐协调</button>
+    </form>
+  </article>`;
+
   const coordinationCards =
     coordinations.length === 0
-      ? '<p class="peer-empty">暂无进行中或已锁定的聚餐协调。连接 AI 助手后，可直接调用 MCP 工具 <code>peer_propose_dinner</code> 发起约饭协调。</p>'
+      ? '<p class="peer-empty">暂无进行中或已锁定的聚餐协调。你可以在上方直接发起聚餐协调，或在 AI 助手中调用 MCP 工具 <code>peer_propose_dinner</code>。</p>'
       : `<div class="peer-coord-grid">${coordinations
           .map((session) => {
             const badge = peerCoordinationStatusBadge(session.status);
+            const selfParticipant = session.participants.find((p) => p.isSelf) ?? null;
             const confirmedProposal =
               session.status === 'confirmed'
                 ? (session.proposals.find((p) => p.termsDigest === session.confirmedTermsDigest) ??
@@ -536,10 +989,19 @@ function renderPeerA2ASection(params: {
             const restaurant = session.handoffs?.restaurant ?? null;
             const bookingHref = safeHttpsUrl(restaurant?.bookingUrl);
             const myRide = session.handoffs?.rides.find((r) => r.participantId === session.myParticipantId) ?? null;
+            const budgetSummary =
+              session.budgetMinorMin !== null || session.budgetMinorMax !== null
+                ? [
+                    session.budgetMinorMin !== null ? formatMinorCurrency(session.budgetMinorMin, session.currency) : null,
+                    session.budgetMinorMax !== null ? formatMinorCurrency(session.budgetMinorMax, session.currency) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' – ')
+                : null;
 
             const detailsLines: string[] = [];
             detailsLines.push(
-              `<div><strong>城市：</strong>${attribute(session.city)} · <strong>时长：</strong>${session.durationMinutes} 分钟 · <strong>角色：</strong>${session.isHost ? '发起人' : '参与者'}</div>`,
+              `<div><strong>城市：</strong>${attribute(session.city)} · <strong>时长：</strong>${session.durationMinutes} 分钟${budgetSummary ? ` · <strong>参考预算：</strong>${attribute(budgetSummary)}` : ''} · <strong>角色：</strong>${session.isHost ? '发起人' : '参与者'}</div>`,
             );
             detailsLines.push(`<div><strong>参与者：</strong>${participantText}</div>`);
             if (hasGuests) {
@@ -547,16 +1009,15 @@ function renderPeerA2ASection(params: {
                 '<div><strong>外部访客链接：</strong>一次性 <code>/c/...</code> 访客链接仅在发起时生成一次（服务端仅保存 SHA-256 摘要）。</div>',
               );
             }
-            if (session.status === 'proposed' && session.proposals.length > 0) {
-              const top = session.proposals[0]!;
-              detailsLines.push(
-                `<div><strong>首选候选（共 ${session.proposals.length} 个）：</strong>${attribute(top.venue.name)} · ${attribute(formatWindowRange({ start: top.start, end: top.end, timeZone: top.timeZone }))} · 人均约 ${attribute(formatMinorCurrency(top.estimatedPerPersonMinor, top.currency))}</div>`,
-              );
-            }
             if (confirmedProposal) {
               detailsLines.push(
-                `<div><strong>已锁定方案：</strong>${attribute(confirmedProposal.venue.name)}（${attribute(confirmedProposal.venue.city)}${confirmedProposal.venue.district ? ` · ${attribute(confirmedProposal.venue.district)}` : ''}） · ${attribute(formatWindowRange({ start: confirmedProposal.start, end: confirmedProposal.end, timeZone: confirmedProposal.timeZone }))} · 人均约 ${attribute(formatMinorCurrency(confirmedProposal.estimatedPerPersonMinor, confirmedProposal.currency))}</div>`,
+                `<div><strong>已锁定方案：</strong>${attribute(confirmedProposal.venue.name)}（${attribute(confirmedProposal.venue.city)}${confirmedProposal.venue.district ? ` · ${attribute(confirmedProposal.venue.district)}` : ''}${confirmedProposal.venue.address ? ` · ${attribute(confirmedProposal.venue.address)}` : ''}） · ${attribute(formatWindowRange({ start: confirmedProposal.start, end: confirmedProposal.end, timeZone: confirmedProposal.timeZone }))} · 人均约 ${attribute(formatMinorCurrency(confirmedProposal.estimatedPerPersonMinor, confirmedProposal.currency))}</div>`,
               );
+              if (confirmedProposal.respectedExclusions.length > 0) {
+                detailsLines.push(
+                  `<div><strong>安全避忌：</strong>已避开 ${confirmedProposal.respectedExclusions.map(attribute).join('、')}</div>`,
+                );
+              }
             }
             if (restaurant) {
               detailsLines.push(
@@ -569,7 +1030,33 @@ function renderPeerA2ASection(params: {
               );
             }
 
+            const canConfirm =
+              session.status === 'proposed' &&
+              Boolean(selfParticipant && selfParticipant.status !== 'declined');
+            const proposalsHtml =
+              session.status === 'proposed' && session.proposals.length > 0
+                ? `<div class="peer-proposals-list">
+                    ${session.proposals
+                      .map((proposal) =>
+                        renderPortalProposalCard(
+                          session,
+                          proposal,
+                          canConfirm,
+                          selfParticipant?.approvedTermsDigest ?? null,
+                        ),
+                      )
+                      .join('')}
+                  </div>`
+                : '';
+
             const actionLinks: string[] = [];
+            if (session.status === 'collecting' || session.status === 'proposed') {
+              actionLinks.push(
+                `<form method="post" action="/account/peer/coordinations/${encodeURIComponent(session.id)}/compute">
+                  <button class="${session.status === 'collecting' ? 'primary' : ''}">${session.status === 'proposed' ? '重新计算候选方案' : '立即计算候选方案'}</button>
+                </form>`,
+              );
+            }
             if (session.status === 'confirmed' && session.icsContent) {
               actionLinks.push(
                 `<a class="button primary" href="/account/peer/coordinations/${encodeURIComponent(session.id)}/ics">下载日历 (.ics)</a>`,
@@ -577,11 +1064,18 @@ function renderPeerA2ASection(params: {
             }
             if (bookingHref) {
               actionLinks.push(
-                `<a class="button" href="${attribute(bookingHref)}" target="_blank" rel="noopener noreferrer">餐厅预订入口 ↗</a>`,
+                `<a class="button" href="${attribute(bookingHref)}" target="_blank" rel="noopener noreferrer">餐厅预订 / 地图入口 ↗</a>`,
               );
             }
             if (myRide) {
               actionLinks.push('<a class="button" href="#didi-connection">滴滴一键叫车配置</a>');
+            }
+            if (session.isHost && (session.status === 'collecting' || session.status === 'proposed')) {
+              actionLinks.push(
+                `<form method="post" action="/account/peer/coordinations/${encodeURIComponent(session.id)}/cancel">
+                  <button class="peer-danger-btn">取消此次协调</button>
+                </form>`,
+              );
             }
 
             return `<article class="peer-coord-item">
@@ -590,6 +1084,7 @@ function renderPeerA2ASection(params: {
                 <span class="peer-badge" data-tone="${badge.tone}">${badge.label}</span>
               </div>
               <div class="peer-coord-meta">${detailsLines.join('')}</div>
+              ${proposalsHtml}
               ${actionLinks.length > 0 ? `<div class="peer-inline-actions">${actionLinks.join('')}</div>` : ''}
             </article>`;
           })
@@ -599,6 +1094,7 @@ function renderPeerA2ASection(params: {
     <h2 id="peer-a2a-heading">Agent 互联网络（Peer A2A）</h2>
     <p>设置你的 <code>@handle</code> 并与信任的好友建立双向授权互联。所有跨用户协调仅交换脱敏空闲时段与粗略城区，绝不共享私人日历标题或精确住址。</p>
     ${inviteFlashPanel}
+    ${coordFlashPanel}
     <div class="guide-grid">
       <article class="card">
         <div class="peer-coord-header">
@@ -672,6 +1168,8 @@ function renderPeerA2ASection(params: {
       </article>
     </div>
 
+    ${createCoordinationCard}
+
     <article class="card peer-coord-card">
       <h3>活跃聚餐协调与日历导出（${coordinations.length}）</h3>
       ${coordinationCards}
@@ -695,7 +1193,7 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
   };
   const redirect = (res: Response, status?: keyof typeof statuses) =>
     res.redirect(303, '/account' + (status ? '?status=' + status : ''));
-  app.use('/account', express.urlencoded({ extended: false, limit: '5kb' }), (_req, res, next) => {
+  app.use('/account', express.urlencoded({ extended: false, limit: '10kb' }), (_req, res, next) => {
     res.set({
       'Cache-Control': 'no-store',
       'Content-Security-Policy': portalPolicy,
@@ -727,6 +1225,15 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       if (rawPeerInviteCookie && session) {
         const held = unseal(secret, 'peer-invite', rawPeerInviteCookie, peerInviteFlashSchema);
         if (held && held.owner === session.owner) issuedPeerInvite = held;
+      }
+    }
+    const rawPeerCoordCookie = cookie(req, peerCoordCookie, sealedShape);
+    let issuedPeerCoord: PeerCoordFlash | undefined;
+    if (rawPeerCoordCookie || req.headers.cookie?.includes(peerCoordCookie + '=')) {
+      res.clearCookie(peerCoordCookie, cookieOptions);
+      if (rawPeerCoordCookie && session) {
+        const held = unseal(secret, 'peer-coord', rawPeerCoordCookie, peerCoordFlashSchema);
+        if (held && held.owner === session.owner) issuedPeerCoord = held;
       }
     }
     const rawPrefillInvite = typeof req.query.peer_invite === 'string' ? req.query.peer_invite.trim() : '';
@@ -795,10 +1302,12 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       ]);
       const peerCoordinations = rawPeerCoordinations.filter((s) => s.isHost || s.myParticipantId !== null);
       peerSection = renderPeerA2ASection({
+        publicUrl: config.PUBLIC_URL,
         profile: peerProfile,
         connections: peerConnections,
         coordinations: peerCoordinations,
         issuedInvite: issuedPeerInvite,
+        issuedCoord: issuedPeerCoord,
         prefillInvite,
       });
     }
@@ -986,6 +1495,7 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       const revoked = Boolean((await accounts.account(session.owner))?.revoked_at);
       res.clearCookie(tokenCookie, cookieOptions);
       res.clearCookie(peerInviteCookie, cookieOptions);
+      res.clearCookie(peerCoordCookie, cookieOptions);
       if (revoked && management?.revokeUserGrants) {
         // Prefer durable PostgreSQL `member_sessions.subject`; fall back to the owner-bound
         // sealed `__Host-` subject cookie only for already-active pre-upgrade browser sessions.
@@ -1009,6 +1519,7 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
     res.clearCookie(subjectCookie, cookieOptions);
     res.clearCookie(tokenCookie, cookieOptions);
     res.clearCookie(peerInviteCookie, cookieOptions);
+    res.clearCookie(peerCoordCookie, cookieOptions);
     res.clearCookie(verifyCookie, cookieOptions);
     res.clearCookie(linkCookie, cookieOptions);
     res.clearCookie(loginCookie, cookieOptions);
@@ -1025,6 +1536,18 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
     redirect(res);
   });
   if (peerA2A) {
+    const requireActivePeerMember = async (req: Request, res: Response) => {
+      const token = cookie(req, sessionCookie, sessionShape);
+      const session = await accounts.session(token);
+      if (!session) { res.sendStatus(401); return null; }
+      const account = await ensureApproved(accounts, session.owner);
+      if (!account || account.status !== 'active' || !account.approved_at || account.revoked_at) {
+        res.sendStatus(403);
+        return null;
+      }
+      return session;
+    };
+
     app.post(
       [
         '/account/peer/profile',
@@ -1036,14 +1559,8 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
       postLimit,
       sameOrigin,
       async (req, res) => {
-        const token = cookie(req, sessionCookie, sessionShape);
-        const session = await accounts.session(token);
-        if (!session) { res.sendStatus(401); return; }
-        const account = await ensureApproved(accounts, session.owner);
-        if (!account || account.status !== 'active' || !account.approved_at || account.revoked_at) {
-          res.sendStatus(403);
-          return;
-        }
+        const session = await requireActivePeerMember(req, res);
+        if (!session) return;
         if (req.path === '/account/peer/profile') {
           const rawHandle = typeof req.body?.handle === 'string' ? req.body.handle.trim() : '';
           const rawDisplayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
@@ -1169,6 +1686,117 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
         }
       },
     );
+
+    app.post('/account/peer/coordinations', postLimit, sameOrigin, async (req, res) => {
+      const session = await requireActivePeerMember(req, res);
+      if (!session) return;
+      try {
+        const existingProfile = await peerA2A.getPeerProfile(session.owner);
+        const parsed = parsePortalCoordinationForm(
+          (req.body ?? {}) as Record<string, unknown>,
+          existingProfile,
+        );
+        if (!parsed) {
+          redirect(res, 'peer_coord_invalid');
+          return;
+        }
+        const created = await peerA2A.proposeDinnerCoordination(session.owner, parsed);
+        if (created.guestInvites.length > 0) {
+          const sealed = buildPeerCoordFlashCookie(
+            secret,
+            session.owner,
+            created.session.id,
+            created.session.title,
+            created.session.expiresAt,
+            created.guestInvites,
+          );
+          if (sealed) {
+            res.cookie(peerCoordCookie, sealed, { ...cookieOptions, maxAge: ttl });
+          }
+        }
+        redirect(res, 'peer_coord_created');
+      } catch (error) {
+        if (error instanceof PermissionDenied) {
+          redirect(res, 'peer_coord_peer_denied');
+          return;
+        }
+        if (error instanceof InvalidInput || error instanceof Conflict || error instanceof z.ZodError) {
+          redirect(res, 'peer_coord_invalid');
+          return;
+        }
+        logFailure('peer coordination creation failed', error);
+        redirect(res, 'peer_coord_invalid');
+      }
+    });
+
+    app.post('/account/peer/coordinations/:sessionId/compute', postLimit, sameOrigin, async (req, res) => {
+      const session = await requireActivePeerMember(req, res);
+      if (!session) return;
+      const parsedId = z.uuid().safeParse(req.params.sessionId);
+      if (!parsedId.success) { res.sendStatus(404); return; }
+      try {
+        await peerA2A.computeProposals(session.owner, { sessionId: parsedId.data });
+        redirect(res, 'peer_coord_computed');
+      } catch (error) {
+        if (error instanceof NotFound) { res.sendStatus(404); return; }
+        if (error instanceof PermissionDenied) { res.sendStatus(403); return; }
+        if (error instanceof Conflict || error instanceof InvalidInput || error instanceof z.ZodError) {
+          redirect(res, 'peer_coord_compute_failed');
+          return;
+        }
+        logFailure('peer coordination compute failed', error);
+        redirect(res, 'peer_coord_compute_failed');
+      }
+    });
+
+    app.post('/account/peer/coordinations/:sessionId/confirm', postLimit, sameOrigin, async (req, res) => {
+      const session = await requireActivePeerMember(req, res);
+      if (!session) return;
+      const parsedId = z.uuid().safeParse(req.params.sessionId);
+      if (!parsedId.success) { res.sendStatus(404); return; }
+      const rawDigest = typeof req.body?.termsDigest === 'string' ? req.body.termsDigest.trim() : '';
+      const parsedDigest = sha256HexSchema.safeParse(rawDigest);
+      if (!parsedDigest.success) {
+        redirect(res, 'peer_coord_confirm_failed');
+        return;
+      }
+      try {
+        const updated = await peerA2A.confirmCoordinationProposal(session.owner, {
+          sessionId: parsedId.data,
+          termsDigest: parsedDigest.data,
+        });
+        redirect(res, updated.status === 'confirmed' ? 'peer_coord_locked' : 'peer_coord_confirmed');
+      } catch (error) {
+        if (error instanceof NotFound) { res.sendStatus(404); return; }
+        if (error instanceof PermissionDenied) { res.sendStatus(403); return; }
+        if (error instanceof Conflict || error instanceof InvalidInput || error instanceof z.ZodError) {
+          redirect(res, 'peer_coord_confirm_failed');
+          return;
+        }
+        logFailure('peer coordination confirm failed', error);
+        redirect(res, 'peer_coord_confirm_failed');
+      }
+    });
+
+    app.post('/account/peer/coordinations/:sessionId/cancel', postLimit, sameOrigin, async (req, res) => {
+      const session = await requireActivePeerMember(req, res);
+      if (!session) return;
+      const parsedId = z.uuid().safeParse(req.params.sessionId);
+      if (!parsedId.success) { res.sendStatus(404); return; }
+      try {
+        await peerA2A.cancelCoordinationSession(session.owner, { sessionId: parsedId.data });
+        redirect(res, 'peer_coord_canceled');
+      } catch (error) {
+        if (error instanceof NotFound) { res.sendStatus(404); return; }
+        if (error instanceof PermissionDenied) { res.sendStatus(403); return; }
+        if (error instanceof Conflict || error instanceof InvalidInput || error instanceof z.ZodError) {
+          redirect(res, 'peer_action_failed');
+          return;
+        }
+        logFailure('peer coordination cancel failed', error);
+        redirect(res, 'peer_action_failed');
+      }
+    });
 
     app.get('/account/peer/coordinations/:sessionId/ics', async (req, res) => {
       const token = cookie(req, sessionCookie, sessionShape);

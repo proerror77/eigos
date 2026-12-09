@@ -8,7 +8,7 @@ import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
 import { configuredDidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
 import type { SourceResolver } from '../../packages/capabilities/didi/functions.js';
-import { PeerA2AService } from '../../packages/capabilities/peer-a2a/index.js';
+import { PeerA2AService, createLiveVenueDiscoveryProvider } from '../../packages/capabilities/peer-a2a/index.js';
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
@@ -72,7 +72,7 @@ export function createApp(config: EigosGatewayConfig, db: Database, source: Sour
   options?: HostAppOptions) {
   const { accountLogin, management, ...fetchers } = providerFetch;
   const capabilities = configuredCapabilities(db, config, extensions, source, fetchers);
-  const result = buildEigosApp(config, db, capabilities, verify, accountLogin, management, options);
+  const result = buildEigosApp(config, db, capabilities, verify, accountLogin, management, options, fetchers.amapFetch);
   return { ...result, capabilities };
 }
 
@@ -82,7 +82,8 @@ export function eigosApp(config: EigosGatewayConfig, db: Database, capabilities:
 }
 
 function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: import('../../packages/runtime/installation.js').InstalledRuntime,
-  verify = verifier(config), accountLogin?: ReturnType<typeof auth0AccountLogin>, management?: Auth0Management, options?: HostAppOptions) {
+  verify = verifier(config), accountLogin?: ReturnType<typeof auth0AccountLogin>, management?: Auth0Management, options?: HostAppOptions,
+  amapFetch?: typeof fetch) {
   const amendPlace = (tasks: Tasks, metadata: Metadata, p: Principal, id: string, raw: unknown) => {
     const input = taskPlaceAmendmentSchema.parse(raw);
     return 'source' in input ? amendMapPlace(tasks, metadata, capabilities.functions, p, id, input) : tasks.amendPlace(p, id, input);
@@ -108,10 +109,28 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
             remove: (owner: string) => db.withOwner(owner, () => rawDidiCredentials.remove(owner)),
           }
         : undefined;
+      const sharedVenueDiscovery = createLiveVenueDiscoveryProvider({
+        betaConnectionFile: config.EIGOS_BETA_AMAP_CONNECTION_FILE,
+        fetcher: amapFetch,
+      });
       const rawPeerA2A = new PeerA2AService(db, {
         publicUrl: config.PUBLIC_URL,
         allowLoopbackHttp: db.sandboxEnabled,
+        venueDiscovery: sharedVenueDiscovery,
       });
+      const ownerPeerA2A = (owner: string) =>
+        config.EIGOS_AMAP_CONNECTION_FILE
+          ? new PeerA2AService(db, {
+              publicUrl: config.PUBLIC_URL,
+              allowLoopbackHttp: db.sandboxEnabled,
+              venueDiscovery: createLiveVenueDiscoveryProvider({
+                connectionFile: config.EIGOS_AMAP_CONNECTION_FILE,
+                connectionOwner: owner,
+                betaConnectionFile: config.EIGOS_BETA_AMAP_CONNECTION_FILE,
+                fetcher: amapFetch,
+              }),
+            })
+          : rawPeerA2A;
       const peerA2A: AccountPortalPeerA2A = {
         getPeerProfile: (owner) => db.withOwner(owner, () => rawPeerA2A.getPeerProfile(owner)),
         upsertPeerProfile: (owner, input) => db.withOwner(owner, () => rawPeerA2A.upsertPeerProfile(owner, input)),
@@ -120,8 +139,13 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         requestPeerConnection: (owner, input) => db.withOwner(owner, () => rawPeerA2A.requestPeerConnection(owner, input)),
         respondPeerConnection: (owner, input) => db.withOwner(owner, () => rawPeerA2A.respondPeerConnection(owner, input)),
         listPeerConnections: (owner) => db.withOwner(owner, () => rawPeerA2A.listPeerConnections(owner)),
+        proposeDinnerCoordination: (owner, input) => db.withOwner(owner, () => rawPeerA2A.proposeDinnerCoordination(owner, input)),
         listPendingCoordinations: (owner) => db.withOwner(owner, () => rawPeerA2A.listPendingCoordinations(owner)),
         getCoordinationSession: (owner, sessionId) => db.withOwner(owner, () => rawPeerA2A.getCoordinationSession(owner, sessionId)),
+        computeCoordinationProposals: (owner, input) => db.withOwner(owner, () => ownerPeerA2A(owner).computeCoordinationProposals(owner, input)),
+        computeProposals: (owner, input) => db.withOwner(owner, () => ownerPeerA2A(owner).computeProposals(owner, input)),
+        confirmCoordinationProposal: (owner, input) => db.withOwner(owner, () => rawPeerA2A.confirmCoordinationProposal(owner, input)),
+        cancelCoordinationSession: (owner, input) => db.withOwner(owner, () => rawPeerA2A.cancelCoordinationSession(owner, input)),
         readGuestCoordinationByToken: (token) => rawPeerA2A.readGuestCoordinationByToken(token),
         submitGuestCoordinationResponse: (token, input) => rawPeerA2A.submitGuestCoordinationResponse(token, input),
         confirmGuestCoordinationProposal: (token, input) => rawPeerA2A.confirmGuestCoordinationProposal(token, input),
@@ -195,6 +219,12 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
           publicTask,
           publicUrl: config.PUBLIC_URL,
           allowLoopbackHttp: db.sandboxEnabled,
+          venueDiscovery: createLiveVenueDiscoveryProvider({
+            connectionFile: config.EIGOS_AMAP_CONNECTION_FILE,
+            connectionOwner: p.owner,
+            betaConnectionFile: config.EIGOS_BETA_AMAP_CONNECTION_FILE,
+            fetcher: amapFetch,
+          }),
         });
         server.registerTool('select_task_places', {
           description: 'Confirm the original task’s current place candidates after the user has reviewed them.',
