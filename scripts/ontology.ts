@@ -10,9 +10,22 @@ import { openInstallation } from '../packages/runtime/open-installation.js';
 import { manageInstallation } from './manage-installation.js';
 import { assertOntologyGovernance } from './ontology-governance.js';
 
+const EIGOS_ADMIN_COMMANDS = [
+  'invite',
+  'account',
+  'enable-pgvector',
+  'provision-public-places',
+  'provision-automations',
+  'provision-scenario-evaluations',
+  'replay-check',
+  'archive-logs',
+  'audit',
+  'permissions',
+] as const;
+
 const args = process.argv.slice(2);
 if (process.env.EIGOS_SOLUTION_MANIFEST === undefined &&
-    ['invite', 'account', 'enable-pgvector', 'provision-public-places', 'replay-check', 'archive-logs', 'audit', 'permissions'].includes(args[0] ?? '')) {
+    (EIGOS_ADMIN_COMMANDS as readonly string[]).includes(args[0] ?? '')) {
   await import('./eigos-administration.js');
 } else if (args[0] === 'rollback') {
   const targetRelease = args[1];

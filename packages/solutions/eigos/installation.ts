@@ -4,20 +4,40 @@ import {
   ensureAccountProviderCredentialsTable,
   registerAccountCredentialsOwnerIsolation,
 } from '../../capabilities/didi/account-credentials.js';
-import { ensurePeerA2ATables } from '../../capabilities/peer-a2a/schema.js';
+import { assertPeerA2AIsolation, ensurePeerA2ATables } from '../../capabilities/peer-a2a/schema.js';
 import { businessDefinition } from './definition.js';
 import { multiLegTripAccountResources } from '../../ontology/multi-leg-trip.js';
 import { Ontology } from '../../ontology/model.js';
 import { configuredCapabilities } from '../../capabilities/index.js';
 import { connectionConfigSchema } from '../../core/config.js';
+import { foundryEnv } from '../../core/env-compat.js';
 import { HarnessAgent } from '../../runtime/harness.js';
 import { loadExtensions } from '../../runtime/extensions.js';
 import { businessGrants, syncAccountGrantsAfterActivation } from '../../runtime/access.js';
 import { accountActionsGroup } from '../../runtime/accounts.js';
 import type { Database } from '../../runtime/database.js';
 import type { Installation } from '../../runtime/installation.js';
+import { openInstallation } from '../../runtime/open-installation.js';
 
 registerAccountCredentialsOwnerIsolation();
+
+/** Fail-closed startup verification for EIGOS solution tables outside Foundry's core RLS inventory. */
+export async function assertEigosStartupIsolation(db: Database): Promise<void> {
+  if (!db.ownerIsolation) return;
+  await assertPeerA2AIsolation(db);
+}
+
+/** Verifies EIGOS-specific PostgreSQL RLS invariants before Gateway, Worker, or Indexer begins serving. */
+export async function verifyEigosStartupIsolation(installation: Installation): Promise<void> {
+  if (installation.model.document.id !== 'Eigos') return;
+  if (foundryEnv('ENFORCE_OWNER_RLS') !== 'true') return;
+  const { db } = openInstallation(installation);
+  try {
+    await assertEigosStartupIsolation(db);
+  } finally {
+    await db.close();
+  }
+}
 
 export async function syncMultiLegTripAccountGrants(db: Database, activated: Ontology): Promise<void> {
   if (activated.document.id !== 'Eigos') return;

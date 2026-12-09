@@ -2,7 +2,7 @@ import { AgentCard } from '@a2a-js/sdk';
 import { businessAgentProfiles, type AgentProfile } from '../../packages/ontology/agent-profiles.js';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
 
-const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
+export const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
   MapsAndWeather: {
     name: 'Maps & Weather',
     summary: 'Query live weather, forecasts, places, geocoding, and driving routes via Amap.',
@@ -18,6 +18,14 @@ const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
   RideQuote: {
     name: 'Ride Estimate',
     summary: 'Resolve route endpoints and return provider fare estimates and ride links.',
+  },
+  AmapRideQuote: {
+    name: 'Amap Ride Estimate',
+    summary: 'Resolve route endpoints and return observed Amap Ride fare ranges without placing an order.',
+  },
+  PartnerRideQuote: {
+    name: 'Partner Ride Estimate',
+    summary: 'Estimate Uber and Grab fares on confirmed coordinates and prepare user-confirmed app handoffs.',
   },
   SchedulePlanning: {
     name: 'Calendar Planning',
@@ -59,9 +67,25 @@ const SKILL_DISPLAY: Record<string, { name: string; summary: string }> = {
     name: 'DiDi Maps',
     summary: 'Reverse geocode locations, search nearby places, and estimate routes via DiDi Maps.',
   },
+  MarketplaceSearch: {
+    name: 'Marketplace Price Comparison',
+    summary: 'Search Taobao and JD product catalogs concurrently to compare reference offers and prepare buyer review links.',
+  },
+  TaobaoInstantDelivery: {
+    name: 'Taobao Instant Delivery',
+    summary: 'Search local instant-delivery stores and menus, manage carts, and preview or track orders with explicit PA approval.',
+  },
+  Hema: {
+    name: 'Hema Fresh Delivery',
+    summary: 'Search Hema Fresh catalogs and stock, select delivery windows, and prepare official-app payment handoffs with PA confirmation.',
+  },
   CoffeePickup: {
     name: 'Coffee Pickup',
     summary: 'Preview and track coffee pickup orders with PA confirmation.',
+  },
+  McDonalds: {
+    name: 'McDonald’s McDelivery',
+    summary: 'Browse McDelivery menus, stores, and coupons, preview order totals, and track approved delivery orders via the authenticated PA.',
   },
   Events: {
     name: 'Events & Meetups',

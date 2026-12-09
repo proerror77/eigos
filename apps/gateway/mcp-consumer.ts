@@ -1,9 +1,10 @@
 import express, { type Request } from 'express';
-import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { McpServer, type CallToolResult, type StandardSchemaWithJSON } from '@modelcontextprotocol/server';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import { InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
 import type { Config } from '../../packages/core/config.js';
+import type { OntologyDocument } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
 import { discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import type { Database, Sql } from '../../packages/runtime/database.js';
@@ -71,7 +72,249 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
 
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });
 const mcpDescription = 'Without arguments it returns a compact index of resource names by kind. Use query to find up to 16 resources by name or description, then names to read exact contracts.';
-const dynamicInputSchema = z.record(z.string(), z.unknown()).default({});
+const requestIdJsonSchema: Record<string, unknown> = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 200,
+  description: 'Stable caller-supplied idempotency key for this Action execution.',
+};
+
+const DESTRUCTIVE_ACTION_EFFECTS = new Set([
+  'external_mutation',
+  'payment',
+  'cancellation',
+  'irreversible_commit',
+  'internal_destructive',
+]);
+
+const OPEN_WORLD_ACTION_EFFECTS = new Set([
+  'external_mutation',
+  'payment',
+  'cancellation',
+  'external_read',
+]);
+
+export interface ConsumerToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+export function classifyConsumerActionAnnotations(
+  action: Pick<OntologyDocument['actionTypes'][number], 'effects' | 'typeClasses' | 'rules'>,
+  backingFunction?: Pick<OntologyDocument['functionTypes'][number], 'source' | 'typeClasses'>,
+): ConsumerToolAnnotations {
+  const effectTags = (action.typeClasses ?? [])
+    .filter(tag => tag.kind === 'effect')
+    .map(tag => tag.name);
+  const hasDeclaredEffects = Boolean(action.effects?.length);
+  const hasDestructiveRule = Boolean(
+    action.rules?.some(rule => rule.op === 'deleteObject' || rule.op === 'applyScenario'),
+  );
+  const destructiveHint = hasDeclaredEffects
+    || hasDestructiveRule
+    || effectTags.some(name => DESTRUCTIVE_ACTION_EFFECTS.has(name));
+  const openWorldHint = hasDeclaredEffects
+    || Boolean(backingFunction?.source)
+    || effectTags.some(name => OPEN_WORLD_ACTION_EFFECTS.has(name));
+  return {
+    readOnlyHint: false,
+    destructiveHint,
+    idempotentHint: true,
+    openWorldHint,
+  };
+}
+
+export function classifyConsumerFunctionAnnotations(
+  fn: Pick<OntologyDocument['functionTypes'][number], 'source' | 'typeClasses'>,
+): ConsumerToolAnnotations {
+  const hasExternalReadTag = Boolean(
+    fn.typeClasses?.some(tag => tag.kind === 'effect' && OPEN_WORLD_ACTION_EFFECTS.has(tag.name)),
+  );
+  return {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: Boolean(fn.source) || hasExternalReadTag,
+  };
+}
+
+function normalizeJsonSchemaNode(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(normalizeJsonSchemaNode);
+  if (!node || typeof node !== 'object') return node;
+
+  const input = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === '$schema') continue;
+    if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+      const normalizedProps: Record<string, unknown> = {};
+      for (const [propKey, propSchema] of Object.entries(value as Record<string, unknown>)) {
+        normalizedProps[propKey] = normalizeJsonSchemaNode(propSchema);
+      }
+      out[key] = normalizedProps;
+    } else if (key === 'patternProperties' || key === '$defs' || key === 'definitions') {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        out[key] = Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, normalizeJsonSchemaNode(v)]),
+        );
+      }
+    } else if (key === 'items' || key === 'additionalProperties' || key === 'anyOf' || key === 'oneOf' || key === 'allOf' || key === 'prefixItems') {
+      out[key] = normalizeJsonSchemaNode(value);
+    } else {
+      out[key] = structuredClone(value);
+    }
+  }
+
+  if (Array.isArray(out.required) && out.properties && typeof out.properties === 'object' && !Array.isArray(out.properties)) {
+    const props = out.properties as Record<string, unknown>;
+    const required = (out.required as unknown[]).filter((name): name is string => {
+      if (typeof name !== 'string') return false;
+      const prop = props[name];
+      return !(prop && typeof prop === 'object' && !Array.isArray(prop) && Object.hasOwn(prop, 'default'));
+    });
+    if (required.length > 0) {
+      out.required = required;
+    } else {
+      delete out.required;
+    }
+  }
+
+  return out;
+}
+
+export function normalizeOntologyInputJsonSchema(
+  rawSchema: Record<string, unknown>,
+  objectParameters?: Record<string, string>,
+  concreteTypesFor?: (targetType: string) => readonly string[] | undefined,
+): Record<string, unknown> {
+  const normalized = (normalizeJsonSchemaNode(rawSchema) ?? { type: 'object', properties: {} }) as Record<string, unknown>;
+  if (!objectParameters || Object.keys(objectParameters).length === 0) {
+    return normalized;
+  }
+
+  const annotateObjectRef = (schema: Record<string, unknown>, targetType: string): Record<string, unknown> => {
+    const concrete = concreteTypesFor?.(targetType);
+    const hint = concrete?.length
+      ? `ObjectRef implementing ${targetType} ({ type, id }; allowed types: ${concrete.join(', ')}).`
+      : `ObjectRef for ${targetType} ({ type: "${targetType}", id }).`;
+    const copy: Record<string, unknown> = { ...schema };
+    if (typeof copy.description !== 'string' || !copy.description.trim()) {
+      copy.description = hint;
+    }
+    if (copy.properties && typeof copy.properties === 'object' && !Array.isArray(copy.properties)) {
+      const props = { ...(copy.properties as Record<string, unknown>) };
+      if (props.type && typeof props.type === 'object' && !Array.isArray(props.type)) {
+        const typeProp = { ...(props.type as Record<string, unknown>) };
+        if (typeof typeProp.description !== 'string') {
+          typeProp.description = concrete?.length
+            ? `Concrete ObjectType implementing ${targetType}: ${concrete.join(', ')}.`
+            : `ObjectType API name ("${targetType}").`;
+        }
+        props.type = typeProp;
+      }
+      copy.properties = props;
+    }
+    return copy;
+  };
+
+  if (normalized.type === 'object' || (normalized.properties && typeof normalized.properties === 'object')) {
+    const props = normalized.properties && typeof normalized.properties === 'object' && !Array.isArray(normalized.properties)
+      ? { ...(normalized.properties as Record<string, unknown>) }
+      : {};
+    for (const [paramName, targetType] of Object.entries(objectParameters)) {
+      const existing = props[paramName];
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        props[paramName] = annotateObjectRef(existing as Record<string, unknown>, targetType);
+      } else {
+        props[paramName] = annotateObjectRef({
+          type: 'object',
+          properties: {
+            type: { type: 'string', minLength: 1 },
+            id: { type: 'string', minLength: 1 },
+          },
+          required: ['type', 'id'],
+          additionalProperties: false,
+        }, targetType);
+      }
+    }
+    normalized.properties = props;
+  }
+  return normalized;
+}
+
+function buildOntologyInputValidator(rawParameters: Record<string, unknown>): z.ZodType<Record<string, unknown>> {
+  try {
+    return z.fromJSONSchema(rawParameters as Parameters<typeof z.fromJSONSchema>[0]) as z.ZodType<Record<string, unknown>>;
+  } catch {
+    return z.record(z.string(), z.unknown());
+  }
+}
+
+export function buildConsumerActionInputSchema(
+  rawParameters: Record<string, unknown>,
+  objectParameters?: Record<string, string>,
+  concreteTypesFor?: (targetType: string) => readonly string[] | undefined,
+): StandardSchemaWithJSON<{ requestId: string; input: Record<string, unknown> }, { requestId: string; input: Record<string, unknown> }> {
+  const inputValidator = buildOntologyInputValidator(rawParameters);
+  const acceptsEmpty = inputValidator.safeParse({}).success;
+  const normalizedInput = normalizeOntologyInputJsonSchema(rawParameters, objectParameters, concreteTypesFor);
+  const outerZod = z.strictObject({
+    requestId: submitSchema.shape.requestId,
+    input: acceptsEmpty ? inputValidator.default({}) : inputValidator,
+  });
+  const outerJsonSchema: Record<string, unknown> = {
+    type: 'object',
+    properties: {
+      requestId: requestIdJsonSchema,
+      input: normalizedInput,
+    },
+    required: acceptsEmpty ? ['requestId'] : ['requestId', 'input'],
+    additionalProperties: false,
+  };
+  return {
+    '~standard': {
+      version: 1,
+      vendor: 'eigos-ontology-json-schema',
+      jsonSchema: {
+        input: () => outerJsonSchema,
+        output: () => outerJsonSchema,
+      },
+      validate: value => outerZod['~standard'].validate(value),
+    },
+  };
+}
+
+export function buildConsumerFunctionInputSchema(
+  rawParameters: Record<string, unknown>,
+): StandardSchemaWithJSON<{ input: Record<string, unknown> }, { input: Record<string, unknown> }> {
+  const inputValidator = buildOntologyInputValidator(rawParameters);
+  const acceptsEmpty = inputValidator.safeParse({}).success;
+  const normalizedInput = normalizeOntologyInputJsonSchema(rawParameters);
+  const outerZod = z.strictObject({
+    input: acceptsEmpty ? inputValidator.default({}) : inputValidator,
+  });
+  const outerJsonSchema: Record<string, unknown> = {
+    type: 'object',
+    properties: {
+      input: normalizedInput,
+    },
+    ...(acceptsEmpty ? {} : { required: ['input'] }),
+    additionalProperties: false,
+  };
+  return {
+    '~standard': {
+      version: 1,
+      vendor: 'eigos-ontology-json-schema',
+      jsonSchema: {
+        input: () => outerJsonSchema,
+        output: () => outerJsonSchema,
+      },
+      validate: value => outerZod['~standard'].validate(value),
+    },
+  };
+}
 
 function profileInstructionsFor(
   agentProfiles: readonly { instructions?: readonly { action?: string; function?: string; text: string }[] }[] | undefined,
@@ -90,8 +333,26 @@ function profileInstructionsFor(
   return notes.join(' ');
 }
 
+function extractParameterNames(schema: Record<string, unknown>): string[] {
+  const names: string[] = [];
+  if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+    names.push(...Object.keys(schema.properties as Record<string, unknown>));
+  }
+  for (const branchKey of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = schema[branchKey];
+    if (Array.isArray(branches)) {
+      for (const branch of branches) {
+        if (branch && typeof branch === 'object' && !Array.isArray(branch)) {
+          names.push(...extractParameterNames(branch as Record<string, unknown>));
+        }
+      }
+    }
+  }
+  return names;
+}
+
 function summarizeParameters(parameters: Record<string, unknown>, objectParameters?: Record<string, string>): string {
-  const keys = [...Object.keys(parameters), ...Object.keys(objectParameters ?? {})];
+  const keys = [...extractParameterNames(parameters), ...Object.keys(objectParameters ?? {})];
   if (keys.length === 0) return '';
   const unique = [...new Set(keys)];
   return ` Parameters: ${unique.join(', ')}.`;
@@ -348,26 +609,23 @@ async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise
   const { server, db, tasks, metadata, capabilities, p, response, authorize, publicTask } = ctx;
   const [access, model] = await Promise.all([Access.load(db, p), metadata.active('Eigos')]);
   const document = access.describe(model, true);
+  const fnByName = new Map(document.functionTypes.map(fn => [fn.apiName, fn]));
+  const concreteTypesFor = (targetType: string): readonly string[] | undefined =>
+    model.interfaces.has(targetType) ? model.concreteTypes(targetType) : undefined;
 
   for (const action of document.actionTypes) {
     const toolName = `action_${action.apiName}`;
     const guidance = profileInstructionsFor(document.agentProfiles, 'action', action.apiName);
     const paramHint = summarizeParameters(action.parameters, action.objectParameters);
     const description = [action.description, guidance].filter(Boolean).join(' ') + paramHint;
-    const hasExternalEffect = Boolean(action.effects?.length);
+    const backingFunction = action.function
+      ? (fnByName.get(action.function) ?? model.functions.get(action.function))
+      : undefined;
 
     server.registerTool(toolName, {
       description,
-      inputSchema: z.strictObject({
-        requestId: submitSchema.shape.requestId,
-        input: dynamicInputSchema,
-      }),
-      annotations: {
-        readOnlyHint: false,
-        idempotentHint: true,
-        destructiveHint: hasExternalEffect,
-        openWorldHint: hasExternalEffect,
-      },
+      inputSchema: buildConsumerActionInputSchema(action.parameters, action.objectParameters, concreteTypesFor),
+      annotations: classifyConsumerActionAnnotations(action, backingFunction),
     }, ({ requestId, input }) => response(async () => publicTask(
       await tasks.submit(
         p,
@@ -386,14 +644,8 @@ async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise
 
     server.registerTool(toolName, {
       description,
-      inputSchema: z.strictObject({
-        input: dynamicInputSchema,
-      }),
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        openWorldHint: Boolean(fn.source),
-      },
+      inputSchema: buildConsumerFunctionInputSchema(fn.parameters),
+      annotations: classifyConsumerFunctionAnnotations(fn),
     }, ({ input }) => response(async () => {
       requireScope(p, 'tasks:read');
       await db.transaction(client => authorize(client));

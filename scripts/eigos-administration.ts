@@ -102,7 +102,8 @@ const signupMode = () => z.enum(['open', 'invite', 'closed']).default('invite').
         await loadExtensions(process.env.EIGOS_EXTENSION_MODULE));
       console.log(JSON.stringify(await provisionPublicPlaceCatalogue(db, metadata, bindings, access, project)));
     } else if (command === 'provision-scenario-evaluations') {
-      const namespace = process.argv[3] ?? 'eigos-default';
+      const positional = process.argv[3];
+      const namespace = positional && !positional.startsWith('--') ? positional : 'eigos-default';
       const runNow = process.argv.includes('--run-now');
       const operator = { owner: publisher.owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
       const access = await Access.load(db, operator);

@@ -1,3 +1,6 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 
@@ -5,6 +8,168 @@ export interface GovernanceViolation {
   rule: string;
   resource: string;
   message: string;
+}
+
+export type ShadowSqlCategory =
+  | 'auth_iam'
+  | 'encrypted_secrets'
+  | 'ops_runtime'
+  | 'grandfathered_pending_p1_ontology';
+
+export interface ShadowSqlAllowlistEntry {
+  category: ShadowSqlCategory;
+  file: string;
+  reason: string;
+}
+
+/**
+ * Explicit allowlist of app-level PostgreSQL tables declared outside Foundry-materialized
+ * `packages/runtime/`. New business domain entities MUST be modeled in the Ontology
+ * (`packages/ontology/` + `packages/solutions/eigos/definition.ts`) rather than adding
+ * shadow SQL tables.
+ */
+export const APP_SQL_TABLE_ALLOWLIST: Readonly<Record<string, ShadowSqlAllowlistEntry>> = {
+  account_provider_credentials: {
+    category: 'encrypted_secrets',
+    file: 'packages/capabilities/didi/account-credentials.ts',
+    reason: 'AES-256-GCM sealed per-owner DiDi MCP credentials under strict private RLS',
+  },
+  peer_profiles: {
+    category: 'grandfathered_pending_p1_ontology',
+    file: 'packages/capabilities/peer-a2a/schema.ts',
+    reason: 'Peer A2A discovery profile under participant-scoped FORCE RLS (pending P1 Ontology migration)',
+  },
+  peer_connections: {
+    category: 'grandfathered_pending_p1_ontology',
+    file: 'packages/capabilities/peer-a2a/schema.ts',
+    reason: 'Peer A2A consent graph & invite digests under FORCE RLS (pending P1 Ontology migration)',
+  },
+  coordination_sessions: {
+    category: 'grandfathered_pending_p1_ontology',
+    file: 'packages/capabilities/peer-a2a/schema.ts',
+    reason: 'Peer A2A dinner coordination sessions under FORCE RLS (pending P1 Ontology migration)',
+  },
+  coordination_participants: {
+    category: 'grandfathered_pending_p1_ontology',
+    file: 'packages/capabilities/peer-a2a/schema.ts',
+    reason: 'Peer A2A participant & guest responses under FORCE RLS (pending P1 Ontology migration)',
+  },
+  vm_installation: {
+    category: 'ops_runtime',
+    file: 'apps/eigos-vm.ts',
+    reason: 'Single-database VM installation receipt and crash-recovery journal',
+  },
+};
+
+export const ALLOWED_ACTION_EFFECT_CLASSES = new Set<string>([
+  'payment',
+  'cancellation',
+  'external_mutation',
+  'external_read',
+  'irreversible_commit',
+  'internal_destructive',
+  'internal_state',
+]);
+
+export interface DiscoveredSqlTable {
+  file: string;
+  table: string;
+  line: number;
+}
+
+const DEFAULT_REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+const SQL_SCAN_EXTENSIONS = new Set(['.ts', '.mts', '.js', '.mjs', '.sql']);
+const CREATE_TABLE_PATTERN =
+  /\bCREATE\s+(?:(?:UNLOGGED|TEMP(?:ORARY)?)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:\$\{[^}]+\}|"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?("?[A-Za-z_][A-Za-z0-9_]*"?)/gi;
+
+function loadFoundryInventorySet(rootDir: string): Set<string> {
+  const inventoryPath = join(rootDir, '.foundry-inventory.json');
+  if (!existsSync(inventoryPath)) return new Set();
+  try {
+    const parsed = JSON.parse(readFileSync(inventoryPath, 'utf8')) as Record<string, unknown>;
+    return new Set(Object.keys(parsed).map(key => key.replaceAll('\\', '/')));
+  } catch {
+    return new Set();
+  }
+}
+
+function collectScannableFiles(dir: string, rootDir: string, foundryFiles: ReadonlySet<string>, out: string[]): void {
+  if (!existsSync(dir)) return;
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    const rel = relative(rootDir, full).split(sep).join('/');
+    if (entry.isDirectory()) {
+      if (rel === 'packages/runtime' || rel.startsWith('packages/runtime/')) continue;
+      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'target') continue;
+      collectScannableFiles(full, rootDir, foundryFiles, out);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (foundryFiles.has(rel)) continue;
+    const dot = entry.name.lastIndexOf('.');
+    const ext = dot >= 0 ? entry.name.slice(dot) : '';
+    if (!SQL_SCAN_EXTENSIONS.has(ext)) continue;
+    out.push(full);
+  }
+}
+
+/**
+ * Scans `packages/` (outside Foundry-materialized `packages/runtime/`) and `apps/`
+ * (outside Foundry-materialized files) for `CREATE TABLE` DDL statements.
+ */
+export function scanShadowSqlTables(rootDir: string = DEFAULT_REPO_ROOT): DiscoveredSqlTable[] {
+  const foundryFiles = loadFoundryInventorySet(rootDir);
+  const files: string[] = [];
+  for (const top of ['packages', 'apps']) {
+    collectScannableFiles(join(rootDir, top), rootDir, foundryFiles, files);
+  }
+  const discovered: DiscoveredSqlTable[] = [];
+  for (const file of files) {
+    const rel = relative(rootDir, file).split(sep).join('/');
+    const content = readFileSync(file, 'utf8');
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('--')) continue;
+      CREATE_TABLE_PATTERN.lastIndex = 0;
+      for (const match of line.matchAll(CREATE_TABLE_PATTERN)) {
+        const rawTable = match[1];
+        if (!rawTable) continue;
+        const table = rawTable.replace(/^"|"$/g, '').toLowerCase();
+        discovered.push({ file: rel, table, line: i + 1 });
+      }
+    }
+  }
+  return discovered;
+}
+
+export function checkShadowSqlTables(
+  rootDir: string = DEFAULT_REPO_ROOT,
+  allowlist: Readonly<Record<string, ShadowSqlAllowlistEntry>> = APP_SQL_TABLE_ALLOWLIST,
+): GovernanceViolation[] {
+  const violations: GovernanceViolation[] = [];
+  const discovered = scanShadowSqlTables(rootDir);
+  for (const item of discovered) {
+    const entry = allowlist[item.table];
+    if (!entry) {
+      violations.push({
+        rule: 'no-shadow-sql-tables',
+        resource: `${item.file}:${item.line}`,
+        message: `Unauthorized shadow SQL table '${item.table}' in ${item.file}:${item.line}. Model business domain entities in the Ontology instead, or add an explicit categorized entry to APP_SQL_TABLE_ALLOWLIST.`,
+      });
+      continue;
+    }
+    if (entry.file !== item.file) {
+      violations.push({
+        rule: 'shadow-sql-table-location',
+        resource: `${item.file}:${item.line}`,
+        message: `Allowlisted table '${item.table}' (${entry.category}) was declared in ${item.file}:${item.line} instead of ${entry.file}.`,
+      });
+    }
+  }
+  return violations;
 }
 
 const PROVIDER_BRAND_PREFIXES = [
@@ -367,6 +532,50 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
       message: `Ontology must publish at least 2 quantitative Scenario evaluation metric Functions (found ${scenarioMetricFns.length})`,
     });
   }
+
+  // 10. Every ActionType must declare an explicit `effect:*` TypeClass for accurate MCP safety hints.
+  for (const action of document.actionTypes) {
+    const effectTags = (action.typeClasses ?? []).filter(tag => tag.kind === 'effect');
+    if (effectTags.length === 0) {
+      violations.push({
+        rule: 'action-effect-type-class-required',
+        resource: `ActionType:${action.apiName}`,
+        message: `ActionType ${action.apiName} must declare an explicit effect:* TypeClass`,
+      });
+    } else {
+      for (const tag of effectTags) {
+        if (!ALLOWED_ACTION_EFFECT_CLASSES.has(tag.name)) {
+          violations.push({
+            rule: 'action-effect-type-class-valid',
+            resource: `ActionType:${action.apiName}`,
+            message: `ActionType ${action.apiName} has unrecognized effect TypeClass '${tag.name}'`,
+          });
+        }
+      }
+    }
+  }
+
+  // 11. Zero exact trigger term collisions across published AgentProfiles.
+  const seenTerms = new Map<string, string>();
+  for (const profile of document.agentProfiles ?? []) {
+    for (const rawTerm of profile.terms) {
+      const normalized = rawTerm.trim().toLowerCase();
+      if (!normalized) continue;
+      const existing = seenTerms.get(normalized);
+      if (existing && existing !== profile.apiName) {
+        violations.push({
+          rule: 'agent-profile-trigger-collision',
+          resource: `${existing}<->${profile.apiName}`,
+          message: `Overlapping AgentProfile trigger term '${rawTerm}' between ${existing} and ${profile.apiName}`,
+        });
+      } else {
+        seenTerms.set(normalized, profile.apiName);
+      }
+    }
+  }
+
+  // 12. Shadow-SQL drift guard outside Foundry-materialized `packages/runtime/`.
+  violations.push(...checkShadowSqlTables());
 
   return violations;
 }
