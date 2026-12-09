@@ -172,7 +172,7 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
       app.post('/tasks/:id/place-amendment', async (req, res) =>
         res.json(publicTask(await amendPlace(tasks, metadata, principal(req), String(req.params.id), req.body))));
       mountWorkbenchLiveStream(app, db, metadata, tasks, capabilities, principal, publicTask);
-      mountBuilderMcp(app, config, db, metadata, capabilities, principal);
+      mountBuilderMcp(app, config, db, metadata, capabilities, principal, options);
     },
     registerTools({ server, tasks, metadata, p, member, quoteOnly, response, publicTask, authorize, completeQuote }) {
       const readRideCardFunction = async (fnName: 'readRideEstimates' | 'readDidiRideWatch', input: Record<string, unknown>) => {
