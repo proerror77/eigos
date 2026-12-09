@@ -34,6 +34,8 @@ async function originalOrder(f: Fixture, evidence: 'synthetic' | 'provider_mock'
     id: order.id, name: 'Test order', orderId: 'provider-test-order', status: 'created', state: 'created',
     independentRead: false, evidence, observedAt: at(), contentDigest: 'a'.repeat(64),
     bindingId: f.provider.source.bindingId,
+    commitmentState: 'confirmed', termsDigest: 'a'.repeat(64), receipts: [],
+    originName: 'Fixture origin', destinationName: 'Fixture destination', city: 'Shanghai',
   });
   await graph.link({ type: 'TripOrder', from: trip, to: order });
   return { graph, order };

@@ -827,10 +827,160 @@ export async function provisionEigosAutomations(
     }),
   );
 
+  // 8–10. FliggyFlightBookingIssuanceStateLog SLA dwell alerts (unpaid / payment_unverified / awaiting_issuance).
+  rules.push(
+    await upsertRule({
+      name: '飞猪机票未支付超时预警',
+      process: { type: 'FliggyFlightBookingIssuanceStateLog', to: 'unpaid', dwellSeconds: 900 },
+      notify: {
+        message: '飞猪机票订单未支付已超过 15 分钟，存在锁座失效或舱位变动风险，请尽快确认或关闭。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '飞猪机票支付待核验超时预警',
+      process: { type: 'FliggyFlightBookingIssuanceStateLog', to: 'payment_unverified', dwellSeconds: 300 },
+      notify: {
+        message: '飞猪机票支付核验已持续超过 5 分钟，请发起独立订单回读确认实付结果。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '飞猪机票待出票超时预警',
+      process: { type: 'FliggyFlightBookingIssuanceStateLog', to: 'awaiting_issuance', dwellSeconds: 1800 },
+      notify: {
+        message: '飞猪机票待出票已超过 30 分钟，请核验出票进度与关联航班衔接窗口。',
+      },
+    }),
+  );
+
+  // 11–12. FlightWatchStateLog canceled trigger & telemetry unavailable dwell alert.
+  rules.push(
+    await upsertRule({
+      name: '航班监控取消状态通知',
+      process: { type: 'FlightWatchStateLog', to: 'canceled' },
+      notify: {
+        message: '航班监测已进入取消态，请确认是否因航班取消或改签需要同步调整后续接驳行程。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '航班监控状态源不可用超时预警',
+      process: { type: 'FlightWatchStateLog', to: 'unavailable', dwellSeconds: 1800 },
+      notify: {
+        message: '航班监控状态源连续 30 分钟不可用，可能影响航班延误或取消感知，请人工复核航班动态。',
+      },
+    }),
+  );
+
+  // 13–14. DidiRideWatchStateLog SLA dwell alerts (matching / driver_arrived).
+  rules.push(
+    await upsertRule({
+      name: '滴滴叫车匹配司机超时预警',
+      process: { type: 'DidiRideWatchStateLog', to: 'matching', dwellSeconds: 300 },
+      notify: {
+        message: '滴滴打车匹配司机已超过 5 分钟，建议核验周边运力或考虑备选出行方案。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '滴滴司机到达候客超时预警',
+      process: { type: 'DidiRideWatchStateLog', to: 'driver_arrived', dwellSeconds: 300 },
+      notify: {
+        message: '滴滴司机已到达上车点等待超过 5 分钟，请尽快前往上车点以免产生等候费或取消。',
+      },
+    }),
+  );
+
+  // 15–16. EventRegistrationStateLog SLA dwell alerts (pending_approval / waitlisted).
+  rules.push(
+    await upsertRule({
+      name: '活动报名主办方审批超时预警',
+      process: { type: 'EventRegistrationStateLog', to: 'pending_approval', dwellSeconds: 3600 },
+      notify: {
+        message: '活动报名等待主办方审核已超过 1 小时，建议刷新报名状态确认是否获批。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '活动报名候补排队超时预警',
+      process: { type: 'EventRegistrationStateLog', to: 'waitlisted', dwellSeconds: 1800 },
+      notify: {
+        message: '活动报名处于候补状态已超过 30 分钟，请关注席位释放或安排备选行程。',
+      },
+    }),
+  );
+
+  // 17. LuckinPickupOrderStateLog SLA dwell alert (awaiting_payment > 15m).
+  rules.push(
+    await upsertRule({
+      name: '瑞幸自提订单待支付超时预警',
+      process: { type: 'LuckinPickupOrderStateLog', to: 'awaiting_payment', dwellSeconds: 900 },
+      notify: {
+        message: '瑞幸自提订单待支付已超过 15 分钟，请注意在自动取消前完成支付或确认状态。',
+      },
+    }),
+  );
+
+  // 18. McDonaldsDeliveryOrderStateLog SLA dwell alert (awaiting_payment > 15m).
+  rules.push(
+    await upsertRule({
+      name: '麦当劳外卖订单待支付超时预警',
+      process: { type: 'McDonaldsDeliveryOrderStateLog', to: 'awaiting_payment', dwellSeconds: 900 },
+      notify: {
+        message: '麦当劳外送订单待支付已超过 15 分钟，请尽快确认支付状态以免订单关闭。',
+      },
+    }),
+  );
+
+  // 19–20. MerchantAgentBookingStateLog SLA dwell alerts (held / unknown).
+  rules.push(
+    await upsertRule({
+      name: '商户 Agent 留座锁定超时预警',
+      process: { type: 'MerchantAgentBookingStateLog', to: 'held', dwellSeconds: 600 },
+      notify: {
+        message: '商户 Agent 留座锁定已超过 10 分钟仍未最终确认，请尽快确认条款或释放留座。',
+      },
+    }),
+  );
+  rules.push(
+    await upsertRule({
+      name: '商户 Agent 预订未知状态超时预警',
+      process: { type: 'MerchantAgentBookingStateLog', to: 'unknown', dwellSeconds: 180 },
+      notify: {
+        message: '商户 Agent 预订停留在未知状态已超过 3 分钟，请发起独立对账确认结果。',
+      },
+    }),
+  );
+
   if (input.includeSandbox && db.sandboxEnabled) {
     for (const sandboxRule of syntheticPartnerRideRules) {
       rules.push(await upsertRule(sandboxRule as Record<string, unknown> & { name: string }));
     }
+    // Sandbox StripeLinkPaymentRequestStatusLog SLA dwell alerts (awaiting_payment / processing).
+    rules.push(
+      await upsertRule({
+        name: 'Stripe Link 付款请求待支付超时预警',
+        process: { type: 'StripeLinkPaymentRequestStatusLog', to: 'awaiting_payment', dwellSeconds: 900 },
+        notify: {
+          message: 'Stripe Link 付款请求等待支付已超过 15 分钟，请核验用户支付状态或重新生成结账链接。',
+        },
+      }),
+    );
+    rules.push(
+      await upsertRule({
+        name: 'Stripe Link 付款处理中超时预警',
+        process: { type: 'StripeLinkPaymentRequestStatusLog', to: 'processing', dwellSeconds: 300 },
+        notify: {
+          message: 'Stripe Link 付款处于处理中已超过 5 分钟，请执行独立支付状态回读核验清算结果。',
+        },
+      }),
+    );
   }
 
   return {

@@ -214,6 +214,8 @@ test('EIGOS v56 Phase 2 (P4A): RefreshFlightWatch and CheckDidiRideWatch atomica
       id: order.id, name: 'Phase2 DiDi Order', orderId: 'p2-order-001', status: 'created', state: 'created',
       independentRead: false, evidence: 'synthetic', observedAt: at(), contentDigest: 'a'.repeat(64),
       bindingId: f.provider.source.bindingId,
+      commitmentState: 'confirmed', termsDigest: 'a'.repeat(64), receipts: [],
+      originName: 'Shanghai Hongqiao', destinationName: 'Shanghai Bund', city: 'Shanghai',
     });
     await graph.link({ type: 'TripOrder', from: trip, to: order });
 

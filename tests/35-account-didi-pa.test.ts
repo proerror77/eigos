@@ -363,7 +363,9 @@ test('the read-only pilot follows a privately routed original order across two t
       sourceAuthority: authority, locationClassification: privateLocation });
     await setup.create(order, { id: order.id, name: 'Synthetic original order', orderId: sourceOrderId,
       status: 'created', state: 'reported', independentRead: true, evidence: 'synthetic', observedAt: new Date().toISOString(),
-      contentDigest: digest(sourceOrderId), bindingId, sourceAuthority: authority });
+      contentDigest: digest(sourceOrderId), bindingId, sourceAuthority: authority,
+      commitmentState: 'confirmed', termsDigest: digest(sourceOrderId), receipts: [],
+      originName: '合成起点', destinationName: '合成终点', city: '上海市' });
     await setup.link({ type: 'ImmediateDidiOrder', from: ride, to: order });
     await setGrants(f.db, owner, []);
 

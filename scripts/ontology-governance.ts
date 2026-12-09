@@ -6,6 +6,8 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import {
   ACTION_EFFECT_BY_NAME,
   CONTRACT_PINNED_SCHEDULED_ACTIONS,
+  EIGOS_PRIVACY_COMPARTMENTS,
+  SENSITIVE_OBJECT_TYPES_REQUIRING_COMPARTMENTS,
 } from '../packages/solutions/eigos/definition.js';
 
 export interface GovernanceViolation {
@@ -226,6 +228,8 @@ const REQUIRED_INTERFACE_IMPLEMENTATIONS: ReadonlyArray<{ objectType: string; in
   { objectType: 'McDonaldsDeliveryOrder', interfaceType: 'FoodServiceOrder' },
   { objectType: 'FliggyHotelBooking', interfaceType: 'TravelBooking' },
   { objectType: 'FliggyFlightBooking', interfaceType: 'TravelBooking' },
+  { objectType: 'FliggyHotelBooking', interfaceType: 'NetHotelStay' },
+  { objectType: 'DidiRideOrder', interfaceType: 'NetRideCommitment' },
 ];
 
 function collectSchemaEnumValues(schema: unknown, path: string, out: Array<{ path: string; value: string }>) {
@@ -585,6 +589,61 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
 
   // 12. Shadow-SQL drift guard outside Foundry-materialized `packages/runtime/`.
   violations.push(...checkShadowSqlTables());
+
+  // 13. Zero orphan (0-implementer) Interfaces across the published Ontology (including imported EigosNetwork v2).
+  for (const [ifaceName] of model.interfaces) {
+    if (model.concreteTypes(ifaceName).length === 0) {
+      violations.push({
+        rule: 'no-orphan-interfaces',
+        resource: `InterfaceType:${ifaceName}`,
+        message: `Interface ${ifaceName} has 0 concrete implementing ObjectTypes`,
+      });
+    }
+  }
+
+  // 14. Palantir privacy data compartments: all 4 canonical privacy domains active and every sensitive ObjectType covered.
+  const allowedCompartments = new Set<string>(Object.values(EIGOS_PRIVACY_COMPARTMENTS));
+  const usedCompartments = new Set<string>();
+  const objectCompartments = new Map<string, Set<string>>();
+  for (const object of document.objectTypes) {
+    for (const [propName, property] of Object.entries(object.properties)) {
+      const compartments = property.classification?.compartments ?? [];
+      for (const tag of compartments) {
+        if (!allowedCompartments.has(tag)) {
+          violations.push({
+            rule: 'privacy-compartment-recognized',
+            resource: `${object.apiName}.${propName}`,
+            message: `Unrecognized privacy compartment '${tag}' on ${object.apiName}.${propName}`,
+          });
+        }
+        usedCompartments.add(tag);
+        let bucket = objectCompartments.get(object.apiName);
+        if (!bucket) {
+          bucket = new Set();
+          objectCompartments.set(object.apiName, bucket);
+        }
+        bucket.add(tag);
+      }
+    }
+  }
+  for (const requiredDomain of allowedCompartments) {
+    if (!usedCompartments.has(requiredDomain)) {
+      violations.push({
+        rule: 'privacy-compartment-domain-active',
+        resource: `${document.id}:${requiredDomain}`,
+        message: `Canonical privacy compartment '${requiredDomain}' has no classified properties in ${document.id}`,
+      });
+    }
+  }
+  for (const sensitiveType of SENSITIVE_OBJECT_TYPES_REQUIRING_COMPARTMENTS) {
+    if (!objectCompartments.get(sensitiveType)?.size) {
+      violations.push({
+        rule: 'sensitive-object-compartment-required',
+        resource: `ObjectType:${sensitiveType}`,
+        message: `Sensitive ObjectType ${sensitiveType} must classify at least one property with a privacy compartment`,
+      });
+    }
+  }
 
   return violations;
 }

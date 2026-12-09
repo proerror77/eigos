@@ -12,6 +12,14 @@ import {
   sha256Digest,
   shortText,
 } from './primitives.js';
+import {
+  commitmentApproval,
+  commitmentContact,
+  commitmentState,
+  observedReceipt,
+  rideCommitmentTerms,
+  termsDigest,
+} from './network-contract.js';
 import { objectRefSchema as ref, type OntologyDocument } from './schema.js';
 
 export const driveInput = z.strictObject({ origin: ref, destination: ref });
@@ -31,6 +39,17 @@ export const didiOrderEvidence = evidenceOf(['live', 'provider_mock', 'synthetic
 export const cancelRideInput = didiOrderRef.extend({
   confirmCancellation: z.literal(true),
   reason: z.string().trim().min(1).max(500).optional(),
+});
+export const confirmDidiRideCommitmentAction = 'ConfirmDidiRideCommitment';
+export const confirmDidiRideCommitmentFunction = 'confirmDidiRideCommitment';
+export const cancelDidiRideCommitmentAction = 'CancelDidiRideCommitment';
+export const cancelDidiRideCommitmentFunction = 'cancelDidiRideCommitment';
+export const confirmDidiRideCommitmentInput = didiOrderRef.extend({
+  approval: commitmentApproval,
+  contact: commitmentContact,
+});
+export const cancelDidiRideCommitmentInput = didiOrderRef.extend({
+  reason: z.string().trim().min(1).max(200),
 });
 export const rideCancellationReceipt = z.strictObject({
   confirmedAt: time,
@@ -200,6 +219,17 @@ export const travelDefinition: OntologyDocument = {
         bindingId: z.string(),
         sourceAuthority: sha256Digest.optional(),
         cancellationReceipt: rideCancellationReceipt.optional(),
+        commitmentState: commitmentState.optional(),
+        termsDigest: termsDigest.optional(),
+        expiresAt: time.optional(),
+        receipts: z.array(observedReceipt).max(20).optional(),
+        originName: rideCommitmentTerms.shape.originName.optional(),
+        destinationName: rideCommitmentTerms.shape.destinationName.optional(),
+        city: rideCommitmentTerms.shape.city.optional(),
+        pickupAt: rideCommitmentTerms.shape.pickupAt,
+        vehicleClass: rideCommitmentTerms.shape.vehicleClass,
+        estimatedAmountMinor: rideCommitmentTerms.shape.estimatedAmountMinor,
+        currency: rideCommitmentTerms.shape.currency,
       },
       'The exact original ride order and latest independent status report. Creation does not mean arrival or completion.',
     ),
@@ -359,6 +389,36 @@ didiRideOrder.interfaces.CancelableRideOrder = {
     refresh: { action: refreshDidiRideOrderStatusAction, parameters: { order: 'order' } },
   },
 };
+didiRideOrder.interfaces.NetRideCommitment = {
+  properties: {
+    state: 'commitmentState',
+    termsDigest: 'termsDigest',
+    expiresAt: 'expiresAt',
+    receipts: 'receipts',
+    originName: 'originName',
+    destinationName: 'destinationName',
+    city: 'city',
+    pickupAt: 'pickupAt',
+    vehicleClass: 'vehicleClass',
+    estimatedAmountMinor: 'estimatedAmountMinor',
+    currency: 'currency',
+  },
+  links: {},
+  actions: {
+    confirm: {
+      action: confirmDidiRideCommitmentAction,
+      parameters: { commitment: 'order', approval: 'approval', contact: 'contact' },
+    },
+    cancel: {
+      action: cancelDidiRideCommitmentAction,
+      parameters: { commitment: 'order', reason: 'reason' },
+    },
+    reconcile: {
+      action: refreshDidiRideOrderStatusAction,
+      parameters: { commitment: 'order' },
+    },
+  },
+};
 
 const originalDidiOrderDependencies = {
   objectTypes: ['DidiRideOrder', 'EventTrip'], linkTypes: ['TripOrder'], interfaceTypes: ['RideOrder'],
@@ -381,6 +441,24 @@ const refreshDidiRideOrderStatus = {
   source: 'Didi',
   dependencies: originalDidiOrderDependencies,
 };
+const confirmDidiRideCommitment = {
+  apiName: confirmDidiRideCommitmentFunction,
+  description: 'Confirm an approved EigosNetwork RideCommitment against the original linked DiDi order via independent readback and record an observed receipt.',
+  parameters: json(confirmDidiRideCommitmentInput),
+  returns: json(ref),
+  edits: true,
+  source: 'Didi',
+  dependencies: originalDidiOrderDependencies,
+};
+const cancelDidiRideCommitment = {
+  apiName: cancelDidiRideCommitmentFunction,
+  description: 'Cancel an original linked DiDi order through the EigosNetwork RideCommitment contract and record an observed cancellation receipt.',
+  parameters: json(cancelDidiRideCommitmentInput),
+  returns: json(ref),
+  edits: true,
+  source: 'Didi',
+  dependencies: originalDidiOrderDependencies,
+};
 export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'functionTypes' | 'actionTypes'> = {
   interfaceTypes: [{
     apiName: 'CancelableRideOrder',
@@ -396,6 +474,8 @@ export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'fu
   functionTypes: [
     cancelDidiRideOrder,
     refreshDidiRideOrderStatus,
+    confirmDidiRideCommitment,
+    cancelDidiRideCommitment,
     {
       apiName: 'readDidiRideOrder',
       description: 'Read the linked original order and the verified or unresolved cancellation outcome.',
@@ -419,5 +499,19 @@ export const didiOrderDefinitions: Pick<OntologyDocument, 'interfaceTypes' | 'fu
     submissionCriteria: [],
     typeClasses: [{ kind: 'observation', name: 'readback' }],
     function: refreshDidiRideOrderStatus.apiName,
+  }, {
+    apiName: confirmDidiRideCommitmentAction,
+    description: confirmDidiRideCommitment.description,
+    parameters: confirmDidiRideCommitment.parameters,
+    objectParameters: { order: 'DidiRideOrder' },
+    submissionCriteria: [],
+    function: confirmDidiRideCommitment.apiName,
+  }, {
+    apiName: cancelDidiRideCommitmentAction,
+    description: cancelDidiRideCommitment.description,
+    parameters: cancelDidiRideCommitment.parameters,
+    objectParameters: { order: 'DidiRideOrder' },
+    submissionCriteria: [],
+    function: cancelDidiRideCommitment.apiName,
   }],
 };

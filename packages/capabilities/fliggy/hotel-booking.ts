@@ -3,8 +3,10 @@ import { Conflict, NotFound, SourceReadFailure, digest } from '../../core/identi
 import { readPrivateSourceFile } from '../../core/private-source.js';
 import {
   fliggyHotelBooking, fliggyHotelBookingApproval, fliggyHotelBookingInput, fliggyHotelBookingRef,
-  fliggyHotelBookingType, fliggyHotelPublic, hotelRate, hotelRateInput, hotelSelection,
+  fliggyHotelBookingType, fliggyHotelPublic, fliggyHotelStayCancelInput, fliggyHotelStayConfirmInput,
+  hotelRate, hotelRateInput, hotelSelection,
 } from '../../ontology/fliggy-hotel.js';
+import { observedReceipt, type commitmentState } from '../../ontology/network-contract.js';
 import type { ObjectRef } from '../../ontology/schema.js';
 import type { Database, Sql } from '../../runtime/database.js';
 import { ExternalOperations } from '../../runtime/external-operations.js';
@@ -145,6 +147,20 @@ function stage(ctx: FunctionContext) {
   return ctx.edit;
 }
 
+const toHotelCommitmentState = (state: Booking['state']): z.infer<typeof commitmentState> => {
+  if (state === 'previewed') return 'offered';
+  if (state === 'awaiting_payment' || state === 'pending_confirmation') return 'held';
+  if (state === 'confirmed') return 'confirmed';
+  if (state === 'completed') return 'fulfilled';
+  if (state === 'canceled' || state === 'closed') return 'canceled';
+  return 'unknown';
+};
+
+const existingReceipts = (raw: unknown): z.infer<typeof observedReceipt>[] => {
+  const parsed = z.array(observedReceipt).safeParse(raw);
+  return parsed.success ? parsed.data : [];
+};
+
 export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver): ReadonlyMap<string, FunctionHandler> {
   const operations = new ExternalOperations(db);
   const observation = new OrderObservation(db, 'RefreshFliggyHotelBooking', 'booking', 'fliggy-original-order-observation');
@@ -178,12 +194,25 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
     return { merchantOrderId: base.fliggy_order_id, state,
       checkedIn: base.is_checked_in, observedAt: new Date().toISOString() };
   };
-  const project = (ctx: FunctionContext, ref: ObjectRef, row: { revision: number }, hotel: Hotel,
-    details: Awaited<ReturnType<typeof readProvider>>) => {
+  const project = (
+    ctx: FunctionContext,
+    ref: ObjectRef,
+    row: { revision: number; properties: Record<string, unknown> },
+    hotel: Hotel,
+    details: Awaited<ReturnType<typeof readProvider>>,
+    receipt?: z.infer<typeof observedReceipt>,
+  ) => {
     const { checkedIn: _checkedIn, ...facts } = details;
+    const commitmentState = toHotelCommitmentState(facts.state);
+    const nextReceipts = receipt ? [...existingReceipts(row.properties.receipts), receipt].slice(-20) : undefined;
     return stage(ctx)(ref, async graph => {
       await hotel.assertCurrent();
-      await graph.edit(ref, row.revision, { ...facts, independentRead: true });
+      const hasNetStay = Boolean(graph.model.object(fliggyHotelBookingType).properties.commitmentState);
+      await graph.edit(ref, row.revision, {
+        ...facts,
+        independentRead: true,
+        ...(hasNetStay ? { commitmentState, ...(nextReceipts ? { receipts: nextReceipts } : {}) } : {}),
+      });
     });
   };
   const approve = (ctx: FunctionContext, input: z.infer<typeof fliggyHotelBookingApproval>, booking: Booking) => {
@@ -221,7 +250,8 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
       const [guests, rates, quoteResult] = await Promise.all([
         profile(profilesFile, selection), readRates(hotel, selection, ctx.signal), quote(selection, hotel, ctx.signal),
       ]);
-      if (!rates.some(rate => rate.itemId === selection.itemId && rate.ratePlanId === selection.ratePlanId))
+      const matchedRate = rates.find(rate => rate.itemId === selection.itemId && rate.ratePlanId === selection.ratePlanId);
+      if (!matchedRate)
         throw new Conflict('This distribution rate is unavailable for the selected standard hotel and dates');
       const { createKey: _createKey, ...reviewed } = quoteResult;
       const ref = { type: fliggyHotelBookingType, id: digest([ctx.principal.owner, hotel.authority, bookingKey]) };
@@ -233,6 +263,9 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
           if (existing.properties.approvalDigest !== approvalDigest) throw new Conflict('The booking key is already bound to different terms');
           return;
         }
+        const trimmedName = (matchedRate.hotelName || reviewed.name).trim().slice(0, 160) || 'Fliggy Hotel';
+        const trimmedRoom = matchedRate.roomName.trim().slice(0, 160);
+        const hasNetStay = Boolean(graph.model.object(fliggyHotelBookingType).properties.commitmentState);
         await graph.create(ref, {
           id: ref.id, selection, authority: hotel.authority, profileDigest, approvalDigest,
           name: reviewed.name, merchantHotelId: reviewed.merchantHotelId, totalRoomPrice: reviewed.totalRoomPrice,
@@ -240,6 +273,18 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
           outOrderId: BigInt('0x' + ref.id.slice(0, 15)).toString(), merchantOrderId: null,
           expiresAt: new Date(Date.now() + 300000).toISOString(), observedAt: new Date().toISOString(),
           state: 'previewed', independentRead: false, evidence: hotel.evidence,
+          ...(hasNetStay ? {
+            commitmentState: 'offered',
+            termsDigest: approvalDigest,
+            receipts: [],
+            hotelName: trimmedName,
+            city: 'CN',
+            checkIn: selection.checkIn,
+            checkOut: selection.checkOut,
+            rooms: selection.rooms,
+            guests: selection.rooms * selection.adultsPerRoom,
+            ...(trimmedRoom ? { roomType: trimmedRoom } : {}),
+          } : {}),
         });
       });
     }],
@@ -278,6 +323,94 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
       const receipt = await operations.recover<{ merchantOrderId: string }>(ctx.principal.owner, key, approved, ctx.objects);
       if (!receipt) throw new Conflict('The original Fliggy booking has no creation receipt');
       return project(ctx, ref, row, hotel, await readProvider(hotel, { ...booking, ...receipt }, ctx.signal));
+    }],
+    ['confirmFliggyHotelStay', async (raw, ctx) => {
+      stage(ctx);
+      const input = fliggyHotelStayConfirmInput.parse(raw), { booking: ref } = input;
+      const { booking, row, hotel } = await current(ctx, ref);
+      const expectedDigest = typeof row.properties.termsDigest === 'string' ? row.properties.termsDigest : booking.approvalDigest;
+      if (!ctx.directAction || !ctx.assertDispatch || input.approval.termsDigest !== expectedDigest) {
+        throw new Conflict('The authenticated PA must explicitly approve the exact Fliggy hotel stay termsDigest');
+      }
+      const { profilesFile } = hotel.requireTrade();
+      const verify = dispatchGuard(ctx, booking, ref, row.revision, hotel, ctx.assertDispatch);
+      const guard = async (client: Sql) => {
+        await verify(client);
+        if (Date.parse(booking.expiresAt) <= Date.now()) throw new Conflict('The reviewed hotel rate expired before dispatch');
+      };
+      const key = operationKey(booking, 'create'), approved = scope(booking, 'create');
+      if (!await operations.recover(ctx.principal.owner, key, approved, ctx.objects)) {
+        if (booking.state !== 'previewed' || Date.parse(booking.expiresAt) <= Date.now())
+          throw new Conflict('Obtain a fresh hotel rate preview before creating this order');
+        const guests = await profile(profilesFile, booking.selection);
+        const { createKey, ...fresh } = await quote(booking.selection, hotel, ctx.signal);
+        if (digest([booking.selection, fresh, digest(guests), hotel.authority]) !== booking.approvalDigest)
+          throw new Conflict('Fliggy hotel price, terms or guests changed after review');
+        const request = terms(booking.selection, hotel);
+        await operations.run(ctx.principal.owner, key, approved, guard, async () => {
+          const response = z.object({ out_order_id: z.string(), tid: topIdentifier }).parse(await hotel.call('create', {
+            ...request,
+            out_order_id: booking.outOrderId, create_key: createKey, total_room_price: booking.totalRoomPrice,
+            hotel_order_validate_do: { promotion_total_price: 0 }, hotel_contact: guests.contact,
+            hotel_arrival_time: { earliest_arrival_time: request.check_in, latest_arrival_time: request.check_in },
+            customers: JSON.stringify(Object.fromEntries(guests.rooms.map((room, i) =>
+              [i + 1, room.map(name => ({ name, customerType: 1 }))]))),
+          }, ctx.signal));
+          if (response.out_order_id !== booking.outOrderId) throw new Conflict('Fliggy returned a different distributor order');
+          return { merchantOrderId: response.tid };
+        }, ctx.objects, { requestId: ctx.operationId, taskId: ctx.taskId });
+      }
+      const receipt = await operations.recover<{ merchantOrderId: string }>(ctx.principal.owner, key, approved, ctx.objects);
+      if (!receipt) throw new Conflict('The original Fliggy booking has no creation receipt');
+      const details = await readProvider(hotel, { ...booking, ...receipt }, ctx.signal);
+      const entry = observedReceipt.parse({
+        step: 'confirm',
+        merchantRef: details.merchantOrderId,
+        termsDigest: expectedDigest,
+        observedAt: details.observedAt,
+        evidence: hotel.evidence === 'synthetic' ? 'synthetic' : 'connector_receipt',
+      });
+      return project(ctx, ref, row, hotel, details, entry);
+    }],
+    ['cancelFliggyHotelStay', async (raw, ctx) => {
+      stage(ctx);
+      const { booking: ref } = fliggyHotelStayCancelInput.parse(raw);
+      const { booking, row, hotel } = await current(ctx, ref);
+      hotel.requireTrade();
+      if (!ctx.directAction || !ctx.assertDispatch) {
+        throw new Conflict('The authenticated PA must explicitly cancel the Fliggy hotel stay');
+      }
+      if (!booking.merchantOrderId) throw new Conflict('Read the original Fliggy order before payment or cancellation');
+      const key = operationKey(booking, 'cancel'), approved = scope(booking, 'cancel');
+      const original = await readProvider(hotel, booking, ctx.signal);
+      if (!await operations.recover(ctx.principal.owner, key, approved, ctx.objects)) {
+        if (!['awaiting_payment', 'pending_confirmation', 'confirmed'].includes(original.state) ||
+          booking.cancellation.cancel_policy_type !== 1 || original.checkedIn !== false ||
+          Date.parse(booking.selection.checkIn + 'T' + booking.selection.arrivalTime + ':00+08:00') <= Date.now()) {
+          throw new Conflict('This action requires an unoccupied booking with free cancellation');
+        }
+        const opposing = original.state === 'awaiting_payment' ? 'pay' : undefined;
+        const verify = dispatchGuard(ctx, booking, ref, row.revision, hotel, ctx.assertDispatch, opposing);
+        const guard = async (client: Sql) => {
+          await verify(client);
+          if (supportsObservation(ctx)) await observation.enqueue(ctx, ref, client);
+        };
+        await operations.run(ctx.principal.owner, key, approved, guard, async () => {
+          const result = await hotel.call('cancel', { distributor: hotel.distributor, dis_order_id: booking.outOrderId }, ctx.signal);
+          z.object({ cancel_success: z.literal(true), forfeit_fee: z.literal(0) }).parse(result);
+          return { acknowledged: true };
+        }, ctx.objects, { requestId: ctx.operationId, taskId: ctx.taskId });
+      }
+      const details = await readProvider(hotel, booking, ctx.signal);
+      const expectedDigest = typeof row.properties.termsDigest === 'string' ? row.properties.termsDigest : booking.approvalDigest;
+      const entry = observedReceipt.parse({
+        step: 'cancel',
+        merchantRef: details.merchantOrderId,
+        termsDigest: expectedDigest,
+        observedAt: details.observedAt,
+        evidence: hotel.evidence === 'synthetic' ? 'synthetic' : 'connector_receipt',
+      });
+      return project(ctx, ref, row, hotel, details, entry);
     }],
     ['refreshFliggyHotelBooking', async (raw, ctx) => {
       stage(ctx);
@@ -335,9 +468,11 @@ export function fliggyHotelFunctions(db: Database, resolve: FliggyHotelResolver)
         const state = useReceipt ? provider.state : last.state;
         const status = await observation.advance(graph, task, cancellationTerminal(state) ? 'terminal' : 'pending');
         const { checkedIn: _checkedIn, ...facts } = provider;
+        const hasNetStay = Boolean(graph.model.object(fliggyHotelBookingType).properties.commitmentState);
         if (useReceipt || latest.properties.cancellationObservation !== status)
           await graph.edit(ref, latest.revision, {
-            ...(useReceipt ? { ...facts, independentRead: true } : {}), cancellationObservation: status,
+            ...(useReceipt ? { ...facts, independentRead: true, ...(hasNetStay ? { commitmentState: toHotelCommitmentState(facts.state) } : {}) } : {}),
+            cancellationObservation: status,
           });
       });
     }],

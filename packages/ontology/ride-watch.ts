@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
+import { crsSchema, geotemporalSeriesRefJsonSchema, geotemporalSeriesRefSchema } from './geospatial.js';
 import {
   defineLink,
   defineObject,
@@ -26,6 +26,13 @@ const label = z.string().min(1).max(120);
 export const rideDriver = z.strictObject({
   name: label.nullable(), carModel: label.nullable(), carPlate: label.nullable(),
 });
+export const rideObservedPosition = z.strictObject({
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  crs: crsSchema.optional(),
+  observedAt: isoTimestamp.optional(),
+  speed: z.number().nonnegative().nullable().optional(),
+});
 export const rideProgress = z.strictObject({
   orderId: z.string().min(1).max(500),
   statusCode: z.number().int().min(0).max(9999),
@@ -34,6 +41,7 @@ export const rideProgress = z.strictObject({
   driver: rideDriver.nullable(),
   distanceKm: z.number().nonnegative().nullable(),
   etaMinutes: z.number().nonnegative().nullable(),
+  position: rideObservedPosition.optional(),
 });
 export const ridePosition = z.strictObject({
   longitude: z.number().min(-180).max(180),
@@ -79,6 +87,7 @@ const functions = [
   ['stopDidiRideWatch', rideWatchRef, 'Stop checking this order and withdraw a pending arrival notice. Does not cancel the ride.', true, ref],
   ['readDidiRideWatch', rideWatchRef, 'Read provider-backed pickup progress, ETA and the current arrival notice.', false, rideWatchRead],
   ['readDidiDriverPosition', rideWatchRef, 'Fetch the current driver coordinates for the verified active order when requested.', false, ridePosition, 'Didi'],
+  ['recordDidiDriverPosition', rideWatchRef, 'Observe the current driver coordinates for the verified active order and persist a geotemporal point to DidiRideWatch.trackSeries.', true, ref, 'Didi'],
 ] as const;
 
 export const rideWatchDefinition: OntologyDocument = {
@@ -120,7 +129,14 @@ export const rideWatchDefinition: OntologyDocument = {
   actionTypes: functions.filter(([, , , edits]) => edits).map(([name, input, description]) => {
     const objectParameters: Record<string, string> = name === 'startDidiRideWatch'
       ? { order: 'DidiRideOrder' } : { watch: rideWatchType };
-    return { apiName: name[0]!.toUpperCase() + name.slice(1), description, parameters: jsonSchema(input),
-      function: name, objectParameters, submissionCriteria: [] };
+    return {
+      apiName: name[0]!.toUpperCase() + name.slice(1),
+      description,
+      parameters: jsonSchema(input),
+      function: name,
+      objectParameters,
+      ...(name === 'recordDidiDriverPosition' ? { typeClasses: [{ kind: 'observation', name: 'readback' }] } : {}),
+      submissionCriteria: [],
+    };
   }),
 };

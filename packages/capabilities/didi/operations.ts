@@ -303,12 +303,30 @@ export class DidiOperations implements RideOrders {
         typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : NaN;
       return Number.isFinite(n) && n >= 0 ? n : null;
     };
+    const coord = (value: unknown, min: number, max: number) => {
+      const n = typeof value === 'number' ? value :
+        typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : NaN;
+      return Number.isFinite(n) && n >= min && n <= max ? n : null;
+    };
+    const rawLat = body.map?.driverLat ?? body.map?.driverLatitude ?? body.map?.latitude ?? body.map?.lat
+      ?? body.driver?.latitude ?? body.driver?.lat;
+    const rawLng = body.map?.driverLng ?? body.map?.driverLongitude ?? body.map?.longitude ?? body.map?.lng
+      ?? body.driver?.longitude ?? body.driver?.lng;
+    const latitude = coord(rawLat, -90, 90);
+    const longitude = coord(rawLng, -180, 180);
+    const rawCrs = body.map?.crs ?? body.map?.coordinateSystem ?? body.driver?.crs;
+    const crs = rawCrs === 'WGS84' || rawCrs === 'wgs84' ? 'WGS84' as const : 'GCJ-02' as const;
+    const speed = number(body.map?.speed ?? body.driver?.speed);
+    const position = latitude !== null && longitude !== null
+      ? { latitude, longitude, crs, observedAt: receipt.observedAt, ...(speed !== null ? { speed } : {}) }
+      : undefined;
     return rideProgress.parse({
       ...receipt, statusCode: Number(body.statusCode),
       driver: body.driver ? {
         name: label(body.driver.name), carModel: label(body.driver.carModel), carPlate: label(body.driver.carPlate),
       } : null,
       distanceKm: number(body.map?.distanceKm), etaMinutes: number(body.map?.eta),
+      ...(position ? { position } : {}),
     });
   }
   async driverPosition(orderId: string, signal: AbortSignal) {

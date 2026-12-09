@@ -455,7 +455,7 @@ test('Pillar 4: provision_eigos_automations configures Workflows & Monitoring Ru
 
     assert.equal(provisioned.workflows.length, 4);
     assert.equal(provisioned.workflows.filter(wf => wf.published).length, 3);
-    assert.equal(provisioned.rules.length, 9); // 7 core EIGOS rules + 2 syntheticPartnerRideRules
+    assert.equal(provisioned.rules.length, 24); // 20 core EIGOS rules + 4 sandbox rules (2 syntheticPartnerRide + 2 StripeLink)
 
     const access = await Access.load(f.db, principal);
     const graph = new Objects(f.db, f.model, access);
@@ -559,6 +559,15 @@ test('Pillar 4: provision_eigos_automations configures Workflows & Monitoring Ru
       independentRead: true,
       authority: digest(['hotel-authority-1']),
       profileDigest: digest(['profile-1']),
+      commitmentState: 'held',
+      termsDigest: digest(['hotel-approval-1']),
+      receipts: [],
+      hotelName: '杭州西湖国宾馆',
+      city: '杭州',
+      checkIn: '2028-07-01',
+      checkOut: '2028-07-02',
+      rooms: 1,
+      guests: 2,
     });
     const twoHoursAgoIso = new Date(Date.now() - 7_500_000).toISOString();
     await f.db.query(

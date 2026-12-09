@@ -5,6 +5,11 @@ import { objectRefSchema, type LinkData, type ObjectData, type ObjectRef } from 
 import {
   driveInput,
   cancelRideInput,
+  cancelDidiRideCommitmentAction,
+  cancelDidiRideCommitmentFunction,
+  cancelDidiRideCommitmentInput,
+  confirmDidiRideCommitmentFunction,
+  confirmDidiRideCommitmentInput,
   didiOrderRef,
   refreshDidiRideOrderStatusFunction,
   rideCancellationReceipt,
@@ -17,6 +22,7 @@ import {
   registrationAuthorization,
   registrationReply,
 } from '../../ontology/travel.js';
+import { observedReceipt } from '../../ontology/network-contract.js';
 import {
   bindTripHotelInput, executeHotelDependentTrip, hotelBookingType, hotelCancellationLog, hotelDependencyLink, replanTripHotelInput, reviewTripHotelInput, tripHotelCurrent, tripHotelReviewType,
 } from '../../ontology/trip-hotel-dependency.js';
@@ -417,18 +423,103 @@ export function travelFunctions(
     permit: trip.properties.permit,
     scheduleId: trip.properties.scheduleId,
   });
+  const didiOrderCommitmentState = (order: RideOrder) => {
+    const normalized = order.status.toLowerCase();
+    if (normalized.includes('cancel') || normalized.includes('closed') || normalized.includes('close')) return 'canceled';
+    if (normalized.includes('complete') || normalized.includes('finish') || normalized.includes('paid')) return 'fulfilled';
+    if (order.state === 'unknown') return 'unknown';
+    return 'confirmed';
+  };
+  const preserveNetRideCommitment = (
+    graph: Objects,
+    props: Record<string, unknown>,
+    order: RideOrder,
+    bindingId: string,
+    defaults?: {
+      originName?: string;
+      destinationName?: string;
+      city?: string;
+      pickupAt?: string;
+      vehicleClass?: string;
+      estimatedAmountMinor?: number;
+      currency?: string;
+    },
+  ) => {
+    if (!graph.model.object('DidiRideOrder').properties.commitmentState) return {};
+    const preserved: Record<string, unknown> = {};
+    for (const key of [
+      'commitmentState', 'termsDigest', 'expiresAt', 'receipts', 'originName', 'destinationName',
+      'city', 'pickupAt', 'vehicleClass', 'estimatedAmountMinor', 'currency',
+    ]) {
+      if (props[key] !== undefined) preserved[key] = props[key];
+    }
+    const rawDigest = typeof preserved.termsDigest === 'string' && /^[a-f0-9]{64}$/.test(preserved.termsDigest)
+      ? preserved.termsDigest
+      : /^[a-f0-9]{64}$/.test(order.contentDigest)
+        ? order.contentDigest
+        : digest([bindingId, order.orderId]);
+    const commitmentState = didiOrderCommitmentState(order);
+    return {
+      ...preserved,
+      commitmentState,
+      termsDigest: rawDigest,
+      receipts: Array.isArray(preserved.receipts) ? preserved.receipts : [],
+      originName: (typeof preserved.originName === 'string' && preserved.originName.trim().slice(0, 160))
+        || (defaults?.originName?.trim().slice(0, 160)) || 'Pickup',
+      destinationName: (typeof preserved.destinationName === 'string' && preserved.destinationName.trim().slice(0, 160))
+        || (defaults?.destinationName?.trim().slice(0, 160)) || 'Destination',
+      city: (typeof preserved.city === 'string' && preserved.city.trim().slice(0, 160))
+        || (defaults?.city?.trim().slice(0, 160)) || 'CN',
+      ...(preserved.pickupAt === undefined && defaults?.pickupAt ? { pickupAt: defaults.pickupAt } : {}),
+      ...(preserved.vehicleClass === undefined && defaults?.vehicleClass ? { vehicleClass: defaults.vehicleClass } : {}),
+      ...(preserved.estimatedAmountMinor === undefined && defaults?.estimatedAmountMinor !== undefined
+        ? { estimatedAmountMinor: defaults.estimatedAmountMinor } : {}),
+      ...(preserved.currency === undefined && defaults?.currency ? { currency: defaults.currency } : {}),
+    };
+  };
   const projectOrder = async (graph: Objects, trip: ObjectRef, order: RideOrder, bindingId: string) => {
     const ref = { type: 'DidiRideOrder', id: digest([bindingId, order.orderId]) };
     const previous = await graph.follow(trip, 'order');
     if (previous.length && (!same(previous[0]!.ref, ref) || previous.length !== 1))
       throw new Conflict('Trip already has a different provider order');
+    const current = await graph.read(trip);
+    const travel = await one(graph, trip, 'travel').catch(() => undefined);
+    const origin = travel ? await one(graph, travel.ref, 'origin').catch(() => undefined) : undefined;
+    const destination = travel ? await one(graph, travel.ref, 'destination').catch(() => undefined) : undefined;
+    const parsedPermit = permitSchema.safeParse(current.properties.permit);
+    const commitmentDefaults = {
+      originName: typeof origin?.properties.name === 'string' ? origin.properties.name : 'Pickup',
+      destinationName: typeof destination?.properties.name === 'string'
+        ? destination.properties.name
+        : typeof current.properties.venueAddress === 'string'
+          ? current.properties.venueAddress
+          : 'Destination',
+      city: typeof origin?.properties.city === 'string' && origin.properties.city.trim()
+        ? origin.properties.city
+        : typeof destination?.properties.city === 'string' && destination.properties.city.trim()
+          ? destination.properties.city
+          : 'CN',
+      pickupAt: typeof current.properties.callAt === 'string' ? current.properties.callAt : undefined,
+      vehicleClass: parsedPermit.success ? parsedPermit.data.category : undefined,
+      estimatedAmountMinor: parsedPermit.success ? Number(parsedPermit.data.maxEstimateMinor) : undefined,
+      currency: parsedPermit.success ? parsedPermit.data.currency : undefined,
+    };
+    const priorProps = previous[0]?.properties ?? {};
     await graph.ingestBatch(
-      [{ ref, properties: { id: ref.id, name: 'Original ride order', ...order, bindingId } }],
+      [{
+        ref,
+        properties: {
+          id: ref.id,
+          name: 'Original ride order',
+          ...preserveNetRideCommitment(graph, priorProps, order, bindingId, commitmentDefaults),
+          ...order,
+          bindingId,
+        },
+      }],
       'DidiRideOrders',
       order.observedAt,
     );
     await graph.link({ type: 'TripOrder', from: trip, to: ref });
-    const current = await graph.read(trip);
     if (current.properties.state !== 'canceled')
       await graph.edit(trip, current.revision, { state: 'dispatched', nextCheckAt: null });
     return ref;
@@ -502,6 +593,7 @@ export function travelFunctions(
           properties: {
             id: ref.id,
             name: current.properties.name,
+            ...preserveNetRideCommitment(graph, current.properties, queried, bindingId),
             ...queried,
             bindingId,
             ...(current.properties.sourceAuthority ? { sourceAuthority: current.properties.sourceAuthority } : {}),
@@ -509,6 +601,63 @@ export function travelFunctions(
           },
         }], 'DidiRideOrders', queried.observedAt);
       }
+    });
+  });
+  handlers.set(confirmDidiRideCommitmentFunction, async (raw, context) => {
+    const { order: ref, approval } = confirmDidiRideCommitmentInput.parse(raw);
+    if (!context.edit || !context.directAction || context.objects.model.scenario) {
+      throw new Conflict('Confirm a DiDi ride commitment through a live PA Action');
+    }
+    if (ref.type !== 'DidiRideOrder') throw new Conflict('Use the original DiDi order');
+    const existing = await context.objects.read(ref);
+    const expectedDigest = typeof existing.properties.termsDigest === 'string'
+      ? existing.properties.termsDigest
+      : typeof existing.properties.contentDigest === 'string'
+        ? existing.properties.contentDigest
+        : undefined;
+    if (!expectedDigest || approval.termsDigest !== expectedDigest) {
+      throw new Conflict('Approval termsDigest does not match the original DiDi ride commitment');
+    }
+    const { orderId, bindingId } = existing.properties;
+    if (typeof orderId !== 'string' || !orderId || typeof bindingId !== 'string' || !bindingId) {
+      throw new Conflict('Original DiDi order identity is unavailable');
+    }
+    const authorityId = await originalDidiOrderAuthority(context.objects, existing);
+    const source = await resolve(context.principal.owner, { bindingId, orderId, readOnly: true });
+    await source.assertCurrent();
+    if (!source.orders || source.bindingId !== bindingId || authorityId !== (source.authorityId ?? digest(bindingId))) {
+      throw new Conflict('Original ride source authority is unavailable');
+    }
+    const queried = rideOrderSchema.parse(await source.orders.query(orderId, context.signal));
+    await source.assertCurrent();
+    if (queried.orderId !== orderId || !queried.independentRead || queried.state !== 'reported') {
+      throw new Conflict('Independent original-order readback is required');
+    }
+    const evidence = queried.evidence === 'synthetic'
+      ? 'synthetic' as const
+      : queried.evidence === 'pa_reported'
+        ? 'pa_reported' as const
+        : 'connector_receipt' as const;
+    const entry = observedReceipt.parse({
+      step: 'confirm',
+      merchantRef: orderId.slice(0, 120),
+      termsDigest: approval.termsDigest,
+      observedAt: queried.observedAt,
+      evidence,
+    });
+    return context.edit(ref, async graph => {
+      const current = await graph.read(ref);
+      const currentAuthority = await originalDidiOrderAuthority(graph, current);
+      if (current.properties.orderId !== orderId || current.properties.bindingId !== bindingId || currentAuthority !== authorityId) {
+        throw new Conflict('Original ride authority changed');
+      }
+      const priorReceipts = z.array(observedReceipt).safeParse(current.properties.receipts);
+      const nextReceipts = [...(priorReceipts.success ? priorReceipts.data : []), entry].slice(-20);
+      await graph.edit(ref, current.revision, {
+        commitmentState: isCanceled(queried) ? 'canceled' : 'confirmed',
+        termsDigest: approval.termsDigest,
+        receipts: nextReceipts,
+      });
     });
   });
   handlers.set('reviewTripHotelDependency', async (raw, context) => {
@@ -635,8 +784,13 @@ export function travelFunctions(
       cancellationReceipt: receipt,
     };
   });
-  handlers.set('cancelDidiRideOrder', async (raw, context) => {
-    const { order: ref, reason } = cancelRideInput.parse(raw);
+  const executeCancelDidiOrder = async (
+    ref: ObjectRef,
+    reason: string | undefined,
+    actionName: 'CancelDidiRideOrder' | typeof cancelDidiRideCommitmentAction,
+    context: FunctionContext,
+    recordCommitmentReceipt: boolean,
+  ) => {
     const edit = context.edit, assertDispatch = context.assertDispatch;
     if (!edit || !assertDispatch || !context.directAction || context.objects.model.scenario)
       throw new Conflict('The PA must explicitly submit cancellation of the original ride');
@@ -647,6 +801,9 @@ export function travelFunctions(
         if (current.bindingId !== original.bindingId || current.orderId !== original.orderId ||
             !rideCancellationReceipt.safeParse(current.order.properties.cancellationReceipt).success)
           throw new Conflict('The original cancellation receipt changed');
+        if (recordCommitmentReceipt && current.order.properties.commitmentState !== 'canceled') {
+          await graph.edit(ref, current.order.revision, { commitmentState: 'canceled' });
+        }
       });
     }
     const { bindingId, orderId } = original, owner = context.principal.owner;
@@ -701,7 +858,7 @@ export function travelFunctions(
           result = await effects.run(owner, key, scope, guard, async () => {
             const receipt = await orders.cancel(orderId, reason, context.signal, async () => {
               await context.assertCurrent?.();
-              context.objects.access.action(context.objects.model, 'CancelDidiRideOrder');
+              context.objects.access.action(context.objects.model, actionName);
               context.objects.access.source(context.objects.model, 'Didi');
               await source.assertCurrent();
               await assertOriginal(context.objects);
@@ -720,13 +877,49 @@ export function travelFunctions(
       await assertOriginal(graph);
       const current = await graph.read(ref);
       if (ms(current.properties.observedAt) <= ms(order.observedAt))
-        await graph.ingestBatch([{ ref, properties: { id: ref.id, name: current.properties.name, ...order, bindingId,
+        await graph.ingestBatch([{ ref, properties: { id: ref.id, name: current.properties.name,
+          ...preserveNetRideCommitment(graph, current.properties, order, bindingId),
+          ...order, bindingId,
           ...(current.properties.sourceAuthority ? { sourceAuthority: current.properties.sourceAuthority } : {}) } }],
           'DidiRideOrders', order.observedAt);
       const latest = await graph.read(ref);
-      if (!latest.properties.cancellationReceipt)
-        await graph.edit(ref, latest.revision, { cancellationReceipt: receipt });
+      const patch: Record<string, unknown> = {};
+      if (!latest.properties.cancellationReceipt) patch.cancellationReceipt = receipt;
+      if (recordCommitmentReceipt) {
+        patch.commitmentState = 'canceled';
+        const boundDigest = typeof latest.properties.termsDigest === 'string'
+          ? latest.properties.termsDigest
+          : typeof latest.properties.contentDigest === 'string' && /^[a-f0-9]{64}$/.test(latest.properties.contentDigest)
+            ? latest.properties.contentDigest
+            : digest([orderId, bindingId]);
+        const priorReceipts = z.array(observedReceipt).safeParse(latest.properties.receipts);
+        const evidence = order.evidence === 'synthetic'
+          ? 'synthetic' as const
+          : order.evidence === 'pa_reported'
+            ? 'pa_reported' as const
+            : 'connector_receipt' as const;
+        patch.termsDigest = boundDigest;
+        patch.receipts = [
+          ...(priorReceipts.success ? priorReceipts.data : []),
+          observedReceipt.parse({
+            step: 'cancel',
+            merchantRef: orderId.slice(0, 120),
+            termsDigest: boundDigest,
+            observedAt: receipt.confirmedAt,
+            evidence,
+          }),
+        ].slice(-20);
+      }
+      if (Object.keys(patch).length) await graph.edit(ref, latest.revision, patch);
     });
+  };
+  handlers.set('cancelDidiRideOrder', async (raw, context) => {
+    const { order: ref, reason } = cancelRideInput.parse(raw);
+    return executeCancelDidiOrder(ref, reason, 'CancelDidiRideOrder', context, false);
+  });
+  handlers.set(cancelDidiRideCommitmentFunction, async (raw, context) => {
+    const { order: ref, reason } = cancelDidiRideCommitmentInput.parse(raw);
+    return executeCancelDidiOrder(ref, reason, cancelDidiRideCommitmentAction, context, true);
   });
   handlers.set('executeEventTrip', async (raw, context) => {
     const { trip: ref } = tripRef.parse(raw),

@@ -470,15 +470,15 @@ test('P0-4: AgentCard has zero prompt leakage, RideQuote/DidiImmediateBooking ha
 
   // 3. EigosNetwork v2 pinned import contract: all 4 interfaces remain advertised to preserve pinned digest compatibility
   //    with tests/36-network-contract.test.ts and tests/58-dynamic-perception-wave4.test.ts.
-  //    NetCommitment & NetTableReservation have live implementers; NetHotelStay & NetRideCommitment are reserved v2 slots.
+  //    All 4 v2 interfaces now have live concrete implementers (0 orphan interfaces across Eigos).
   assert.equal(networkContract.version, '2');
   assert.deepEqual(
     networkContract.interfaceTypes.map(i => i.apiName),
     ['Commitment', 'TableReservation', 'HotelStay', 'RideCommitment'],
   );
   assert(model.concreteTypes('NetTableReservation').length >= 3);
-  assert.deepEqual(model.concreteTypes('NetHotelStay'), []);
-  assert.deepEqual(model.concreteTypes('NetRideCommitment'), []);
+  assert.deepEqual(model.concreteTypes('NetHotelStay'), ['FliggyHotelBooking']);
+  assert.deepEqual(model.concreteTypes('NetRideCommitment'), ['DidiRideOrder']);
 });
 
 test('P0-5: CI governance guards against shadow-SQL drift, untagged Action effects, and trigger term collisions', async () => {

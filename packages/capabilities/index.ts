@@ -37,7 +37,7 @@ import { amapFunctions } from './amap/functions.js';
 import { amapObservationFunctions } from './amap/observations.js';
 import { configuredWeather } from './weather/functions.js';
 import { prepareMapCorrectionPrompt } from './amap/task-correction.js';
-import { hotelTaskWorkflow, publicHotelTaskResult } from './services/hotel-workflows.js';
+import { hotelTaskWorkflow, hotelWorkflowFunctions, publicHotelTaskResult } from './services/hotel-workflows.js';
 import { resolveTaskLocation } from './location.js';
 import { luckinFunctions } from './luckin/functions.js';
 import { mcdonaldsFunctions } from './mcdonalds/functions.js';
@@ -196,6 +196,7 @@ export function createCapabilities(
     ...applicationFunctions(db),
     [registerDocumentFunction, registerSchedulePlanDocument],
     ...serviceFunctions(db, services, () => sources),
+    ...hotelWorkflowFunctions(db, getFunctions),
     ...marketplaceFunctions(services),
     [personalPlaceEdit, savePersonalPlace],
     [attachPersonalPlaceLocationFunction, attachPersonalPlaceLocation],
