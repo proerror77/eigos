@@ -137,6 +137,7 @@ test('P0-1: Consumer MCP exposes real typed JSON schemas and accurate destructiv
       'action_SubmitLuckinPickup',
       'action_SubmitMcDonaldsDelivery',
       'action_ConfirmMerchantAgentBooking',
+      'action_ExecuteEventTrip',
     ]) {
       const tool = byName.get(highRiskAction);
       assert.ok(tool, `Expected consumer tool ${highRiskAction}`);

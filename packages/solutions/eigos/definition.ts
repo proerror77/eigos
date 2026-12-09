@@ -1734,6 +1734,27 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
   ],
 };
 
+/**
+ * Scheduled Actions whose serialized ActionType contract is hashed into in-flight
+ * `scheduled_actions.body.contract` rows across Ontology releases (for example v15
+ * `CheckFlightWatch`). Their ActionType JSON stays contract-pinned while their
+ * effect classification lives in `ACTION_EFFECT_BY_NAME` for consumer MCP safety hints.
+ */
+export const CONTRACT_PINNED_SCHEDULED_ACTIONS: ReadonlySet<string> = new Set([
+  'CheckFlightWatch',
+  'CheckCalendarJourney',
+  'CheckDidiRideWatch',
+  'ExecuteEventTrip',
+  'ExecuteHotelDependentTrip',
+  'ExecuteEventRegistration',
+  'CheckItineraryContinuity',
+  'ExpireTableCheckReservation',
+  'RefreshLocalDeliveryOrder',
+  'RefreshFliggyHotelBooking',
+  'RefreshFliggyFlightBooking',
+  'ReconcileDidiImmediateRide',
+]);
+
 const actionEffectByApiName = new Map<string, ActionEffectClass>();
 for (const [effectClass, apiNames] of Object.entries(actionEffectGroups) as [ActionEffectClass, readonly string[]][]) {
   for (const apiName of apiNames) {
@@ -1744,12 +1765,16 @@ for (const [effectClass, apiNames] of Object.entries(actionEffectGroups) as [Act
   }
 }
 
+export const ACTION_EFFECT_BY_NAME: ReadonlyMap<string, ActionEffectClass> = actionEffectByApiName;
+
 for (const action of businessDefinition.actionTypes) {
   const effectClass = actionEffectByApiName.get(action.apiName);
   if (!effectClass) {
     throw new Error(`Missing explicit effect TypeClass classification for Action ${action.apiName}`);
   }
-  action.typeClasses = mergeTypeClasses(action.typeClasses, [{ kind: 'effect', name: effectClass }]);
+  if (!CONTRACT_PINNED_SCHEDULED_ACTIONS.has(action.apiName)) {
+    action.typeClasses = mergeTypeClasses(action.typeClasses, [{ kind: 'effect', name: effectClass }]);
+  }
 }
 
 const comparedWeatherFn = businessDefinition.functionTypes.find(fn => fn.apiName === 'readComparedWeather');

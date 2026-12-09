@@ -30,6 +30,7 @@ import {
   type VenueDiscoveryProvider,
 } from '../../packages/capabilities/peer-a2a/index.js';
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
+import { ACTION_EFFECT_BY_NAME } from '../../packages/solutions/eigos/definition.js';
 import { publicError } from './public-error.js';
 
 /**
@@ -102,12 +103,16 @@ export interface ConsumerToolAnnotations {
 }
 
 export function classifyConsumerActionAnnotations(
-  action: Pick<OntologyDocument['actionTypes'][number], 'effects' | 'typeClasses' | 'rules'>,
+  action: Pick<OntologyDocument['actionTypes'][number], 'effects' | 'typeClasses' | 'rules'> & { apiName?: string },
   backingFunction?: Pick<OntologyDocument['functionTypes'][number], 'source' | 'typeClasses'>,
 ): ConsumerToolAnnotations {
   const effectTags = (action.typeClasses ?? [])
     .filter(tag => tag.kind === 'effect')
     .map(tag => tag.name);
+  if (effectTags.length === 0 && action.apiName) {
+    const pinnedEffect = ACTION_EFFECT_BY_NAME.get(action.apiName);
+    if (pinnedEffect) effectTags.push(pinnedEffect);
+  }
   const hasDeclaredEffects = Boolean(action.effects?.length);
   const hasDestructiveRule = Boolean(
     action.rules?.some(rule => rule.op === 'deleteObject' || rule.op === 'applyScenario'),

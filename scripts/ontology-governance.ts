@@ -3,6 +3,10 @@ import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
+import {
+  ACTION_EFFECT_BY_NAME,
+  CONTRACT_PINNED_SCHEDULED_ACTIONS,
+} from '../packages/solutions/eigos/definition.js';
 
 export interface GovernanceViolation {
   rule: string;
@@ -533,15 +537,20 @@ export function checkOntologyGovernance(document: OntologyDocument, model: Ontol
     });
   }
 
-  // 10. Every ActionType must declare an explicit `effect:*` TypeClass for accurate MCP safety hints.
+  // 10. Every ActionType must declare an explicit `effect:*` TypeClass (or be a contract-pinned scheduled Action mapped in ACTION_EFFECT_BY_NAME) for accurate MCP safety hints.
   for (const action of document.actionTypes) {
     const effectTags = (action.typeClasses ?? []).filter(tag => tag.kind === 'effect');
     if (effectTags.length === 0) {
-      violations.push({
-        rule: 'action-effect-type-class-required',
-        resource: `ActionType:${action.apiName}`,
-        message: `ActionType ${action.apiName} must declare an explicit effect:* TypeClass`,
-      });
+      const pinnedEffect = CONTRACT_PINNED_SCHEDULED_ACTIONS.has(action.apiName)
+        ? ACTION_EFFECT_BY_NAME.get(action.apiName)
+        : undefined;
+      if (!pinnedEffect || !ALLOWED_ACTION_EFFECT_CLASSES.has(pinnedEffect)) {
+        violations.push({
+          rule: 'action-effect-type-class-required',
+          resource: `ActionType:${action.apiName}`,
+          message: `ActionType ${action.apiName} must declare an explicit effect:* TypeClass`,
+        });
+      }
     } else {
       for (const tag of effectTags) {
         if (!ALLOWED_ACTION_EFFECT_CLASSES.has(tag.name)) {
