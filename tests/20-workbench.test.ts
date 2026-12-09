@@ -27,13 +27,52 @@ const workbenchVmOptions = {
   importModuleDynamically: vmConstants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
 };
 
+function createDomNode() {
+  const classes = new Set<string>();
+  const attributes = new Map<string, string>();
+  return {
+    isConnected: true,
+    hidden: false,
+    title: '',
+    textContent: '',
+    dataset: {} as Record<string, string>,
+    style: {} as Record<string, string>,
+    classList: {
+      add: (...names: string[]) => { for (const name of names) classes.add(name); },
+      remove: (...names: string[]) => { for (const name of names) classes.delete(name); },
+      toggle: (name: string, force?: boolean) => {
+        const next = force ?? !classes.has(name);
+        if (next) classes.add(name); else classes.delete(name);
+        return next;
+      },
+      contains: (name: string) => classes.has(name),
+    },
+    setAttribute: (name: string, value: string) => { attributes.set(name, String(value)); },
+    getAttribute: (name: string) => attributes.get(name) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    append() {},
+    replaceChildren() {},
+    close() {},
+    addEventListener() {},
+  };
+}
+
+function collectText(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map(collectText).join('');
+  if (value && typeof value === 'object' && 'textContent' in value) return String((value as { textContent?: unknown }).textContent ?? '');
+  return '';
+}
+
 test('workbench renders relationship conflicts, manages Scenario reviews and scopes queries', async () => {
   const buttons = new Map<string, () => Promise<void>>();
   const controls: { value: string; placeholder?: string }[] = [];
   const tables: { headers: string[]; rows: unknown[][]; click?: (index: number) => Promise<void> }[] = [];
   const requests: { path: string; input: Record<string, unknown> }[] = [];
   const rendered: string[] = [];
-  const node = () => ({ isConnected: true, dataset: {}, append() {}, replaceChildren() {}, close() {}, addEventListener() {} });
+  const node = () => createDomNode();
   const scenarioId = 'scenario-ui-fixture';
   let decisionMemory: unknown;
   let scenarioRevision = 2;
@@ -50,7 +89,7 @@ test('workbench renders relationship conflicts, manages Scenario reviews and sco
     window: { addEventListener() {} },
     uiElement: (_tag: string, attributes: Record<string, unknown> = {}, ...children: unknown[]) => {
       for (const child of children) if (typeof child === 'string') rendered.push(child);
-      const control = { ...node(), value: '', ...attributes };
+      const control = { ...node(), value: '', textContent: collectText(children), ...attributes };
       controls.push(control);
       return control;
     },
@@ -146,8 +185,8 @@ test('workbench renders relationship conflicts, manages Scenario reviews and sco
 
   await workbench.renderRules();
   const rules = tables.find(table => table.headers[0] === '规则')!;
-  assert.equal(rules.rows[0]![1], 'EventTrip');
-  assert.equal(rules.rows[1]![1], 'EventTripStateLog · 任意 → authorized · 7200 秒');
+  assert.equal(collectText(rules.rows[0]![1]), 'EventTrip');
+  assert.equal(collectText(rules.rows[1]![1]), 'EventTripStateLog · 任意 → authorized · 7200 秒');
   await buttons.get('停用')!();
   assert.deepEqual(requests.find(item => item.path === '/ontology/services/save_rule')?.input,
     { ...processRule, enabled:false, _ontology:'Eigos' });
@@ -437,7 +476,7 @@ test('workbench pages large relationships through the authorized Link query', as
   const buttons = new Map<string, () => Promise<void>>();
   const tables: { headers: string[]; rows: unknown[][] }[] = [];
   const requests: { path: string; input: Record<string, unknown> }[] = [];
-  const node = () => ({ isConnected: true, dataset: {}, append() {}, replaceChildren() {}, close() {}, addEventListener() {} });
+  const node = () => createDomNode();
   const activity = (index: number) => ({ ref: { type: 'ScheduledActivity', id: 'activity-' + String(index).padStart(3, '0') },
     revision: 1, properties: { name: 'Activity ' + index } });
   const page = (start: number, length: number) => Array.from({ length }, (_, index) => activity(start + index));
@@ -449,7 +488,14 @@ test('workbench pages large relationships through the authorized Link query', as
     document: { querySelector: (selector: string) => selector === '#ontology-name' ? { ...node(), value: 'Eigos' } : node(), querySelectorAll: () => [] },
     sessionStorage: { getItem: () => null },
     window: { addEventListener() {} },
-    uiElement: (_tag: string, attributes: Record<string, unknown> = {}) => ({ ...node(), ...attributes }),
+    uiElement: (tag: string, attributes: Record<string, unknown> = {}, ...children: unknown[]) => {
+      const el = { ...node(), textContent: collectText(children), ...attributes };
+      if (tag === 'button' && attributes.role === 'tab' && typeof attributes.onclick === 'function') {
+        const label = collectText(children[0]).trim();
+        if (label) buttons.set(label, attributes.onclick as () => Promise<void>);
+      }
+      return el;
+    },
     uiButton: (label: string, action: () => Promise<void>) => { buttons.set(label, action); return node(); },
     uiTable: (headers: string[], rows: unknown[][]) => { tables.push({ headers, rows }); return node(); },
     uiNode: node,
@@ -486,6 +532,10 @@ test('workbench pages large relationships through the authorized Link query', as
   const calendar = { type: 'ScheduleResource', id: 'calendar' };
   await workbench.showObject({ ref: calendar, revision: 1, properties: { name: 'Calendar' } }, node());
   await buttons.get('activities')!();
+  const deadline = Date.now() + 5000;
+  while (!tables.length && Date.now() < deadline) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
   const link = { type: 'ScheduledActivity', from: { object: calendar, link: 'activities' }, limit: 100 };
   assert.deepEqual(requests.filter(item => item.path === '/ontology/query').map(item => item.input.query),
     [link, { ...link, cursor: 'page-2' }, { ...link, cursor: 'page-3' }]);
@@ -495,7 +545,7 @@ test('workbench pages large relationships through the authorized Link query', as
 
 test('workbench explains blocked historical drafts and creates an empty recovery proposal through the normal lifecycle',async()=>{
   const buttons=new Map<string,()=>Promise<void>>(),tables:{headers:string[];rows:any[][]}[]=[],requests:{path:string;input:any}[]=[];
-  const node=()=>({append(){},replaceChildren(){},close(){}});
+  const node=()=>createDomNode();
   const source=await workbenchScripts();
   const context={document:{querySelector:(selector:string)=>selector==='#ontology-name'?{...node(),value:'Eigos'}:node(),querySelectorAll:()=>[]},sessionStorage:{getItem:()=>null},window:{addEventListener(){}},
     crypto:{randomUUID:()=>'recovery-request'},uiNode:node,

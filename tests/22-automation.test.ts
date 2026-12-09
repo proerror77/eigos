@@ -818,10 +818,24 @@ test('publication refreshes Machinery analysis once without repeating evaluation
     await f.change('open');await f.change('stalled');
     class CountingEvaluations extends ScenarioEvaluations {
       calls=0;
+      private makeResult(release:string){
+        return {mode:'offline' as const,release,evaluatedAt:new Date().toISOString(),
+          experimentDigest:'synthetic-evaluation',cases:[],summary:[],run:randomUUID(),suite:'synthetic-suite',suiteRevision:1};
+      }
+      override async prepareSuiteRun(...args:Parameters<ScenarioEvaluations['prepareSuiteRun']>){
+        this.calls++;
+        const result=this.makeResult(args[1].release);
+        return {input:{id:randomUUID(),revision:1},trial:{cases:[],variants:[],metrics:[]},set:null,
+          report:{mode:'offline' as const,release:result.release,evaluatedAt:result.evaluatedAt,
+            experimentDigest:result.experimentDigest,cases:[],summary:[]},
+          id:result.run,receipt:[],result};
+      }
+      override async persistSuiteRun(...args:Parameters<ScenarioEvaluations['persistSuiteRun']>){
+        return args[2].result;
+      }
       override async runSuite(...args:Parameters<ScenarioEvaluations['runSuite']>){
         this.calls++;
-        return {mode:'offline' as const,release:args[1].release,evaluatedAt:new Date().toISOString(),
-          experimentDigest:'synthetic-evaluation',cases:[],summary:[],run:randomUUID(),suite:'synthetic-suite',suiteRevision:1};
+        return this.makeResult(args[1].release);
       }
     }
     const evaluations=new CountingEvaluations(f.db,f.actions,f.capabilities.functions);
