@@ -3,4 +3,5 @@ export * from './schema.js';
 export * from './ics.js';
 export * from './solver.js';
 export * from './push.js';
+export * from './venue-discovery.js';
 export * from './service.js';

@@ -25,8 +25,8 @@ import {
   respondPeerConnectionInputSchema,
   submitCoordinationResponseInputSchema,
   upsertPeerProfileInputSchema,
-  type PeerVenueProvider,
   type VenueCandidate,
+  type VenueDiscoveryProvider,
 } from '../../packages/capabilities/peer-a2a/index.js';
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
 import { publicError } from './public-error.js';
@@ -109,6 +109,7 @@ export interface ConsumerMcpContext {
   publicTask: (task: Task) => unknown;
   publicUrl?: string;
   allowLoopbackHttp?: boolean;
+  venueDiscovery?: VenueDiscoveryProvider;
 }
 
 function needsDynamicTools(body: unknown): boolean {
@@ -175,45 +176,49 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
   };
 }
 
-function buildAmapVenueProvider(ctx: ConsumerMcpContext): PeerVenueProvider {
+function buildAmapVenueDiscovery(ctx: ConsumerMcpContext): VenueDiscoveryProvider {
   const { db, metadata, capabilities, p } = ctx;
-  return async (query): Promise<VenueCandidate[]> => {
-    try {
-      const [access, model] = await Promise.all([Access.load(db, p), metadata.active('Eigos')]);
-      access.function(model, 'searchMapPlaces');
-      const keyword = query.preferredCuisines.length > 0
-        ? `${query.preferredCuisines[0]} 餐厅`
-        : query.district
-          ? `${query.district} 餐厅`
-          : '餐厅';
-      const raw = await capabilities.functions.invoke(model, 'searchMapPlaces', {
-        query: keyword,
-        city: query.city,
-      }, {
-        principal: p,
-        objects: new Objects(db, model, access),
-        signal: AbortSignal.timeout(8_000),
-      });
-      const parsed = mapPlaceResult.safeParse(raw);
-      if (!parsed.success || parsed.data.places.length === 0) return [];
-      const fallbackPrice = query.maxBudgetMinor ?? 18_000;
-      return parsed.data.places.slice(0, 10).map((place) => ({
-        id: `amap:${place.id}`,
-        name: place.name,
-        city: place.city ?? query.city,
-        ...(place.district ? { district: place.district } : {}),
-        ...(place.address ? { address: place.address } : {}),
-        cuisines: query.preferredCuisines.length > 0 ? [query.preferredCuisines[0]!] : [],
-        allergens: [],
-        tags: [],
-        estimatedPerPersonMinor: fallbackPrice,
-        currency: query.currency,
-        ...(place.point ? { lat: place.point.latitude, lng: place.point.longitude } : {}),
-        provider: 'Amap',
-      }));
-    } catch {
-      return [];
-    }
+  return {
+    async discoverVenues(query): Promise<VenueCandidate[]> {
+      try {
+        const [access, model] = await Promise.all([Access.load(db, p), metadata.active('Eigos')]);
+        access.function(model, 'searchMapPlaces');
+        const keyword = query.preferredCuisines.length > 0
+          ? `${query.preferredCuisines[0]} 餐厅`
+          : query.district
+            ? `${query.district} 餐厅`
+            : '餐厅';
+        const raw = await capabilities.functions.invoke(model, 'searchMapPlaces', {
+          query: keyword,
+          city: query.city,
+        }, {
+          principal: p,
+          objects: new Objects(db, model, access),
+          signal: AbortSignal.timeout(5_000),
+        });
+        const parsed = mapPlaceResult.safeParse(raw);
+        if (!parsed.success || parsed.data.places.length === 0) return [];
+        const fallbackPrice = query.maxBudgetMinor ?? 18_000;
+        const limit = Math.min(12, Math.max(1, query.limit ?? 10));
+        return parsed.data.places.slice(0, limit).map((place) => ({
+          id: `amap:${place.id}`,
+          name: place.name,
+          city: place.city ?? query.city,
+          ...(place.district ? { district: place.district } : {}),
+          ...(place.address ? { address: place.address } : {}),
+          cuisines: query.preferredCuisines.length > 0 ? [query.preferredCuisines[0]!] : [],
+          allergens: [],
+          tags: [],
+          estimatedPerPersonMinor: fallbackPrice,
+          currency: query.currency,
+          ...(place.point ? { lat: place.point.latitude, lng: place.point.longitude } : {}),
+          provider: 'Amap',
+          bookingUrl: `https://ditu.amap.com/place/${encodeURIComponent(place.id)}`,
+        }));
+      } catch {
+        return [];
+      }
+    },
   };
 }
 
@@ -222,7 +227,7 @@ function registerPeerConsumerTools(ctx: ConsumerMcpContext): void {
   const peerService = new PeerA2AService(db, {
     publicUrl,
     allowLoopbackHttp,
-    venueProvider: buildAmapVenueProvider(ctx),
+    venueDiscovery: ctx.venueDiscovery ?? buildAmapVenueDiscovery(ctx),
   });
 
   const requireMember = async (scope: 'tasks:read' | 'tasks:write') => {
@@ -312,12 +317,12 @@ function registerPeerConsumerTools(ctx: ConsumerMcpContext): void {
   }));
 
   server.registerTool('peer_compute_proposals', {
-    description: 'Compute deterministic Top-3 dinner proposals with canonical SHA-256 termsDigest values for a coordination session.',
+    description: 'Compute deterministic Top-3 dinner proposals with canonical SHA-256 termsDigest values for a coordination session. When venueCandidates is omitted, automatically discovers venues around the multi-party midpoint via Amap with graceful fallback.',
     inputSchema: computeCoordinationProposalsInputSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, (input) => response(async () => {
     await requireMember('tasks:write');
-    return peerService.computeCoordinationProposals(p.owner, input);
+    return peerService.computeProposals(p.owner, input);
   }));
 
   server.registerTool('peer_confirm_coordination', {

@@ -28,6 +28,7 @@ import {
   submitCoordinationResponseInputSchema,
   submitGuestCoordinationResponseInputSchema,
   upsertPeerProfileInputSchema,
+  venueCandidateSchema,
   type AcceptPeerInviteInput,
   type ApproxArea,
   type CancelCoordinationSessionInput,
@@ -63,6 +64,11 @@ import {
   type UpsertPeerProfileInput,
   type VenueCandidate,
 } from './types.js';
+import {
+  LIVE_VENUE_DEFAULT_LIMIT,
+  type VenueDiscoveryProvider,
+  type VenueDiscoveryQuery,
+} from './venue-discovery.js';
 
 export interface PeerVenueQuery {
   city: string;
@@ -79,6 +85,8 @@ export type PeerVenueProvider = (query: PeerVenueQuery) => Promise<VenueCandidat
 export interface PeerA2AServiceOptions {
   publicUrl?: string;
   allowLoopbackHttp?: boolean;
+  venueDiscovery?: VenueDiscoveryProvider;
+  /** @deprecated Prefer `venueDiscovery`; kept for backward compatibility. */
   venueProvider?: PeerVenueProvider;
   now?: () => Date;
 }
@@ -315,13 +323,29 @@ function toGuestView(
 export class PeerA2AService {
   private readonly publicUrl: string;
   private readonly allowLoopbackHttp: boolean;
-  private readonly venueProvider?: PeerVenueProvider;
+  private readonly venueDiscovery?: VenueDiscoveryProvider;
   private readonly nowFn: () => Date;
 
   constructor(private readonly db: Database, options: PeerA2AServiceOptions = {}) {
     this.publicUrl = (options.publicUrl ?? 'https://eigos.mandonothing.com').replace(/\/+$/, '');
     this.allowLoopbackHttp = options.allowLoopbackHttp ?? db.sandboxEnabled;
-    this.venueProvider = options.venueProvider;
+    this.venueDiscovery = options.venueDiscovery
+      ?? (options.venueProvider
+        ? {
+            discoverVenues: (query: VenueDiscoveryQuery) =>
+              options.venueProvider!({
+                city: query.city,
+                ...(query.district ? { district: query.district } : {}),
+                ...(query.centerLat !== undefined && query.centerLng !== undefined
+                  ? { midpoint: { lat: query.centerLat, lng: query.centerLng } }
+                  : {}),
+                preferredCuisines: query.preferredCuisines,
+                hardExclusions: query.hardExclusions,
+                ...(query.maxBudgetMinor !== undefined ? { maxBudgetMinor: query.maxBudgetMinor } : {}),
+                currency: query.currency,
+              }),
+          }
+        : undefined);
     this.nowFn = options.now ?? (() => new Date());
   }
 
@@ -1206,8 +1230,12 @@ export class PeerA2AService {
 
     const { sessionSnapshot, participantsSnapshot } = await this.inOwnerTx(owner, async (client) => {
       const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1`,
-        [input.sessionId],
+        `
+        SELECT * FROM ${this.schema}.coordination_sessions
+        WHERE id = $1
+          AND (host_owner = $2 OR $2 = ANY(participant_owners))
+        `,
+        [input.sessionId, owner],
         client,
       );
       const session = sessionRes.rows[0];
@@ -1242,6 +1270,14 @@ export class PeerA2AService {
     return this.getCoordinationSession(owner, input.sessionId);
   }
 
+  /** Alias for `computeCoordinationProposals` for ergonomic callers. */
+  async computeProposals(
+    owner: string,
+    rawInput: ComputeCoordinationProposalsInput,
+  ): Promise<CoordinationSessionView> {
+    return this.computeCoordinationProposals(owner, rawInput);
+  }
+
   async confirmCoordinationProposal(
     owner: string,
     rawInput: ConfirmCoordinationProposalInput,
@@ -1256,6 +1292,7 @@ export class PeerA2AService {
         input.termsDigest,
         now,
         (p) => p.participant_owner === owner,
+        owner,
       );
     });
 
@@ -1270,8 +1307,13 @@ export class PeerA2AService {
 
     await this.inOwnerTx(owner, async (client) => {
       const sessionRes = await this.db.query<CoordinationSessionRow>(
-        `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
-        [input.sessionId],
+        `
+        SELECT * FROM ${this.schema}.coordination_sessions
+        WHERE id = $1
+          AND (host_owner = $2 OR $2 = ANY(participant_owners))
+        FOR UPDATE
+        `,
+        [input.sessionId, owner],
         client,
       );
       const session = sessionRes.rows[0];
@@ -1488,7 +1530,7 @@ export class PeerA2AService {
     if (Array.isArray(session.venue_candidates) && session.venue_candidates.length > 0) {
       return session.venue_candidates;
     }
-    if (!this.venueProvider) return [];
+    if (!this.venueDiscovery) return [];
 
     const solverParticipants = toSolverParticipants(participants);
     const merged = mergeDietaryAndBudget(session.budget_minor_max, solverParticipants);
@@ -1496,18 +1538,25 @@ export class PeerA2AService {
     const dominantDistrict = solverParticipants.find((p) => !p.declined && p.approxArea?.district)
       ?.approxArea?.district;
     try {
-      const provided = await this.venueProvider({
+      const provided = await this.venueDiscovery.discoverVenues({
         city: session.city,
         ...(dominantDistrict ? { district: dominantDistrict } : {}),
-        ...(midpoint ? { midpoint } : {}),
+        ...(midpoint ? { centerLat: midpoint.lat, centerLng: midpoint.lng } : {}),
         preferredCuisines: merged.preferredCuisinesRanked.map((c) => c.label),
         hardExclusions: merged.hardExclusionLabels,
         ...(merged.effectiveBudgetMaxMinor !== undefined
           ? { maxBudgetMinor: merged.effectiveBudgetMaxMinor }
           : {}),
         currency: session.currency,
+        limit: LIVE_VENUE_DEFAULT_LIMIT,
       });
-      return provided;
+      const sanitized: VenueCandidate[] = [];
+      for (const item of provided) {
+        if (sanitized.length >= LIVE_VENUE_DEFAULT_LIMIT) break;
+        const parsed = venueCandidateSchema.safeParse(item);
+        if (parsed.success) sanitized.push(parsed.data);
+      }
+      return sanitized;
     } catch {
       return [];
     }
@@ -1599,10 +1648,18 @@ export class PeerA2AService {
     termsDigest: string,
     now: Date,
     matchParticipant: (row: CoordinationParticipantRow) => boolean,
+    ownerGuard?: string,
   ): Promise<void> {
     const sessionRes = await this.db.query<CoordinationSessionRow>(
-      `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
-      [sessionId],
+      ownerGuard
+        ? `
+          SELECT * FROM ${this.schema}.coordination_sessions
+          WHERE id = $1
+            AND (host_owner = $2 OR $2 = ANY(participant_owners))
+          FOR UPDATE
+          `
+        : `SELECT * FROM ${this.schema}.coordination_sessions WHERE id = $1 FOR UPDATE`,
+      ownerGuard ? [sessionId, ownerGuard] : [sessionId],
       client,
     );
     const session = sessionRes.rows[0];

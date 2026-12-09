@@ -27,19 +27,38 @@ EIGOS 既有的单人私有表继续保留严格的 `eigos.owner` 单归属隔�
    - 发起协调并完成数据库提交后，EIGOS 使用 DNS 固定、防 SSRF 的 `safeOutboundHttpRequest` 发送 JSON-RPC `SendMessage` 邀约（5 秒超时、64 KiB 响应上限）。
    - 任何推送失败或超时均不会阻断会话创建，自动记录 `push_status = 'fallback_inbox'` 并优雅回退到 Mode 1 托管收件箱。
 
-## 3. `/account` 门户管理面板（Handle、好友、Endpoint 与 `.ics`）
+## 3. `/account` 门户自助管理与聚餐协调面板
 
-通过认证并已激活的 Beta 会员在 `/account`（Step 3）可直接使用 **Agent 互联网络（Peer A2A）** 面板。所有写接口均受严格 CSP、`sameOrigin` Origin 校验、per-IP 频率限制与 HTML 转义保护：
+通过认证并已激活的 Beta 会员在 `/account`（Step 3）可直接使用 **Agent 互联网络（Peer A2A）** 面板，完成从设置 `@handle`、好友互联、发起聚餐、复制 `/c/:token` 访客链接，到触发高德实时餐厅发现、确认方案与下载 `.ics` 的完整 60 秒闭环。所有写接口均受严格 CSP（零内联事件处理器）、`sameOrigin` Origin 校验、per-IP 频率限制与 HTML 转义保护：
 
 | 路由 | 方法 | 用途与安全机制 |
 | --- | --- | --- |
-| `/account` | `GET` | 展示 `@handle` 与发现设置、收/发好友申请、已连接好友、活跃聚餐协调摘要；一次性邀请码通过 `__Host-eigos-peer-invite` 加密 Cookie 展示一次后立即清除 |
+| `/account` | `GET` | 展示 `@handle` 与发现设置、收/发好友申请、已连接好友、自助聚餐协调创建表单及活跃会话卡片（含 Top-3 方案、饮食匹配、避忌与通勤估算）；一次性邀请码（`__Host-eigos-peer-invite`）与新生成的一次性 `/c/:token` 访客链接（`__Host-eigos-peer-coord`，`HttpOnly; Secure; SameSite=Lax; Max-Age=300`）均通过密封 Flash Cookie 展示一次后立即清除 |
 | `/account/peer/profile` | `POST` | 设置或更新 `@handle`（3–32 位小写标识，拒绝保留词）、展示名、`discoverability`（`contacts_only` / `invite_link`）以及可选 `a2aEndpointUrl` / `a2aJwksUri`（生产强制 HTTPS 且同源） |
 | `/account/peer/invite` | `POST` | 生成一次性好友邀请码与邀请链接，仅返回一次（数据库只存 SHA-256），写入短期密封 Flash Cookie |
 | `/account/peer/accept-invite` | `POST` | 兑换他人的一次性邀请码（支持直接粘贴邀请码或完整 `/account?peer_invite=...` 链接），建立双向 `accepted` 连接 |
 | `/account/peer/request` | `POST` | 向指定 `@handle` 发送双向好友请求（对不存在与 `invite_link` 账号返回统一不可达提示，防止枚举） |
 | `/account/peer/respond` | `POST` | 处理连接操作：`accept`（同意）、`decline`（拒绝）、`revoke`（撤回/解除连接/撤销邀请）、`block`（拉黑） |
+| `/account/peer/coordinations` | `POST` | 直接在 `/account` 发起新的聚餐协调（主题、城市、1–3 个候选日期与时段、时长、可选预算区间、可选个人偏好/粗略城区、已连接的 `@handle` 好友，以及 1–12 位以逗号/换行分隔的外部 `guestLabels`）；若包含外部访客，一次性 `/c/:token` 链接通过 `__Host-eigos-peer-coord` 密封 Flash Cookie 展示一次便于直接复制到微信/飞书 |
+| `/account/peer/coordinations/:sessionId/compute` | `POST` | 对活跃会话触发 `computeProposals()`：在未显式指定 `venueCandidates` 时自动基于多方中心点与合并饮食/预算约束调用实时餐厅发现，并刷新 Top-3 候选方案 |
+| `/account/peer/coordinations/:sessionId/confirm` | `POST` | 由发起人或参与者按精确 64 位 SHA-256 `termsDigest` 确认候选方案；全员确认同一方案后自动锁定并开放 `.ics` 下载与 Route 1 餐厅/滴滴交接 |
+| `/account/peer/coordinations/:sessionId/cancel` | `POST` | 仅限发起人取消活跃会话（非发起人返回 `403`，非参与者返回 `404`），关联 `/c/:token` 外部访客链接同步失效 |
 | `/account/peer/coordinations/:sessionId/ics` | `GET` | 需登录且校验调用方确为该会话参与者（非参与者返回 `404`/`403`）；下载 RFC 5545 `.ics` 文件，响应携带 `Content-Type: text/calendar; charset=utf-8`、`Content-Disposition: attachment`、`Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` |
+
+## 3.5 实时高德餐厅发现（Live Venue Discovery）与降级规则
+
+`PeerA2AService` 内置可注入的 `VenueDiscoveryProvider` 接口（`discoverVenues({ city, district, centerLat, centerLng, preferredCuisines, hardExclusions, maxBudgetMinor, currency, limit })`），Gateway 默认在 `/account` 门户、`/c/:token` 自动算案与 `/mcp` 消费者工具中装配 `createLiveVenueDiscoveryProvider`：
+
+1. **调用时机与向后兼容**：
+   - 当调用方在 `proposeDinnerCoordination` 或 `computeProposals` / `peer_compute_proposals` 中显式传入非空 `venueCandidates` 时，优先使用显式候选列表（100% 向后兼容）。
+   - 当 `venueCandidates` 省略或为空时，系统先计算未拒绝参与者的粗略地理中心点（`centerLat`/`centerLng`）以及严格并集的过敏/忌口（`hardExclusions`）、菜系投票（`preferredCuisines`）与预算上限（`min(maxBudgetMinor)`），再自动调用 `VenueDiscoveryProvider`。
+2. **高德 Web 服务安全查询**：
+   - 复用 `AmapClient`（固定目标域 `https://restapi.amap.com`、防 SSRF、`redirect: 'error'`、响应体字节上限、拒绝回显 API Key 的响应），默认超时 **5 秒**，单次最多返回 **12 家** 经严格 Schema 校验与字段清洗的餐厅候选。
+   - 若具备多方中心点坐标，优先调用 `/v3/place/around`（餐饮类目 `050000`）围绕中心点搜索；无坐标或周边无匹配时回退至 `/v3/place/text`（城市限定）。
+   - 解析真实店名、城区、地址、坐标、人均与评分，剔除命中任意参与者过敏/忌口（支持中英文同义词过滤）或超出预算上限的门店，并生成 Route 1 高德门店链接（`https://ditu.amap.com/place/<poiId>` 或 `https://uri.amap.com/marker?...`）。
+   - Key 按 EIGOS 既有私有文件机制解析：会员 MCP 与发起人算案优先使用匹配本人 `owner` 的 `EIGOS_AMAP_CONNECTION_FILE`，其余场景使用共享只读的 `EIGOS_BETA_AMAP_CONNECTION_FILE`（校验 `0600` 权限、有效期与 `keySha256`）。
+3. **无 Key / 离线 / 超时的优雅降级**：
+   - 当本地开发或测试环境未配置高德 Key、高德接口不可达/超时、或所有返回 POI 均被过敏原/预算过滤时，绝不抛出异常或泄漏密钥；默认优雅降级为确定性的城市/区域精选候选（`provider: 'curated_fallback'`，仍严格遵守过敏原排除、预算上限与 Route 1 地图检索链接），或按 `fallbackMode: 'empty'` 返回空列表及明确原因（`amap_unconfigured` / `amap_offline_or_timeout` / `amap_no_matching_pois`）。
 
 ## 4. `/c/:token` 外部访客网页回退与安全头
 
@@ -84,6 +103,6 @@ EIGOS 既有的单人私有表继续保留严格的 `eigos.owner` 单归属隔�
 | `peer_propose_dinner` | `tasks:write` | 发起多方聚餐协调（邀请已连接好友并/或生成一次性 `/c/:token` 外部访客链接；如好友配置联邦 Endpoint 则异步推送） |
 | `peer_list_coordinations` | `tasks:read` | 列出当前用户在托管收件箱中活跃或已锁定的协调会话 |
 | `peer_respond_coordination` | `tasks:write` | 提交脱敏空闲时段、饮食偏好与粗略出发区域（或标记 `declined`）；全员回复后自动计算候选方案 |
-| `peer_compute_proposals` | `tasks:write` | 按当前参与者约束与餐厅候选重新计算确定性 Top-3 方案及其 SHA-256 `termsDigest` |
+| `peer_compute_proposals` | `tasks:write` | 按当前参与者约束计算确定性 Top-3 方案及其 SHA-256 `termsDigest`；省略 `venueCandidates` 时自动调用高德实时餐厅发现（含离线降级） |
 | `peer_confirm_coordination` | `tasks:write` | 确认精确 `termsDigest`；全员确认同一指纹后锁定会话并产出 `.ics` 与 Route 1 交接 |
 | `peer_cancel_coordination` | `tasks:write` | 取消由本人发起的协调会话 |
