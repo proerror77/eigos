@@ -11,7 +11,13 @@ import {
 } from '../../capabilities/peer-a2a/schema.js';
 import { businessDefinition } from './definition.js';
 import { multiLegTripAccountResources } from '../../ontology/multi-leg-trip.js';
-import { peerCoordinationAccountResources } from '../../ontology/peer-a2a.js';
+import {
+  coordinationParticipantType,
+  coordinationSessionType,
+  peerConnectionType,
+  peerCoordinationAccountResources,
+  peerProfileType,
+} from '../../ontology/peer-a2a.js';
 import { Ontology } from '../../ontology/model.js';
 import { configuredCapabilities } from '../../capabilities/index.js';
 import { connectionConfigSchema } from '../../core/config.js';
@@ -78,6 +84,16 @@ async function syncEigosAccountGrantsAfterActivation(db: Database, activated: On
   await syncAccountGrantsAfterActivation(db, activated);
   await syncMultiLegTripAccountGrants(db, activated);
   await syncPeerCoordinationAccountGrants(db, activated);
+  if (
+    activated.document.id === 'Eigos' &&
+    activated.objects.has(peerProfileType) &&
+    activated.objects.has(peerConnectionType) &&
+    activated.objects.has(coordinationSessionType) &&
+    activated.objects.has(coordinationParticipantType)
+  ) {
+    await ensurePeerA2ATables(db);
+    await retireLegacyPeerA2AShadowTables(db);
+  }
 }
 
 export async function eigosInstallation(): Promise<Installation> {
@@ -89,7 +105,6 @@ export async function eigosInstallation(): Promise<Installation> {
     async upgradeData(db,model) {
       await ensureAccountProviderCredentialsTable(db);
       await ensurePeerA2ATables(db);
-      await retireLegacyPeerA2AShadowTables(db);
       await backfillScheduleReservations(db,model.document.id);
       await upgradeDiningReservations(db,model.document.id);
     },

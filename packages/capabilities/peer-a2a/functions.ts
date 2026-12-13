@@ -38,10 +38,11 @@ import type { FunctionContext, FunctionHandler } from '../../runtime/functions.j
 import type { PublishedOntology } from '../../runtime/metadata.js';
 import { Objects } from '../../runtime/objects.js';
 import { parseOrgScopeOwner } from '../../runtime/organizations.js';
+import { syncCoordinationSessionExpiryRuleForTransition } from '../../solutions/eigos/automations.js';
 import { buildDinnerIcs } from './ics.js';
 import { validatePeerEndpoints } from './push.js';
 import {
-  buildCoordinationHandoffs,
+  buildSharedRestaurantHandoff,
   computeCoarseMidpoint,
   mergeDietaryAndBudget,
   solveDinnerProposals,
@@ -153,17 +154,17 @@ function sortParticipants(
 }
 
 /**
- * Governed server-side solver read of all `CoordinationParticipant` records in `org:coord_<sessionId>`.
+ * Governed server-side solver read of all `CoordinationParticipant` records (with revisions) in `org:coord_<sessionId>`.
  * Runs strictly as `PEER_SOLVER_ACTOR` (member of `peer-coordination-solver`, zero grants on any
  * private user `owner` tables) so native Foundry PSP exposes `freeWindows`, `dietaryPrefs`, and
- * `approxArea` exclusively to the deterministic dinner solver and confirmation handoff builder.
+ * `approxArea` exclusively to the deterministic dinner solver.
  */
-export async function readParticipantsAsSolver(
+export async function readParticipantRecordsAsSolver(
   db: Database,
   model: PublishedOntology,
   sessionId: string,
   organizationId: string,
-): Promise<CoordinationParticipantObject[]> {
+): Promise<Array<{ ref: ObjectRef; revision: number; properties: CoordinationParticipantObject }>> {
   return db.withOwner(PEER_SOLVER_ACTOR, async () => {
     const base = await Access.load(db, {
       owner: PEER_SOLVER_ACTOR,
@@ -177,8 +178,19 @@ export async function readParticipantsAsSolver(
       coordinationSessionType,
       100,
     );
-    return sortParticipants(linked).map((item) => item.properties);
+    return sortParticipants(linked);
   });
+}
+
+/** Convenience wrapper returning participant property payloads via the governed solver principal. */
+export async function readParticipantsAsSolver(
+  db: Database,
+  model: PublishedOntology,
+  sessionId: string,
+  organizationId: string,
+): Promise<CoordinationParticipantObject[]> {
+  const records = await readParticipantRecordsAsSolver(db, model, sessionId, organizationId);
+  return records.map((item) => item.properties);
 }
 
 async function resolveVenueCandidatesForSession(
@@ -195,13 +207,23 @@ async function resolveVenueCandidatesForSession(
 
   const merged = mergeDietaryAndBudget(session.budgetMax, solverParticipants);
   const midpoint = computeCoarseMidpoint(solverParticipants);
-  const dominantDistrict = solverParticipants.find((p) => !p.declined && p.approxArea?.district)
-    ?.approxArea?.district;
+  // Only forward a district hint when at least 2 active participants share that district (never expose a single participant's PSP district).
+  const districtCounts = new Map<string, { label: string; count: number }>();
+  for (const p of solverParticipants) {
+    if (p.declined || !p.approxArea?.district) continue;
+    const key = p.approxArea.district.trim().toLowerCase();
+    const prev = districtCounts.get(key);
+    if (prev) prev.count += 1;
+    else districtCounts.set(key, { label: p.approxArea.district, count: 1 });
+  }
+  const sharedDistrict = [...districtCounts.values()]
+    .filter((entry) => entry.count >= 2)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))[0]?.label;
 
   try {
     const provided = await venueDiscovery.discoverVenues({
       city: session.city,
-      ...(dominantDistrict ? { district: dominantDistrict } : {}),
+      ...(sharedDistrict ? { district: sharedDistrict } : {}),
       ...(midpoint ? { centerLat: midpoint.lat, centerLng: midpoint.lng } : {}),
       preferredCuisines: merged.preferredCuisinesRanked.map((c) => c.label),
       hardExclusions: merged.hardExclusionLabels,
@@ -498,6 +520,12 @@ export function peerA2AFunctions(
         if (pairOrgId(actorOwner, targetOwner) !== orgId) {
           throw new PermissionDenied('Pair organization does not match target peer pair');
         }
+        const allowsRes = await db.query<{ allowed: boolean }>(
+          `SELECT ${db.schema}.peer_target_allows_direct_request($1) AS allowed`,
+          [targetOwner],
+          txObjects.client,
+        );
+        targetDiscoverability = allowsRes.rows[0]?.allowed ? 'contacts_only' : 'invite_link';
       }
 
       const [ownerA, ownerB] = canonicalPair(actorOwner, targetOwner);
@@ -536,7 +564,7 @@ export function peerA2AFunctions(
         } else if (props.status === 'pending') {
           // Idempotent pending request
         } else {
-          if (targetDiscoverability && targetDiscoverability !== 'contacts_only') {
+          if (targetDiscoverability !== 'contacts_only') {
             throw new NotFound('Peer handle is unavailable for direct connection requests');
           }
           await txObjects.edit(existing.ref, existing.revision, {
@@ -549,7 +577,7 @@ export function peerA2AFunctions(
           });
         }
       } else {
-        if (!isInviteRedemption && targetDiscoverability && targetDiscoverability !== 'contacts_only') {
+        if (!isInviteRedemption && targetDiscoverability !== 'contacts_only') {
           throw new NotFound('Peer handle is unavailable for direct connection requests');
         }
         const connectionId = randomUUID();
@@ -603,6 +631,14 @@ export function peerA2AFunctions(
         if (props.status !== 'accepted' && props.status !== 'pending') {
           throw new Conflict(`Cannot revoke a connection in status ${props.status}`);
         }
+      } else if (input.action === 'block') {
+        if (props.status === 'blocked') {
+          if (props.requesterAccountId === actorOwner) {
+            await recordPeerActionTrace(db, txObjects, context, peerCoordinationFunctionNames.respondConnection);
+            return existing.ref;
+          }
+          throw new PermissionDenied('Connection with this peer is already blocked');
+        }
       }
 
       const nextStatus: OntologyPeerConnectionStatus =
@@ -641,6 +677,23 @@ export function peerA2AFunctions(
     }
     if (!context.edit) {
       throw new Conflict('ProposeDinnerCoordination requires an Action execution context');
+    }
+
+    if (input.guestParticipantIds !== undefined) {
+      if (input.guestParticipantIds.length !== input.guestLabels.length) {
+        throw new InvalidInput('guestParticipantIds length must match guestLabels length');
+      }
+      const normalizedGuestIds = input.guestParticipantIds.map((id) => id.toLowerCase());
+      if (new Set(normalizedGuestIds).size !== normalizedGuestIds.length) {
+        throw new InvalidInput('guestParticipantIds must not contain duplicates');
+      }
+    }
+    if (input.expiresAt !== undefined) {
+      const preNowMs = nowFn().getTime();
+      const expMs = Date.parse(input.expiresAt);
+      if (!Number.isFinite(expMs) || expMs <= preNowMs || expMs > preNowMs + 336 * 3600_000) {
+        throw new InvalidInput('expiresAt must be strictly after now and within 336 hours');
+      }
     }
 
     const uniqueHandles = [...new Set(input.peerHandles.map(normalizePeerHandle))];
@@ -748,6 +801,12 @@ export function peerA2AFunctions(
       const ends = input.candidateWindows.map((w) => Date.parse(w.end));
       const windowStart = new Date(Math.min(...starts)).toISOString();
       const windowEnd = new Date(Math.max(...ends)).toISOString();
+      if (input.expiresAt !== undefined) {
+        const expMs = Date.parse(input.expiresAt);
+        if (!Number.isFinite(expMs) || expMs <= now.getTime() || expMs > now.getTime() + 336 * 3600_000) {
+          throw new InvalidInput('expiresAt must be strictly after now and within 336 hours');
+        }
+      }
       const expiresAt = input.expiresAt ?? new Date(now.getTime() + input.expiresInHours * 3600_000).toISOString();
       const initialDigest = digest({
         kind: 'coordination_session_init',
@@ -915,6 +974,27 @@ export function peerA2AFunctions(
       throw new Conflict('RespondCoordination requires an Action execution context');
     }
 
+    // Pre-commit: if responding while session is `proposed` (which will transition `proposed -> collecting`),
+    // re-anchor the `collecting` Automate expiry rule to remaining time before `session.expiresAt` so expiry never drifts.
+    const preNow = nowFn();
+    const preSessionObj = await context.objects.read(input.session);
+    const preSession = preSessionObj.properties as CoordinationSessionObject;
+    assertSessionMutable(preSession, preNow);
+    const preLinked = await context.objects.follow(preSessionObj.ref, 'participants', coordinationSessionType, 100);
+    locateActingParticipant(sortParticipants(preLinked), actorOwner, clientId, input.participantId);
+    if (preSession.status === 'proposed') {
+      await syncCoordinationSessionExpiryRuleForTransition(
+        db,
+        preSession.organizationId,
+        'collecting',
+        preSession.expiresAt,
+        {
+          now: preNow,
+          ...(actorOwner !== PEER_GUEST_ACTOR ? { fallbackAccess: context.objects.access } : {}),
+        },
+      );
+    }
+
     return context.edit(input.session, async (txObjects) => {
       const now = nowFn();
       const nowIso = now.toISOString();
@@ -938,6 +1018,40 @@ export function peerA2AFunctions(
         updatedAt: nowIso,
       });
 
+      // P1-6: Changing any participant response after proposals were generated invalidates stale proposals
+      // and prior confirmations, transitioning the session cleanly back to `collecting`.
+      if (session.status === 'proposed') {
+        await txObjects.edit(sessionObj.ref, sessionObj.revision, {
+          status: 'collecting',
+          state: 'collecting',
+          commitmentState: coordinationStatusToCommitmentState('collecting'),
+          proposalsJson: '[]',
+          selectedProposalId: null,
+          confirmedProposalIndex: null,
+          confirmedTermsDigest: null,
+          updatedAt: nowIso,
+        });
+        for (const item of participants) {
+          if (item.properties.id === target.properties.id) continue;
+          const p = item.properties;
+          if (
+            p.approvedTermsDigest ||
+            p.selectedProposalId ||
+            p.confirmedAt ||
+            p.responseStatus === 'confirmed'
+          ) {
+            // Only edits non-PSP public fields so native Foundry PSP allows clearing stale confirmations.
+            await txObjects.edit(item.ref, item.revision, {
+              approvedTermsDigest: null,
+              selectedProposalId: null,
+              confirmedAt: null,
+              responseStatus: p.responseStatus === 'confirmed' ? 'responded' : p.responseStatus,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+
       await recordPeerActionTrace(db, txObjects, context, peerCoordinationFunctionNames.respondCoordination);
       return sessionObj.ref;
     });
@@ -946,24 +1060,28 @@ export function peerA2AFunctions(
   // 6. ComputeCoordinationProposals
   handlers.set(peerCoordinationFunctionNames.computeProposals, async (rawInput, context) => {
     const input = computeCoordinationProposalsActionInputSchema.parse(rawInput);
+    const actorOwner = context.objects.access.actorOwner;
     if (!context.edit) {
       throw new Conflict('ComputeCoordinationProposals requires an Action execution context');
     }
 
-    // Pre-commit: verify caller read access, gather unmasked inputs via governed PSP solver,
+    // Pre-commit: verify caller read access, gather unmasked inputs + revisions via governed PSP solver,
     // optionally run live Amap venue discovery outside the commit transaction, and solve Top-3.
     const now = nowFn();
     const preSessionObj = await context.objects.read(input.session);
     const preSession = preSessionObj.properties as CoordinationSessionObject;
     assertSessionMutable(preSession, now);
 
-    const solverParticipantsRaw = await readParticipantsAsSolver(
+    const solverParticipantRecords = await readParticipantRecordsAsSolver(
       db,
       context.objects.model,
       preSession.id,
       preSession.organizationId,
     );
-    const solverParticipants = toSolverInputs(solverParticipantsRaw);
+    const preParticipantRevisions = new Map(
+      solverParticipantRecords.map((item) => [item.properties.id, item.revision]),
+    );
+    const solverParticipants = toSolverInputs(solverParticipantRecords.map((item) => item.properties));
     const venueCandidates = await resolveVenueCandidatesForSession(
       preSession,
       solverParticipants,
@@ -984,6 +1102,22 @@ export function peerA2AFunctions(
       venueCandidates,
     });
 
+    // P1-7: When transitioning `collecting -> proposed`, re-anchor ONLY the `proposed` Automate rule
+    // to remaining time before `session.expiresAt` right BEFORE committing the transition.
+    // When already in `proposed` (recompute), leave the `proposed` rule untouched so its pending timer never resets!
+    if (preSession.status === 'collecting') {
+      await syncCoordinationSessionExpiryRuleForTransition(
+        db,
+        preSession.organizationId,
+        'proposed',
+        preSession.expiresAt,
+        {
+          now: nowFn(),
+          ...(actorOwner !== PEER_GUEST_ACTOR ? { fallbackAccess: context.objects.access } : {}),
+        },
+      );
+    }
+
     const saveVenueCandidates = Boolean(input.venueCandidates && input.venueCandidates.length > 0);
 
     return context.edit(input.session, async (txObjects) => {
@@ -992,6 +1126,18 @@ export function peerA2AFunctions(
       const sessionObj = await txObjects.read(input.session);
       const session = sessionObj.properties as CoordinationSessionObject;
       assertSessionMutable(session, commitNow);
+
+      // Nit-3: Verify session and all participant revisions inside the commit lock so a concurrent
+      // RespondCoordination update (e.g. newly added allergy or decline) cannot be overwritten by a stale solve.
+      const linked = await txObjects.follow(sessionObj.ref, 'participants', coordinationSessionType, 100);
+      const currentParticipants = sortParticipants(linked);
+      if (
+        sessionObj.revision !== preSessionObj.revision ||
+        currentParticipants.length !== preParticipantRevisions.size ||
+        currentParticipants.some((item) => preParticipantRevisions.get(item.properties.id) !== item.revision)
+      ) {
+        throw new Conflict('Coordination session or participant responses changed while computing proposals; retry');
+      }
 
       const oldProposals = parseSessionProposals(session.proposalsJson);
       const oldDigests = new Set(oldProposals.map((p) => p.termsDigest));
@@ -1010,8 +1156,7 @@ export function peerA2AFunctions(
       });
 
       if (proposalsChanged) {
-        const linked = await txObjects.follow(sessionObj.ref, 'participants', coordinationSessionType, 100);
-        for (const item of sortParticipants(linked)) {
+        for (const item of currentParticipants) {
           const p = item.properties;
           if (p.approvedTermsDigest && !newDigests.has(p.approvedTermsDigest)) {
             // Only touches public non-PSP fields so Foundry PSP allows clearing stale confirmations.
@@ -1043,16 +1188,6 @@ export function peerA2AFunctions(
     if (!context.edit) {
       throw new Conflict('ConfirmCoordinationProposal requires an Action execution context');
     }
-
-    // Pre-commit read via governed solver for coarse ride handoffs if unanimous lock triggers.
-    const preSessionObj = await context.objects.read(input.session);
-    const preSession = preSessionObj.properties as CoordinationSessionObject;
-    const solverParticipantsRaw = await readParticipantsAsSolver(
-      db,
-      context.objects.model,
-      preSession.id,
-      preSession.organizationId,
-    );
 
     return context.edit(input.session, async (txObjects) => {
       const now = nowFn();
@@ -1090,6 +1225,18 @@ export function peerA2AFunctions(
         throw new Conflict('Declined participants cannot confirm a proposal without responding as available');
       }
 
+      // P1-6: Prevent 1-person solo lock — require at least 2 active non-declined participants,
+      // including at least 1 non-organizer participant.
+      const activeBeforeConfirm = participants.filter((item) => item.properties.responseStatus !== 'declined');
+      if (
+        activeBeforeConfirm.length < 2 ||
+        !activeBeforeConfirm.some((item) => item.properties.role !== 'organizer')
+      ) {
+        throw new Conflict(
+          'Cannot confirm coordination session because at least two active participants (including a non-organizer) are required',
+        );
+      }
+
       const selectedProposalId = `proposal-${matchedProposal.proposalIndex}`;
       await txObjects.edit(target.ref, target.revision, {
         responseStatus: 'confirmed',
@@ -1112,7 +1259,8 @@ export function peerA2AFunctions(
       );
       const active = updatedParticipants.filter((p) => p.responseStatus !== 'declined');
       const allConfirmedSameDigest =
-        active.length > 0 &&
+        active.length >= 2 &&
+        active.some((p) => p.role !== 'organizer') &&
         active.every((p) => p.responseStatus === 'confirmed' && p.approvedTermsDigest === targetDigest);
 
       if (allConfirmedSameDigest) {
@@ -1123,17 +1271,15 @@ export function peerA2AFunctions(
           participantLabels: active.map((p) => p.displayName),
           generatedAt: now,
         });
-        const solverById = new Map(solverParticipantsRaw.map((p) => [p.id, p]));
-        const mergedForHandoffs = updatedParticipants.map((p) => {
-          const unmasked = solverById.get(p.id);
-          return unmasked
-            ? { ...p, freeWindows: unmasked.freeWindows, dietaryPrefs: unmasked.dietaryPrefs, approxArea: unmasked.approxArea }
-            : p;
-        });
-        const handoffs = buildCoordinationHandoffs({
-          proposal: matchedProposal,
-          participants: toSolverInputs(mergedForHandoffs),
-        });
+        // P0-2: Persist ONLY the shared restaurant handoff in CoordinationSession.handoffsJson (ZERO participant rides[]
+        // or origin areas!). Each viewer derives only their own ride handoff on read from their PSP-authorized approxArea.
+        const sharedHandoffs = {
+          restaurant: buildSharedRestaurantHandoff({
+            proposal: matchedProposal,
+            activeParticipantCount: active.length,
+          }),
+          rides: [],
+        };
         const confirmReceipt = {
           step: 'confirm' as const,
           merchantRef: session.id,
@@ -1152,7 +1298,7 @@ export function peerA2AFunctions(
           confirmedTermsDigest: targetDigest,
           termsDigest: targetDigest,
           icsPayload,
-          handoffsJson: JSON.stringify(handoffs),
+          handoffsJson: JSON.stringify(sharedHandoffs),
           receipts: nextReceipts,
           updatedAt: nowIso,
         });

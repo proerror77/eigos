@@ -57,6 +57,23 @@ export const peerCoordinationActions = {
   expireSession: 'ExpireCoordinationSession',
 } as const;
 
+/**
+ * Organization-scoped Peer A2A Actions that execute inside `pair_<hash>` or `coord_<sessionId>`
+ * collaboration Organizations via `access.forOrganization(...)`. Consumer `/mcp` exposes the
+ * dedicated `peer_*` MCP tools (which manage Organization scoping and apply these governed Actions)
+ * instead of owner-scoped `action_*` wrappers that cannot select an Organization scope.
+ */
+export const orgScopedPeerCoordinationActions: ReadonlySet<string> = new Set([
+  peerCoordinationActions.requestConnection,
+  peerCoordinationActions.respondConnection,
+  peerCoordinationActions.proposeDinner,
+  peerCoordinationActions.respondCoordination,
+  peerCoordinationActions.computeProposals,
+  peerCoordinationActions.confirmProposal,
+  peerCoordinationActions.cancelSession,
+  peerCoordinationActions.expireSession,
+]);
+
 export const peerCoordinationFunctionNames = {
   upsertProfile: toFunctionName(peerCoordinationActions.upsertProfile),
   requestConnection: toFunctionName(peerCoordinationActions.requestConnection),

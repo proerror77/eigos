@@ -15,6 +15,7 @@ import { digest } from '../packages/core/identity.js';
 import { businessAgentProfiles } from '../packages/ontology/agent-profiles.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { networkContract } from '../packages/ontology/network-contract.js';
+import { orgScopedPeerCoordinationActions } from '../packages/ontology/peer-a2a.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { taskCatalogueScope } from '../packages/runtime/agent-catalogue.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
@@ -230,6 +231,18 @@ test('P0-1: Consumer MCP exposes real typed JSON schemas and accurate destructiv
       idempotentHint: true,
       openWorldHint: false,
     });
+
+    // 5b. Consumer /mcp must NOT expose the 8 org-scoped Peer A2A action_* tools (which fail 403 without forOrganization),
+    //     while keeping owner-scoped action_UpsertPeerProfile and all 12 dedicated peer_* MCP tools available.
+    for (const excluded of orgScopedPeerCoordinationActions) {
+      assert.equal(
+        byName.has(`action_${excluded}`),
+        false,
+        `Org-scoped Peer A2A tool action_${excluded} must not be exposed on consumer /mcp`,
+      );
+    }
+    assert.ok(byName.has('action_UpsertPeerProfile'), 'Owner-scoped action_UpsertPeerProfile must remain available');
+    assert.ok(byName.has('peer_propose_dinner'), 'Dedicated peer_* consumer MCP tools must remain available');
 
     // 6. Zero consumer action_* / function_* tools degrade published schemas to untyped records or leak `$schema`.
     const actionDefByName = new Map(businessDefinition.actionTypes.map(a => [a.apiName, a]));

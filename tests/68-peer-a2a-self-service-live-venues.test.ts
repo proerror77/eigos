@@ -359,7 +359,12 @@ test('PeerA2AService.computeProposals auto-discovers venues around multi-party m
     assert.equal(recomputed.proposals.length, 2);
     assert.equal(recomputed.proposals[0]!.venue.name, 'Midpoint Cantonese House');
     assert.equal(recomputed.proposals[0]!.venue.bookingUrl, 'https://ditu.amap.com/place/B0MID001');
-    assert.deepEqual(recomputed.proposals[0]!.commuteSummary.midpoint, { lat: 31.21, lng: 121.44 });
+    assert.equal(
+      recomputed.proposals[0]!.commuteSummary.midpoint,
+      undefined,
+      '2-party session must omit shared midpoint to prevent B = 2*midpoint - A coordinate inversion',
+    );
+    assert.equal(recomputed.proposals[0]!.commuteSummary.participantCount, 2);
 
     // Backward-compatible explicit caller-supplied venueCandidates bypasses discovery provider.
     const explicitVenue: VenueCandidate = {

@@ -397,19 +397,19 @@ export const businessAgentProfiles: AgentProfile[] = [
     instructions: [
       {
         action: peerCoordinationActions.upsertProfile,
-        text: 'Register or update the owner’s PeerProfile handle, discoverability, and coarse privacy defaults before exchanging Peer A2A invitations.',
+        text: 'Use peer_register_profile (or action_UpsertPeerProfile) to register or update the owner’s PeerProfile handle, discoverability, and coarse privacy defaults before exchanging Peer A2A invitations.',
       },
       {
         action: peerCoordinationActions.requestConnection,
-        text: 'Establish bilateral consent inside a dedicated pair_<hash> Organization by contacts_only handle or one-time invite code redemption before inviting a peer.',
+        text: 'Consumer PAs must call the peer_* MCP tools (peer_create_invite, peer_accept_invite, peer_request_connection, peer_respond_connection, peer_discover_agents) to establish bilateral consent inside pair_<hash> Organizations.',
       },
       {
         action: peerCoordinationActions.proposeDinner,
-        text: 'Open a multi-party dinner CoordinationSession inside a dedicated coord_<sessionId> Organization. Participant availability, dietary constraints, and coarse areas are protected by Foundry Property Security Policies (PSP).',
+        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP).',
       },
       {
         action: peerCoordinationActions.confirmProposal,
-        text: 'Require explicit confirmation of the exact canonical SHA-256 proposal termsDigest from every active participant before locking the session, emitting RFC 5545 .ics, and producing Route 1 dining/ride handoffs.',
+        text: 'Consumer PAs must call peer_confirm_coordination with the exact canonical SHA-256 proposal termsDigest (or peer_cancel_coordination for organizer cancellation). Unanimous confirmation from at least two active participants locks the session, emits RFC 5545 .ics, and derives per-viewer Route 1 handoffs.',
       },
     ],
   },

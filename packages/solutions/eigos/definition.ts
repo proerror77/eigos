@@ -231,7 +231,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '67',
+    version: '68',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -689,6 +689,7 @@ objectByName(coordinationSessionStateLogType).machinery = {
     { from: null, to: 'collecting', action: peerCoordinationActions.proposeDinner },
     { from: 'collecting', to: 'proposed', action: peerCoordinationActions.computeProposals },
     { from: 'proposed', to: 'proposed', action: peerCoordinationActions.computeProposals },
+    { from: 'proposed', to: 'collecting', action: peerCoordinationActions.respondCoordination },
     { from: 'proposed', to: 'confirmed', action: peerCoordinationActions.confirmProposal },
     { from: 'confirmed', to: 'canceled', action: peerCoordinationActions.cancelSession },
     ...(['collecting', 'proposed'] as const).flatMap(from => [

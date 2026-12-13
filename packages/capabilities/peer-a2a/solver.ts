@@ -6,9 +6,11 @@ import type {
   DidiRideHandoff,
   DinnerProposal,
   FreeWindow,
+  ParticipantCommuteEstimate,
   ParticipantRole,
   ProposalCommuteSummary,
   ProposalVenueSummary,
+  RestaurantHandoff,
   VenueCandidate,
 } from './types.js';
 
@@ -255,6 +257,15 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
   return R * c;
 }
 
+/** Counts active participants that supplied quantized coordinates. */
+export function countParticipantCoordinates(
+  participants: readonly SolverParticipantInput[],
+): number {
+  return participants.filter(
+    (p) => !p.declined && p.approxArea?.lat !== undefined && p.approxArea?.lng !== undefined,
+  ).length;
+}
+
 /** Computes coarse geographic centroid from quantized participant areas. */
 export function computeCoarseMidpoint(
   participants: readonly SolverParticipantInput[],
@@ -268,6 +279,29 @@ export function computeCoarseMidpoint(
   return {
     lat: Math.round(avgLat * 100) / 100,
     lng: Math.round(avgLng * 100) / 100,
+  };
+}
+
+/** Computes a single viewer's own commute estimate against a proposal venue. */
+export function buildViewerCommuteEstimate(
+  venue: Pick<ProposalVenueSummary, 'lat' | 'lng'>,
+  participant: { displayLabel: string; approxArea?: ApproxArea | null },
+): ParticipantCommuteEstimate | null {
+  if (
+    venue.lat === undefined ||
+    venue.lng === undefined ||
+    participant.approxArea?.lat === undefined ||
+    participant.approxArea?.lng === undefined
+  ) {
+    return null;
+  }
+  const approxKm =
+    Math.round(haversineKm(participant.approxArea.lat, participant.approxArea.lng, venue.lat, venue.lng) * 10) / 10;
+  const approxDriveMinutes = Math.max(8, Math.round(approxKm * 2.5 + 6));
+  return {
+    participantLabel: participant.displayLabel,
+    approxKm,
+    approxDriveMinutes,
   };
 }
 
@@ -304,7 +338,10 @@ function buildCommuteSummary(
   midpoint: { lat: number; lng: number } | undefined,
 ): ProposalCommuteSummary {
   const active = participants.filter((p) => !p.declined);
-  const estimates = active.map((p) => {
+  const coordCount = countParticipantCoordinates(active);
+  const measuredKm: number[] = [];
+
+  for (const p of active) {
     if (
       venue.lat !== undefined &&
       venue.lng !== undefined &&
@@ -312,24 +349,25 @@ function buildCommuteSummary(
       p.approxArea?.lng !== undefined
     ) {
       const km = Math.round(haversineKm(p.approxArea.lat, p.approxArea.lng, venue.lat, venue.lng) * 10) / 10;
-      const approxDriveMinutes = Math.max(8, Math.round(km * 2.5 + 6));
-      return { participantLabel: p.displayLabel, approxKm: km, approxDriveMinutes };
+      measuredKm.push(km);
     }
-    return { participantLabel: p.displayLabel };
-  });
+  }
 
-  const measured = estimates.filter((e): e is Required<typeof e> => e.approxKm !== undefined);
   const averageKm =
-    measured.length > 0
-      ? Math.round((measured.reduce((s, e) => s + e.approxKm, 0) / measured.length) * 10) / 10
+    measuredKm.length > 0
+      ? Math.round((measuredKm.reduce((s, km) => s + km, 0) / measuredKm.length) * 10) / 10
       : undefined;
-  const maxKm = measured.length > 0 ? Math.max(...measured.map((e) => e.approxKm)) : undefined;
+  const maxKm = measuredKm.length > 0 ? Math.max(...measuredKm) : undefined;
 
+  // Privacy guard (P0-2):
+  // - Omit midpoint when fewer than 3 participants supplied coordinates (blocks trivial 2-party B = 2*midpoint - A inversion).
+  // - Never persist per-participant approxKm in shared proposalsJson; viewers derive only their own distance on read.
   return {
-    ...(midpoint ? { midpoint } : {}),
+    ...(coordCount >= 3 && midpoint ? { midpoint } : {}),
     ...(averageKm !== undefined ? { averageKm } : {}),
     ...(maxKm !== undefined ? { maxKm } : {}),
-    participants: estimates,
+    participantCount: measuredKm.length,
+    participants: [],
   };
 }
 
@@ -457,27 +495,43 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
 
   const merged = mergeDietaryAndBudget(input.budgetMinorMax, activeParticipants);
   const midpoint = computeCoarseMidpoint(activeParticipants);
+  const coordCount = countParticipantCoordinates(activeParticipants);
 
   let effectiveVenues = input.venueCandidates;
   if (effectiveVenues.length === 0) {
-    // Offline fallback venue anchored at the coarse midpoint district/city when no venue provider/candidates supplied.
-    const dominantDistrict = activeParticipants.find((p) => p.approxArea?.district)?.approxArea?.district;
-    const fallbackBudget =
-      merged.effectiveBudgetMaxMinor ?? input.budgetMinorMax ?? input.budgetMinorMin ?? 20_000;
+    // Privacy-preserving offline fallback venue:
+    // - Never copy a single participant's PSP-protected approxArea.district into venue.district.
+    // - Never expose a 2-party midpoint in venue.lat/lng (only expose when >= 3 participants supplied coords).
+    // - Never echo a single participant's exact private dietaryPrefs.maxBudgetMinor.
+    const sessionDefaultBudget = input.budgetMinorMax ?? input.budgetMinorMin ?? 20_000;
+    let fallbackBudget = sessionDefaultBudget;
+    if (
+      merged.effectiveBudgetMaxMinor !== undefined &&
+      fallbackBudget > merged.effectiveBudgetMaxMinor
+    ) {
+      if (
+        typeof input.budgetMinorMin === 'number' &&
+        input.budgetMinorMin <= merged.effectiveBudgetMaxMinor
+      ) {
+        fallbackBudget = input.budgetMinorMin;
+      } else {
+        const step = merged.effectiveBudgetMaxMinor >= 5_000 ? 5_000 : 1_000;
+        fallbackBudget = Math.floor(merged.effectiveBudgetMaxMinor / step) * step;
+      }
+    }
     const topCuisine = merged.preferredCuisinesRanked[0]?.label;
     effectiveVenues = [
       {
         id: 'midpoint-dining-1',
-        name: topCuisine ? `${input.city} ${topCuisine} Midpoint Dining` : `${input.city} Midpoint Dining`,
+        name: topCuisine ? `${input.city} ${topCuisine} Central Dining` : `${input.city} Central Dining`,
         city: input.city,
-        ...(dominantDistrict ? { district: dominantDistrict } : {}),
         cuisines: topCuisine ? [topCuisine] : [],
         allergens: [],
         tags: [],
         estimatedPerPersonMinor: fallbackBudget,
         currency: input.currency,
         rating: 4.5,
-        ...(midpoint ? { lat: midpoint.lat, lng: midpoint.lng } : {}),
+        ...(coordCount >= 3 && midpoint ? { lat: midpoint.lat, lng: midpoint.lng } : {}),
         provider: 'midpoint_fallback',
       },
     ];
@@ -555,18 +609,17 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
   });
 }
 
-/** Builds structured Route 1 restaurant + per-participant DiDi ride handoffs for a confirmed proposal. */
-export function buildCoordinationHandoffs(input: {
+/** Builds the shared Route 1 restaurant handoff (zero participant private origin areas). */
+export function buildSharedRestaurantHandoff(input: {
   proposal: DinnerProposal;
-  participants: readonly SolverParticipantInput[];
-}): CoordinationHandoffs {
-  const { proposal } = input;
-  const active = input.participants.filter((p) => !p.declined);
+  activeParticipantCount: number;
+}): RestaurantHandoff {
+  const { proposal, activeParticipantCount } = input;
   const startDate = new Date(proposal.start);
   const endDate = new Date(proposal.end);
 
-  const restaurant = {
-    kind: 'restaurant_booking_handoff' as const,
+  return {
+    kind: 'restaurant_booking_handoff',
     venueName: proposal.venue.name,
     city: proposal.venue.city,
     ...(proposal.venue.district ? { district: proposal.venue.district } : {}),
@@ -575,42 +628,69 @@ export function buildCoordinationHandoffs(input: {
     time: startDate.toISOString().slice(11, 16),
     endTime: endDate.toISOString().slice(11, 16),
     timeZone: proposal.timeZone,
-    partySize: active.length,
+    partySize: activeParticipantCount,
     estimatedPerPersonMinor: proposal.estimatedPerPersonMinor,
     currency: proposal.currency,
     ...(proposal.venue.provider ? { provider: proposal.venue.provider } : {}),
     ...(proposal.venue.bookingUrl ? { bookingUrl: proposal.venue.bookingUrl } : {}),
     termsDigest: proposal.termsDigest,
   };
+}
 
-  const commuteByLabel = new Map(
-    proposal.commuteSummary.participants.map((c) => [c.participantLabel, c]),
-  );
+/**
+ * Builds a single viewer's own Route 1 DiDi ride handoff on read from their own
+ * PSP-authorized `approxArea`, never persisting other participants' origin areas in shared storage.
+ */
+export function buildParticipantRideHandoff(input: {
+  proposal: DinnerProposal;
+  participant: {
+    id: string;
+    displayLabel: string;
+    role: ParticipantRole;
+    approxArea: ApproxArea | null;
+  };
+}): DidiRideHandoff {
+  const { proposal, participant } = input;
+  const startDate = new Date(proposal.start);
+  const ownEstimate = buildViewerCommuteEstimate(proposal.venue, participant);
+  const leadMinutes = Math.min(75, Math.max(25, (ownEstimate?.approxDriveMinutes ?? 20) + 15));
+  const suggestedBookingWindowStartIso = new Date(
+    startDate.getTime() - leadMinutes * 60_000,
+  ).toISOString();
 
-  const rides: DidiRideHandoff[] = active.map((participant) => {
-    const est = commuteByLabel.get(participant.displayLabel);
-    const leadMinutes = Math.min(75, Math.max(25, (est?.approxDriveMinutes ?? 20) + 15));
-    const suggestedBookingWindowStartIso = new Date(
-      startDate.getTime() - leadMinutes * 60_000,
-    ).toISOString();
+  return {
+    kind: 'didi_ride_handoff',
+    participantId: participant.id,
+    participantLabel: participant.displayLabel,
+    role: participant.role,
+    destinationName: proposal.venue.name,
+    destinationCity: proposal.venue.city,
+    ...(proposal.venue.address ? { destinationAddress: proposal.venue.address } : {}),
+    ...(proposal.venue.lat !== undefined ? { destinationLat: proposal.venue.lat } : {}),
+    ...(proposal.venue.lng !== undefined ? { destinationLng: proposal.venue.lng } : {}),
+    ...(participant.approxArea?.city ? { originApproxCity: participant.approxArea.city } : {}),
+    ...(participant.approxArea?.district ? { originApproxDistrict: participant.approxArea.district } : {}),
+    targetArrivalIso: proposal.start,
+    suggestedBookingWindowStartIso,
+    recommendedTool: 'action_BookDidiImmediateRide',
+  };
+}
 
-    return {
-      kind: 'didi_ride_handoff',
-      participantId: participant.id,
-      participantLabel: participant.displayLabel,
-      role: participant.role,
-      destinationName: proposal.venue.name,
-      destinationCity: proposal.venue.city,
-      ...(proposal.venue.address ? { destinationAddress: proposal.venue.address } : {}),
-      ...(proposal.venue.lat !== undefined ? { destinationLat: proposal.venue.lat } : {}),
-      ...(proposal.venue.lng !== undefined ? { destinationLng: proposal.venue.lng } : {}),
-      ...(participant.approxArea?.city ? { originApproxCity: participant.approxArea.city } : {}),
-      ...(participant.approxArea?.district ? { originApproxDistrict: participant.approxArea.district } : {}),
-      targetArrivalIso: proposal.start,
-      suggestedBookingWindowStartIso,
-      recommendedTool: 'action_BookDidiImmediateRide',
-    };
-  });
-
-  return { restaurant, rides };
+/**
+ * Builds the shared persisted handoffs payload stored on `CoordinationSession.handoffsJson`.
+ * Stores ONLY the shared restaurant booking handoff (`rides: []`) so no participant's private
+ * `originApproxCity` / `originApproxDistrict` is ever persisted in shared org-visible JSON.
+ */
+export function buildCoordinationHandoffs(input: {
+  proposal: DinnerProposal;
+  participants: readonly SolverParticipantInput[];
+}): CoordinationHandoffs {
+  const active = input.participants.filter((p) => !p.declined);
+  return {
+    restaurant: buildSharedRestaurantHandoff({
+      proposal: input.proposal,
+      activeParticipantCount: active.length,
+    }),
+    rides: [],
+  };
 }

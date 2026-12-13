@@ -683,7 +683,8 @@ test('End-to-end 4-participant dinner negotiation across Inbox, Federated A2A Pu
     assert.ok(top.respectedExclusions.includes('Shellfish'));
     assert.match(top.termsDigest, /^[a-f0-9]{64}$/);
     assert.ok(top.commuteSummary.midpoint);
-    assert.equal(top.commuteSummary.participants.length, 4);
+    assert.equal(top.commuteSummary.participantCount, 4);
+    assert.equal(top.commuteSummary.participants.length, 1, 'Viewer sees only their own commute estimate');
 
     // Mismatched termsDigest must be rejected!
     await assert.rejects(
@@ -718,10 +719,11 @@ test('End-to-end 4-participant dinner negotiation across Inbox, Federated A2A Pu
     assert.equal(finalGuest.myRideHandoff?.destinationName, 'Cloud Yunnan Kitchen');
     assert.equal(finalGuest.myRideHandoff?.recommendedTool, 'action_BookDidiImmediateRide');
 
-    // Verify full host session view has all 4 Route 1 DiDi ride handoffs and valid RFC 5545 .ics!
+    // Verify host session view derives strictly Alice's own Route 1 DiDi ride handoff (zero peer origins leaked) and valid RFC 5545 .ics!
     const finalHost = await service.getCoordinationSession(alice, created.session.id);
     assert.equal(finalHost.status, 'confirmed');
-    assert.equal(finalHost.handoffs?.rides.length, 4);
+    assert.equal(finalHost.handoffs?.rides.length, 1);
+    assert.equal(finalHost.handoffs?.rides[0]?.participantId, finalHost.myParticipantId);
     const ics = finalHost.icsContent!;
     assert.ok(ics.startsWith('BEGIN:VCALENDAR\r\n'));
     assert.ok(ics.includes('BEGIN:VEVENT\r\n'));
@@ -947,7 +949,8 @@ test('Live MCP HTTP /mcp peer_* tools and /.well-known/agent-card.json peerCoord
     assert.equal(confirmed.status, 'confirmed');
     assert.ok(confirmed.icsContent.includes('BEGIN:VCALENDAR'));
     assert.equal(confirmed.handoffs.restaurant.venueName, 'Lotus Garden');
-    assert.equal(confirmed.handoffs.rides.length, 2);
+    assert.equal(confirmed.handoffs.rides.length, 1, 'Viewer sees strictly their own ride handoff');
+    assert.equal(confirmed.handoffs.rides[0].participantId, confirmed.myParticipantId);
 
     // Create a second session and verify host-only cancel via MCP.
     const cancelTarget = parseToolJson(

@@ -37,6 +37,7 @@ import {
   toLegacyParticipantRole,
 } from './functions.js';
 import { dispatchPeerA2aPush, validatePeerEndpoints, type PeerA2aInquiryPayload } from './push.js';
+import { buildParticipantRideHandoff, buildViewerCommuteEstimate } from './solver.js';
 import {
   DEFAULT_PEER_CAPABILITIES,
   acceptPeerInviteInputSchema,
@@ -59,9 +60,11 @@ import {
   type ComputeCoordinationProposalsInput,
   type ConfirmCoordinationProposalInput,
   type ConfirmGuestCoordinationProposalInput,
+  type CoordinationHandoffs,
   type CoordinationParticipantView,
   type CoordinationSessionView,
   type CreatePeerInviteInput,
+  type DinnerProposal,
   type DiscoverPeerAgentsInput,
   type GuestCoordinationView,
   type GuestInviteLink,
@@ -134,6 +137,49 @@ function sortParticipantObjects(
   );
 }
 
+function projectProposalsForViewer(
+  rawProposals: readonly DinnerProposal[],
+  viewerParticipant: CoordinationParticipantObject | null,
+): DinnerProposal[] {
+  return rawProposals.map((proposal) => {
+    const ownEstimate = viewerParticipant
+      ? buildViewerCommuteEstimate(proposal.venue, {
+          displayLabel: viewerParticipant.displayName,
+          approxArea: viewerParticipant.approxArea ?? null,
+        })
+      : null;
+    return {
+      ...proposal,
+      commuteSummary: {
+        ...(proposal.commuteSummary.midpoint ? { midpoint: proposal.commuteSummary.midpoint } : {}),
+        ...(proposal.commuteSummary.averageKm !== undefined
+          ? { averageKm: proposal.commuteSummary.averageKm }
+          : {}),
+        ...(proposal.commuteSummary.maxKm !== undefined ? { maxKm: proposal.commuteSummary.maxKm } : {}),
+        ...(proposal.commuteSummary.participantCount !== undefined
+          ? { participantCount: proposal.commuteSummary.participantCount }
+          : {}),
+        participants: ownEstimate ? [ownEstimate] : [],
+      },
+    };
+  });
+}
+
+function findConfirmedProposal(
+  session: CoordinationSessionObject,
+  proposals: readonly DinnerProposal[],
+): DinnerProposal | null {
+  return (
+    (session.confirmedTermsDigest
+      ? proposals.find((p) => p.termsDigest === session.confirmedTermsDigest)
+      : undefined) ??
+    (session.confirmedProposalIndex !== null && session.confirmedProposalIndex !== undefined
+      ? proposals.find((p) => p.proposalIndex === session.confirmedProposalIndex)
+      : undefined) ??
+    null
+  );
+}
+
 function toSessionView(
   session: CoordinationSessionObject,
   participants: readonly CoordinationParticipantObject[],
@@ -141,8 +187,30 @@ function toSessionView(
 ): CoordinationSessionView {
   const ordered = sortParticipantObjects(participants);
   const selfRow = ordered.find((p) => p.participantOwner === viewerOwner) ?? null;
-  const proposals = parseSessionProposals(session.proposalsJson);
-  const handoffs = parseSessionHandoffs(session.handoffsJson);
+  const proposals = projectProposalsForViewer(parseSessionProposals(session.proposalsJson), selfRow);
+  const storedHandoffs = parseSessionHandoffs(session.handoffsJson);
+  const confirmedProposal = findConfirmedProposal(session, proposals);
+  let handoffs: CoordinationHandoffs | null = null;
+  if (storedHandoffs?.restaurant) {
+    const ownRide =
+      selfRow && selfRow.responseStatus !== 'declined' && confirmedProposal
+        ? [
+            buildParticipantRideHandoff({
+              proposal: confirmedProposal,
+              participant: {
+                id: selfRow.id,
+                displayLabel: selfRow.displayName,
+                role: toLegacyParticipantRole(selfRow.role),
+                approxArea: selfRow.approxArea ?? null,
+              },
+            }),
+          ]
+        : [];
+    handoffs = {
+      restaurant: storedHandoffs.restaurant,
+      rides: ownRide,
+    };
+  }
 
   const participantViews: CoordinationParticipantView[] = ordered.map((p) => {
     const isSelf = p.participantOwner === viewerOwner;
@@ -200,9 +268,21 @@ function toGuestView(
   guestRow: CoordinationParticipantObject,
 ): GuestCoordinationView {
   const ordered = sortParticipantObjects(participants);
-  const proposals = parseSessionProposals(session.proposalsJson);
-  const handoffs = parseSessionHandoffs(session.handoffsJson);
-  const myRideHandoff = handoffs?.rides.find((ride) => ride.participantId === guestRow.id) ?? null;
+  const proposals = projectProposalsForViewer(parseSessionProposals(session.proposalsJson), guestRow);
+  const storedHandoffs = parseSessionHandoffs(session.handoffsJson);
+  const confirmedProposal = findConfirmedProposal(session, proposals);
+  const myRideHandoff =
+    storedHandoffs?.restaurant && guestRow.responseStatus !== 'declined' && confirmedProposal
+      ? buildParticipantRideHandoff({
+          proposal: confirmedProposal,
+          participant: {
+            id: guestRow.id,
+            displayLabel: guestRow.displayName,
+            role: 'guest',
+            approxArea: guestRow.approxArea ?? null,
+          },
+        })
+      : null;
 
   return {
     sessionId: session.id,
@@ -235,10 +315,28 @@ function toGuestView(
     confirmedProposalIndex: session.confirmedProposalIndex ?? null,
     confirmedTermsDigest: session.confirmedTermsDigest ?? null,
     icsContent: session.icsPayload ?? null,
-    restaurantHandoff: handoffs?.restaurant ?? null,
+    restaurantHandoff: storedHandoffs?.restaurant ?? null,
     myRideHandoff,
     expiresAt: session.expiresAt,
   };
+}
+
+async function queryAllObjects<T>(
+  graph: Objects,
+  query: Parameters<Objects['query']>[0],
+  maxPages = 50,
+): Promise<T[]> {
+  const collected: T[] = [];
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    const page = await graph.query({ ...query, limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const item of page.items) {
+      collected.push(item.properties as T);
+    }
+    if (!page.cursor) break;
+    cursor = page.cursor;
+  }
+  return collected;
 }
 
 /**
@@ -571,8 +669,19 @@ export class PeerA2AService {
 
     const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
     const expectedPairOrg = pairOrgId(owner, target.owner);
-    if (target.discoverability !== 'contacts_only' && !access.canReadScope(`org:${expectedPairOrg}`)) {
-      throw new NotFound('Peer handle is unavailable for direct connection requests');
+    if (target.discoverability !== 'contacts_only') {
+      let alreadyAccepted = false;
+      if (access.canReadScope(`org:${expectedPairOrg}`)) {
+        const existingAccepted = await new Objects(this.db, model, access.forOrganization(expectedPairOrg)).query({
+          type: peerConnectionType,
+          where: { status: 'accepted' },
+          limit: 1,
+        });
+        alreadyAccepted = existingAccepted.items.length > 0;
+      }
+      if (!alreadyAccepted) {
+        throw new NotFound('Peer handle is unavailable for direct connection requests');
+      }
     }
 
     const orgId = await this.ensurePairOrganization(access, target.owner);
@@ -676,8 +785,10 @@ export class PeerA2AService {
   async listPeerConnections(owner: string): Promise<PeerConnectionView[]> {
     const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
 
-    const page = await new Objects(this.db, model, access).query({ type: peerConnectionType, limit: 100 });
-    const connections = page.items.map((item) => item.properties as PeerConnectionObject);
+    const connections = await queryAllObjects<PeerConnectionObject>(
+      new Objects(this.db, model, access),
+      { type: peerConnectionType },
+    );
 
     const acceptedPeerOwners = connections
       .filter((c) => c.status === 'accepted')
@@ -731,12 +842,10 @@ export class PeerA2AService {
     const input = discoverPeerAgentsInputSchema.parse(rawInput);
     const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
 
-    const page = await new Objects(this.db, model, access).query({
-      type: peerConnectionType,
-      where: { status: 'accepted' },
-      limit: 100,
-    });
-    const accepted = page.items.map((item) => item.properties as PeerConnectionObject);
+    const accepted = await queryAllObjects<PeerConnectionObject>(
+      new Objects(this.db, model, access),
+      { type: peerConnectionType, where: { status: 'accepted' } },
+    );
 
     const peerOwners = accepted.map((c) => (c.ownerA === owner ? c.ownerB : c.ownerA));
     const cards = await this.readConnectedProfileCards(owner, peerOwners);
@@ -865,12 +974,9 @@ export class PeerA2AService {
       members: orgMembers,
     });
 
-    const dwellSeconds = Math.max(
-      1,
-      Math.min(31 * 86400, Math.ceil((expiresAt.getTime() - now.getTime()) / 1000)),
-    );
     await ensureCoordinationSessionExpiryRules(this.db, this.metadata, this.actions, access, orgId, {
-      dwellSeconds,
+      expiresAt,
+      now,
     });
 
     const orgAccess = access.forOrganization(orgId);
@@ -970,14 +1076,24 @@ export class PeerA2AService {
       );
 
       const graph = new Objects(this.db, model, orgAccess);
-      const updatedAt = this.nowFn().toISOString();
       for (const outcome of pushOutcomes) {
         const participant = participantByOwner.get(outcome.peerOwner);
         if (!participant) continue;
-        await graph.edit(participant.ref, participant.revision, {
-          pushStatus: outcome.result.status,
-          updatedAt,
-        });
+        // P2-9: Re-read latest participant revision and handle revision Conflicts non-fatally so
+        // concurrent peer responses during Mode-2 HTTP push never abort post-commit or drop guestInvites.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const latest = await graph.read(participant.ref);
+            await graph.edit(latest.ref, latest.revision, {
+              pushStatus: outcome.result.status,
+              updatedAt: this.nowFn().toISOString(),
+            });
+            break;
+          } catch (error) {
+            if (error instanceof Conflict && attempt === 0) continue;
+            break;
+          }
+        }
       }
     }
 
@@ -988,10 +1104,17 @@ export class PeerA2AService {
   async listPendingCoordinations(owner: string): Promise<CoordinationSessionView[]> {
     const [access, model] = await Promise.all([this.loadOwnerAccess(owner), this.activeModel()]);
     const graph = new Objects(this.db, model, access);
-    const page = await graph.query({ type: coordinationSessionType, limit: 100 });
-    const activeSessions = page.items
-      .map((item) => item.properties as CoordinationSessionObject)
-      .filter((s) => s.status === 'collecting' || s.status === 'proposed' || s.status === 'confirmed')
+    const activeSessions = (
+      await queryAllObjects<CoordinationSessionObject>(graph, {
+        type: coordinationSessionType,
+        filter: {
+          op: 'in',
+          property: 'status',
+          values: ['collecting', 'proposed', 'confirmed'],
+        },
+        orderBy: [{ property: 'updatedAt', direction: 'desc' }],
+      })
+    )
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, 50);
 
@@ -1073,16 +1196,21 @@ export class PeerA2AService {
     const linked = await graph.follow(sessionRef, 'participants', coordinationSessionType, 100);
     const participants = linked.map((item) => item.properties as CoordinationParticipantObject);
     const allResponded = participants.every((p) => p.responseStatus !== 'invited');
-    const hasActive = participants.some((p) => p.responseStatus !== 'declined');
+    const activeParticipants = participants.filter((p) => p.responseStatus !== 'declined');
+    const hasNonOrganizerActive = activeParticipants.some((p) => p.role !== 'organizer');
 
-    if (allResponded && hasActive) {
-      await this.actions.apply(
-        orgAccess,
-        model,
-        peerCoordinationActions.computeProposals,
-        { session: sessionRef },
-        `peer-autocompute:${randomUUID()}`,
-      );
+    if (allResponded && activeParticipants.length >= 2 && hasNonOrganizerActive) {
+      try {
+        await this.actions.apply(
+          orgAccess,
+          model,
+          peerCoordinationActions.computeProposals,
+          { session: sessionRef },
+          `peer-autocompute:${randomUUID()}`,
+        );
+      } catch (error) {
+        if (!(error instanceof Conflict)) throw error;
+      }
     }
 
     return this.getCoordinationSession(owner, input.sessionId);
@@ -1306,16 +1434,21 @@ export class PeerA2AService {
       const linked = await graph.follow(sessionRef, 'participants', coordinationSessionType, 100);
       const participants = linked.map((item) => item.properties as CoordinationParticipantObject);
       const allResponded = participants.every((p) => p.responseStatus !== 'invited');
-      const hasActive = participants.some((p) => p.responseStatus !== 'declined');
+      const activeParticipants = participants.filter((p) => p.responseStatus !== 'declined');
+      const hasNonOrganizerActive = activeParticipants.some((p) => p.role !== 'organizer');
 
-      if (allResponded && hasActive) {
-        await this.actions.apply(
-          guestOrgAccess,
-          model,
-          peerCoordinationActions.computeProposals,
-          { session: sessionRef },
-          `peer-guest-autocompute:${randomUUID()}`,
-        );
+      if (allResponded && activeParticipants.length >= 2 && hasNonOrganizerActive) {
+        try {
+          await this.actions.apply(
+            guestOrgAccess,
+            model,
+            peerCoordinationActions.computeProposals,
+            { session: sessionRef },
+            `peer-guest-autocompute:${randomUUID()}`,
+          );
+        } catch (error) {
+          if (!(error instanceof Conflict)) throw error;
+        }
       }
     });
 

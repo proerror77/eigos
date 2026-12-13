@@ -440,7 +440,7 @@ test('ZERO-MOCK dual-process PG17 (non-privileged VM role + RLS) + Gateway + app
   await setGrants(adminDb, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
   const deployAccess = await Access.load(adminDb, { owner: 'deployment', scopes: [] });
   const published = await metadata.publish(businessDefinition, bindings, deployAccess);
-  assert.equal(published.document.version, '67');
+  assert.equal(published.document.version, businessDefinition.version);
 
   await installOwnerIsolation(adminDb);
   await adminDb.query(
