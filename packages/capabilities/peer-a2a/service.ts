@@ -21,6 +21,7 @@ import {
 import type { ObjectRef } from '../../ontology/schema.js';
 import { Access } from '../../runtime/access.js';
 import { Actions } from '../../runtime/actions.js';
+import type { ComputeRegistry } from '../../runtime/compute-registry.js';
 import type { Database } from '../../runtime/database.js';
 import { Functions } from '../../runtime/functions.js';
 import { Metadata, type PublishedOntology } from '../../runtime/metadata.js';
@@ -107,6 +108,8 @@ export interface PeerA2AServiceOptions {
   /** @deprecated Prefer `venueDiscovery`; kept for backward compatibility. */
   venueProvider?: PeerVenueProvider;
   metadata?: Metadata;
+  getFunctions?: () => Functions | undefined;
+  computeRegistry?: ComputeRegistry;
   now?: () => Date;
 }
 
@@ -382,15 +385,23 @@ export class PeerA2AService {
     this.nowFn = options.now ?? (() => new Date());
     this.metadata = options.metadata ?? new Metadata(db);
     this.organizations = new Organizations(db);
-    const functions = new Functions(
+    let selfFunctions: Functions;
+    selfFunctions = new Functions(
       peerA2AFunctions(db, {
         allowLoopbackHttp: this.allowLoopbackHttp,
         venueDiscovery: this.venueDiscovery,
+        getFunctions: () => options.getFunctions?.() ?? selfFunctions,
         now: this.nowFn,
       }),
       peerCoordinationDefinition.functionTypes,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      options.computeRegistry ? { db, computeRegistry: options.computeRegistry } : undefined,
     );
-    this.actions = new Actions(db, functions);
+    this.actions = new Actions(db, selfFunctions);
   }
 
   private get schema(): string {

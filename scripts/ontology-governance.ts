@@ -211,6 +211,7 @@ export const HIDDEN_PROVENANCE_PROPERTIES = new Set<string>([
   'lastModelName',
   'lastModelVersion',
   'lastModelBindingId',
+  'lastRankedCandidatesJson',
 ]);
 
 const REQUIRED_INTERFACE_IMPLEMENTATIONS: ReadonlyArray<{ objectType: string; interfaceType: string }> = [

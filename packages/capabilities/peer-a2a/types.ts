@@ -142,6 +142,7 @@ export const venueCandidateSchema = z.strictObject({
   estimatedPerPersonMinor: z.number().int().min(0).max(10_000_000),
   currency: z.string().trim().min(3).max(8).optional(),
   rating: z.number().finite().min(0).max(5).optional(),
+  reviewCount: z.number().int().min(0).max(10_000_000).optional(),
   lat: z.number().finite().min(-90).max(90).optional(),
   lng: z.number().finite().min(-180).max(180).optional(),
   provider: z.string().trim().min(1).max(40).optional(),
@@ -328,6 +329,7 @@ export interface ProposalVenueSummary {
   address?: string;
   cuisines: string[];
   rating?: number;
+  reviewCount?: number;
   lat?: number;
   lng?: number;
   provider?: string;

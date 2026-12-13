@@ -1,0 +1,1765 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { createApp } from '../apps/gateway/app.js';
+import { jwtVerifier } from '../apps/gateway/auth.js';
+import {
+  HEALTH_ROUTE,
+  MODEL_KEY_MULTILEG,
+  MODEL_KEY_PEER_DINNER,
+  PEER_DINNER_HEALTH_ROUTE,
+  PEER_DINNER_PREDICT_ROUTE,
+  PEER_DINNER_RELOAD_ROUTE,
+} from '../apps/compute-ml/server.js';
+import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
+import {
+  DEFAULT_PEER_DINNER_ENDPOINT_NAME,
+  DEFAULT_PEER_DINNER_MODEL_NAME,
+  PEER_DINNER_FEATURE_NAMES,
+  PEER_DINNER_FEATURE_SPEC_DIGEST,
+  generateBootstrapPeerDinnerDataset,
+  trainPeerDinnerRankerModel,
+} from '../packages/capabilities/peer-a2a/dinner-ranker-model.js';
+import { hashPeerSecretToken, peerA2AFunctions } from '../packages/capabilities/peer-a2a/functions.js';
+import { ensurePeerA2ATables } from '../packages/capabilities/peer-a2a/schema.js';
+import { PeerA2AService } from '../packages/capabilities/peer-a2a/service.js';
+import type { VenueCandidate } from '../packages/capabilities/peer-a2a/types.js';
+import {
+  generateBootstrapReplanDataset,
+  trainReplanRankerModel,
+} from '../packages/capabilities/scheduling/multi-leg-replan-model.js';
+import { readConfig } from '../packages/core/config.js';
+import { digest } from '../packages/core/identity.js';
+import {
+  multiLegTripActions,
+  multiLegTripFunctionNames,
+  multiLegTripType,
+  rankMultiLegTripReplansResultSchema,
+  type CreateMultiLegTripInput,
+} from '../packages/ontology/multi-leg-trip.js';
+import { Ontology } from '../packages/ontology/model.js';
+import {
+  PEER_DINNER_ML_ORG_ID,
+  PEER_GUEST_ACTOR,
+  PEER_SOLVER_ACTOR,
+  coordOrgId,
+  coordinationSessionType,
+  pairOrgId,
+  peerCoordinationActions,
+  peerCoordinationDefinition,
+  peerCoordinationFunctionNames,
+  rankCoordinationDinnerProposalsResultSchema,
+  type CoordinationSessionObject,
+} from '../packages/ontology/peer-a2a.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Actions } from '../packages/runtime/actions.js';
+import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
+import {
+  ComputeRegistry,
+  type ComputeInvocationRecord,
+  type PredictionOutcomeRecord,
+} from '../packages/runtime/compute-registry.js';
+import { Database } from '../packages/runtime/database.js';
+import { Functions } from '../packages/runtime/functions.js';
+import { canReuseProjectionInPlace, Metadata, type PublishedOntology } from '../packages/runtime/metadata.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { Organizations } from '../packages/runtime/organizations.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { OntologyClient, OntologyHttpError } from '../packages/sdk/client.js';
+import {
+  COORDINATION_SESSION_EXPIRY_RULE_NAMES,
+  ensureCoordinationSessionExpiryRules,
+} from '../packages/solutions/eigos/automations.js';
+import { businessDefinition } from '../packages/solutions/eigos/definition.js';
+import { eigosInstallation } from '../packages/solutions/eigos/installation.js';
+import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
+import { runBootstrapMultilegMlLoop } from '../scripts/ml/bootstrap-multileg-ml-loop.js';
+import {
+  runBootstrapPeerDinnerMlLoop,
+  runRetrainPeerDinnerMlLoop,
+  runRollbackPeerDinnerMlLoop,
+} from '../scripts/ml/bootstrap-peer-dinner-ml-loop.js';
+import { portalEnv } from './account-env.js';
+import { fakeIdentityProvider } from './account-harness.js';
+
+const baseDbUrl = process.env.EIGOS_TEST_DATABASE_URL!;
+
+interface SpawnedComputeProcess {
+  child: ChildProcess;
+  baseUrl: string;
+  port: number;
+  readyPayload: Record<string, unknown>;
+  stop: () => Promise<void>;
+}
+
+async function spawnComputeServer(envOverrides: Record<string, string>): Promise<SpawnedComputeProcess> {
+  const child = spawn(process.execPath, ['--import', 'tsx', 'apps/compute-ml/main.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      EIGOS_ML_COMPUTE_HOST: '127.0.0.1',
+      EIGOS_ML_COMPUTE_PORT: '0',
+      ...envOverrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  let stderrBuf = '';
+
+  const readyPayload = await new Promise<Record<string, unknown>>((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => {
+      rejectReady(new Error(`Compute server startup timeout. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+    }, 15_000);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      for (const line of stdoutBuf.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (parsed.event === 'compute_ml_ready' && typeof parsed.baseUrl === 'string') {
+            clearTimeout(timer);
+            resolveReady(parsed);
+            return;
+          }
+        } catch {
+          // Wait for complete JSON line
+        }
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      rejectReady(new Error(`Compute server exited early (code=${code}). stderr=${stderrBuf}`));
+    });
+  });
+
+  const stop = async () => {
+    if (child.exitCode !== null) return;
+    await new Promise<void>((resolveExit) => {
+      const killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+      }, 5_000);
+      child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolveExit();
+      });
+      child.kill('SIGTERM');
+    });
+  };
+
+  return {
+    child,
+    baseUrl: String(readyPayload.baseUrl),
+    port: Number(readyPayload.port),
+    readyPayload,
+    stop,
+  };
+}
+
+function closeConnectionFetch(input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('connection')) {
+    headers.set('connection', 'close');
+  }
+  return fetch(input, { ...init, headers });
+}
+
+async function fetchJsonHealth(url: string): Promise<{
+  status: number;
+  activeHeader: string | null;
+  body: Record<string, unknown>;
+}> {
+  const res = await closeConnectionFetch(url);
+  const body = (await res.json()) as Record<string, unknown>;
+  return {
+    status: res.status,
+    activeHeader: res.headers.get('x-mdn-active-model-digest'),
+    body,
+  };
+}
+
+function makeVenueCandidates(): VenueCandidate[] {
+  return [
+    {
+      id: 'venue-central-fair',
+      name: 'JingAn Central Cantonese Bistro',
+      city: 'Shanghai',
+      district: 'JingAn',
+      address: '888 Nanjing West Rd',
+      cuisines: ['Cantonese', 'Dim Sum'],
+      allergens: [],
+      tags: ['quiet', 'private-room'],
+      estimatedPerPersonMinor: 24_000,
+      currency: 'CNY',
+      rating: 4.8,
+      reviewCount: 2400,
+      lat: 31.23,
+      lng: 121.46,
+      provider: 'amap_test',
+      bookingUrl: 'https://ditu.amap.com/place/B001',
+    },
+    {
+      id: 'venue-budget-japanese',
+      name: 'Xintiandi Izakaya Bar',
+      city: 'Shanghai',
+      district: 'Huangpu',
+      address: '123 Madang Rd',
+      cuisines: ['Japanese', 'Izakaya'],
+      allergens: [],
+      tags: ['casual'],
+      estimatedPerPersonMinor: 19_000,
+      currency: 'CNY',
+      rating: 4.5,
+      reviewCount: 820,
+      lat: 31.22,
+      lng: 121.48,
+      provider: 'amap_test',
+      bookingUrl: 'https://ditu.amap.com/place/B002',
+    },
+    {
+      id: 'venue-lopsided-gourmet',
+      name: 'Pudong Lujiazui Sky Pavilion',
+      city: 'Shanghai',
+      district: 'Pudong',
+      address: '1 Century Ave',
+      cuisines: ['Cantonese', 'Shanghainese'],
+      allergens: [],
+      tags: ['view'],
+      estimatedPerPersonMinor: 29_000,
+      currency: 'CNY',
+      rating: 4.9,
+      reviewCount: 3800,
+      lat: 31.24,
+      lng: 121.54,
+      provider: 'amap_test',
+      bookingUrl: 'https://ditu.amap.com/place/B003',
+    },
+    {
+      id: 'venue-far-sichuan',
+      name: 'Hongqiao Spice House',
+      city: 'Shanghai',
+      district: 'Changning',
+      address: '500 Hongqiao Rd',
+      cuisines: ['Sichuan'],
+      allergens: [],
+      tags: ['spicy'],
+      estimatedPerPersonMinor: 18_000,
+      currency: 'CNY',
+      rating: 4.2,
+      reviewCount: 150,
+      lat: 31.20,
+      lng: 121.38,
+      provider: 'amap_test',
+      bookingUrl: 'https://ditu.amap.com/place/B004',
+    },
+  ];
+}
+
+function buildMultiLegTripInput(tripId: string): CreateMultiLegTripInput & { id: string } {
+  return {
+    id: tripId,
+    title: `Coexistence MultiLegTrip (${tripId})`,
+    homeTimeZone: 'Asia/Tokyo',
+    startDate: '2027-08-14',
+    endDate: '2027-08-16',
+    legs: [
+      {
+        legId: 'flight-1',
+        kind: 'flight',
+        title: 'ANA NH985 HND -> ITM',
+        city: 'Osaka',
+        originCity: 'Tokyo',
+        destinationCity: 'Osaka',
+        startAt: '2027-08-14T15:30:00+09:00',
+        endAt: '2027-08-14T16:45:00+09:00',
+        minBufferAfterMinutes: 45,
+        bookingStatus: 'booked',
+        externalRef: { provider: 'Fliggy', flightNumber: 'NH985', departureAirport: 'HND', arrivalAirport: 'ITM' },
+      },
+      {
+        legId: 'transfer-1',
+        kind: 'transfer',
+        title: 'DiDi ITM -> Hotel',
+        city: 'Osaka',
+        originCity: 'Osaka',
+        destinationCity: 'Osaka',
+        startAt: '2027-08-14T17:30:00+09:00',
+        endAt: '2027-08-14T18:15:00+09:00',
+        minBufferAfterMinutes: 15,
+        bookingStatus: 'handoff_ready',
+      },
+      {
+        legId: 'hotel-1',
+        kind: 'hotel',
+        title: 'Conrad Osaka',
+        city: 'Osaka',
+        startAt: '2027-08-14T15:00:00+09:00',
+        endAt: '2027-08-16T11:00:00+09:00',
+        bookingStatus: 'booked',
+        externalRef: {
+          provider: 'Fliggy',
+          hotelName: 'Conrad Osaka',
+          latestCheckInAt: '2027-08-14T20:00:00+09:00',
+        },
+      },
+      {
+        legId: 'dinner-1',
+        kind: 'dinner',
+        title: 'Peer Dinner Osaka',
+        city: 'Osaka',
+        startAt: '2027-08-14T19:00:00+09:00',
+        endAt: '2027-08-14T20:45:00+09:00',
+        minBufferAfterMinutes: 15,
+        bookingStatus: 'booked',
+        externalRef: { provider: 'PeerA2A', venueName: 'Sushi Harasho', coordinationSessionId: `coord-${tripId}` },
+      },
+    ],
+  };
+}
+
+test('Eigos v68 -> v69 preserves canReuseProjectionInPlace and production createApp fails closed on loopback compute URL', async (t) => {
+  const schema = 'eigos_peer_ml_ssrf_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const db = new Database(baseDbUrl, schema);
+  let server: ReturnType<ReturnType<typeof createApp>['app']['listen']> | undefined;
+
+  t.after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await db.close();
+  });
+
+  await db.query(`CREATE SCHEMA "${schema}"`);
+  await db.initialize();
+  await ensureAccountProviderCredentialsTable(db);
+  await ensurePeerA2ATables(db);
+
+  const installation = await eigosInstallation();
+  const metadata = new Metadata(db, installation.model.document.id);
+  const bindings = installation.assemble(db);
+  await setGrants(db, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
+  const deployAccess = await Access.load(db, { owner: 'deployment', scopes: [] });
+  const published = await metadata.publish(businessDefinition, bindings, deployAccess);
+
+  // Verify v68 -> v69 backward-compatible optional hidden ML provenance additions preserve in-place projection reuse
+  const preV69Def = structuredClone(businessDefinition);
+  preV69Def.version = '68';
+  const v68Session = preV69Def.objectTypes.find((o) => o.apiName === coordinationSessionType);
+  assert.ok(v68Session, 'Expected CoordinationSession object type in businessDefinition');
+  for (const field of [
+    'lastComputeInvocationId',
+    'lastModelArtifactDigest',
+    'lastModelName',
+    'lastModelVersion',
+    'lastModelBindingId',
+    'lastRankedCandidatesJson',
+  ]) {
+    delete v68Session.properties[field];
+  }
+  preV69Def.functionTypes = preV69Def.functionTypes.filter(
+    (fn) => fn.apiName !== peerCoordinationFunctionNames.rankDinnerProposals,
+  );
+  if (preV69Def.agentProfiles) {
+    for (const profile of preV69Def.agentProfiles) {
+      if (Array.isArray(profile.functions)) {
+        profile.functions = profile.functions.filter(
+          (fn) => fn !== peerCoordinationFunctionNames.rankDinnerProposals,
+        );
+      }
+      if (Array.isArray(profile.instructions)) {
+        for (const inst of profile.instructions) {
+          if (inst.function === peerCoordinationFunctionNames.rankDinnerProposals) {
+            delete inst.function;
+          }
+        }
+      }
+    }
+  }
+  const preV69Baseline = Object.assign(new Ontology(preV69Def), {
+    release: published.release,
+    projection: published.projection,
+    bindings: published.bindings,
+    runtimeId: published.runtimeId,
+  }) as unknown as PublishedOntology;
+  assert.equal(businessDefinition.version, '69');
+  assert.equal(
+    canReuseProjectionInPlace(preV69Baseline, new Ontology(businessDefinition)),
+    true,
+    'Eigos v68 -> v69 adding optional hidden ML provenance fields on CoordinationSession must preserve in-place projection reuse',
+  );
+
+  // Build production default createApp WITHOUT hostOptions.compute.allowLocalHttp
+  const config = readConfig(portalEnv);
+  const identity = await fakeIdentityProvider(config);
+  const operatorSub = 'peer-ml-ssrf-op';
+  const operatorOwner = digest([config.OAUTH_ISSUER!, identity.tenant, operatorSub]);
+  await setGrants(db, operatorOwner, [
+    ...businessGrants(published),
+    { resource: 'Eigos', permission: 'view_definition' },
+    { resource: 'Eigos', permission: 'edit_definition' },
+    { resource: 'Eigos', permission: 'manage_definition' },
+  ]);
+
+  const gateway = createApp(
+    config,
+    db,
+    async () => {
+      throw new Error('Not used in SSRF boundary test');
+    },
+    jwtVerifier(config.OAUTH_ISSUER!, config.PUBLIC_URL, identity.jwks, config.OAUTH_TENANT_CLAIM, config.PUBLIC_URL + '/mcp'),
+  );
+  server = gateway.app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server!.once('listening', resolve));
+  const addr = server.address() as AddressInfo;
+  const gatewayUrl = `http://127.0.0.1:${addr.port}`;
+  const token = await identity.sign(
+    {
+      [config.OAUTH_TENANT_CLAIM]: identity.tenant,
+      azp: 'existing-client',
+      scope: 'ontology:read ontology:write tasks:read tasks:write',
+    },
+    operatorSub,
+    config.PUBLIC_URL,
+  );
+
+  const baseClient = new OntologyClient({ baseUrl: gatewayUrl, token, ontology: 'Eigos', fetch: closeConnectionFetch });
+  await baseClient.createOrganization({
+    id: PEER_DINNER_ML_ORG_ID,
+    displayName: 'Peer Dinner ML SSRF Test Org',
+    members: [{ memberOwner: PEER_SOLVER_ACTOR, role: 'editor' }],
+  });
+
+  const orgClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token,
+    ontology: 'Eigos',
+    organization: PEER_DINNER_ML_ORG_ID,
+    fetch: closeConnectionFetch,
+  });
+
+  await assert.rejects(
+    () =>
+      orgClient.registerComputeEndpoint({
+        name: DEFAULT_PEER_DINNER_ENDPOINT_NAME,
+        version: '1.0.0',
+        kind: 'ml_model',
+        executionMode: 'sync',
+        endpointUrl: `http://127.0.0.1:3271${PEER_DINNER_PREDICT_ROUTE}`,
+        reloadUrl: `http://127.0.0.1:3271${PEER_DINNER_RELOAD_ROUTE}`,
+        healthUrl: `http://127.0.0.1:3271${PEER_DINNER_HEALTH_ROUTE}`,
+        requireVerifiedReload: true,
+        boundFunctions: [peerCoordinationFunctionNames.rankDinnerProposals],
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 400,
+    'Default production createApp MUST reject loopback compute endpoint registration with HTTP 400',
+  );
+});
+
+test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed Loop, PSP Audit, Retrain/Rollback & Multi-Model Coexistence', async (t) => {
+  const schema = 'eigos_peer_ml_e2e_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const vmRole = 'eigos_p76_' + randomUUID().replaceAll('-', '').slice(0, 10);
+  const vmPassword = 'synthetic-vm-password-76';
+  const adminDb = new Database(baseDbUrl, schema);
+  let vmDb: Database | undefined;
+  let gatewayServer: ReturnType<ReturnType<typeof createApp>['app']['listen']> | undefined;
+  let computeProc: SpawnedComputeProcess | undefined;
+  const workDir = await mkdtemp(join(tmpdir(), 'eigos-peer-dinner-ml-76-'));
+  const artifactDir = join(workDir, 'ml-artifacts');
+
+  t.after(async () => {
+    if (gatewayServer) {
+      await new Promise<void>((resolve) => gatewayServer!.close(() => resolve()));
+    }
+    if (computeProc) await computeProc.stop().catch(() => {});
+    if (vmDb) await vmDb.close().catch(() => {});
+    await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`REVOKE USAGE ON SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`DROP ROLE IF EXISTS "${vmRole}"`).catch(() => {});
+    await adminDb.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await adminDb.close().catch(() => {});
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  // 1. Initialize PostgreSQL 17 schema, EIGOS v69, FORCE RLS, and non-privileged NOBYPASSRLS VM role
+  await adminDb.query(`CREATE SCHEMA "${schema}"`);
+  await adminDb.initialize();
+  await initializeAutomation(adminDb);
+  await ensureAccountProviderCredentialsTable(adminDb);
+  await ensurePeerA2ATables(adminDb);
+
+  const installation = await eigosInstallation();
+  const adminMeta = new Metadata(adminDb, installation.model.document.id);
+  const adminBindings = installation.assemble(adminDb);
+  await setGrants(adminDb, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
+  const deployAccess = await Access.load(adminDb, { owner: 'deployment', scopes: [] });
+  const published = await adminMeta.publish(businessDefinition, adminBindings, deployAccess);
+  assert.equal(published.document.version, businessDefinition.version);
+
+  await installOwnerIsolation(adminDb);
+  await adminDb.query(
+    `CREATE ROLE "${vmRole}" LOGIN PASSWORD '${vmPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+  );
+  await adminDb.transaction((client) => grantVmRuntime(adminDb, vmRole, client));
+
+  const config = readConfig(portalEnv);
+  const identity = await fakeIdentityProvider(config);
+  const opSub = 'peer-ml-operator-76';
+  const aliceSub = 'peer-ml-alice-secret-sub';
+  const bobSub = 'peer-ml-bob-secret-sub';
+  const outsiderSub = 'peer-ml-outsider-c';
+
+  const operator = digest([config.OAUTH_ISSUER!, identity.tenant, opSub]);
+  const alice = digest([config.OAUTH_ISSUER!, identity.tenant, aliceSub]);
+  const bob = digest([config.OAUTH_ISSUER!, identity.tenant, bobSub]);
+  const charlieOutsider = digest([config.OAUTH_ISSUER!, identity.tenant, outsiderSub]);
+
+  const operatorGrants = [
+    ...businessGrants(published),
+    { resource: 'Eigos', permission: 'view_definition' as const },
+    { resource: 'Eigos', permission: 'edit_definition' as const },
+    { resource: 'Eigos', permission: 'manage_definition' as const },
+  ];
+  const userGrants = [
+    ...businessGrants(published),
+    { resource: 'Eigos', permission: 'view_definition' as const },
+  ];
+  await setGrants(adminDb, operator, operatorGrants);
+  await setGrants(adminDb, alice, userGrants);
+  await setGrants(adminDb, bob, userGrants);
+  await setGrants(adminDb, charlieOutsider, userGrants);
+
+  const vmUrlObj = new URL(baseDbUrl);
+  vmUrlObj.username = vmRole;
+  vmUrlObj.password = vmPassword;
+  const vmUrl = vmUrlObj.href;
+  vmDb = new Database(vmUrl, schema, adminDb.runtimeId, vmUrl, true);
+  await assertOwnerIsolation(vmDb);
+
+  // 2. Train both immutable v1.0.0 artifacts (MultiLeg + Peer Dinner) and spawn SINGLE apps/compute-ml process!
+  const computeBearerToken = `eigos-ml-76-secret-${randomUUID()}`;
+  const multilegBoot = generateBootstrapReplanDataset(42, 60);
+  const multilegV1 = trainReplanRankerModel(multilegBoot.samples, {
+    modelVersion: '1.0.0',
+    seed: 42,
+    l2Lambda: 0.1,
+    cvFolds: 5,
+    trainedAt: '2026-12-13T00:00:00.000Z',
+  });
+  const peerBoot = generateBootstrapPeerDinnerDataset(42, 60);
+  const peerV1 = trainPeerDinnerRankerModel(peerBoot.samples, {
+    modelVersion: '1.0.0',
+    seed: 42,
+    l2Lambda: 0.1,
+    cvFolds: 5,
+    trainedAt: '2026-12-13T00:00:00.000Z',
+  });
+
+  mkdirSync(artifactDir, { recursive: true });
+  const multilegV1Path = join(artifactDir, 'replan-ranker-v1.0.0.json');
+  const peerV1Path = join(artifactDir, 'peer-dinner-ranker-v1.0.0.json');
+  await writeFile(multilegV1Path, JSON.stringify(multilegV1, null, 2) + '\n', 'utf8');
+  await writeFile(peerV1Path, JSON.stringify(peerV1, null, 2) + '\n', 'utf8');
+
+  computeProc = await spawnComputeServer({
+    EIGOS_ML_ARTIFACT_DIR: artifactDir,
+    EIGOS_ML_ARTIFACT_PATH: multilegV1Path,
+    EIGOS_ML_ARTIFACT_DIGEST: multilegV1.artifactDigest,
+    EIGOS_PEER_DINNER_ARTIFACT_PATH: peerV1Path,
+    EIGOS_PEER_DINNER_ARTIFACT_DIGEST: peerV1.artifactDigest,
+    EIGOS_ML_COMPUTE_TOKEN: computeBearerToken,
+  });
+
+  // Verify initial multi-model health endpoint exposes BOTH models with independent immutable digests!
+  const initialHealth = await fetchJsonHealth(`${computeProc.baseUrl}${HEALTH_ROUTE}`);
+  assert.equal(initialHealth.status, 200);
+  assert.equal(initialHealth.activeHeader, multilegV1.artifactDigest);
+  const modelsMap = initialHealth.body.models as Record<string, Record<string, unknown>>;
+  assert.equal(modelsMap[MODEL_KEY_MULTILEG]?.activeArtifactDigest, multilegV1.artifactDigest);
+  assert.equal(modelsMap[MODEL_KEY_PEER_DINNER]?.activeArtifactDigest, peerV1.artifactDigest);
+
+  const peerHealth = await fetchJsonHealth(`${computeProc.baseUrl}${PEER_DINNER_HEALTH_ROUTE}`);
+  assert.equal(peerHealth.status, 200);
+  assert.equal(peerHealth.activeHeader, peerV1.artifactDigest);
+  assert.equal(peerHealth.body.activeArtifactDigest, peerV1.artifactDigest);
+
+  // 3. Start live EIGOS Gateway backed by NOBYPASSRLS vmDb and real secretRef resolver!
+  const secrets = {
+    async get(ref: string) {
+      if (ref === 'eigos_ml_compute_token') return computeBearerToken;
+      throw new Error(`Unknown secretRef: ${ref}`);
+    },
+  };
+  const gateway = createApp(
+    config,
+    vmDb,
+    async () => {
+      throw new Error('No external DiDi source needed for Peer A2A ML closed loop');
+    },
+    jwtVerifier(config.OAUTH_ISSUER!, config.PUBLIC_URL, identity.jwks, config.OAUTH_TENANT_CLAIM, config.PUBLIC_URL + '/mcp'),
+    {},
+    {},
+    {
+      compute: {
+        allowLocalHttp: true,
+        secrets,
+      },
+    },
+  );
+  gatewayServer = gateway.app.listen(0, '127.0.0.1');
+  gatewayServer.keepAliveTimeout = 60_000;
+  gatewayServer.headersTimeout = 65_000;
+  await new Promise<void>((resolve) => gatewayServer!.once('listening', resolve));
+  const gwAddr = gatewayServer.address() as AddressInfo;
+  const gatewayUrl = `http://127.0.0.1:${gwAddr.port}`;
+
+  const signToken = (sub: string) =>
+    identity.sign(
+      {
+        [config.OAUTH_TENANT_CLAIM]: identity.tenant,
+        azp: 'existing-client',
+        scope: 'ontology:read ontology:write tasks:read tasks:write',
+      },
+      sub,
+      config.PUBLIC_URL,
+    );
+  const opToken = await signToken(opSub);
+  const aliceToken = await signToken(aliceSub);
+  const bobToken = await signToken(bobSub);
+  const outsiderToken = await signToken(outsiderSub);
+
+  // 4. Bootstrap Peer Dinner ML endpoint (`org:peer_dinner_ml`) + MultiLeg endpoint (operator scope) on the SAME compute server!
+  const peerBootstrap = await runBootstrapPeerDinnerMlLoop({
+    gatewayUrl,
+    token: opToken,
+    artifactDir,
+    artifactOutPath: peerV1Path,
+    endpointBaseUrl: computeProc.baseUrl,
+    secretRef: 'eigos_ml_compute_token',
+    modelVersion: '1.0.0',
+    seed: 42,
+    l2Lambda: 0.1,
+    scenarioCount: 60,
+    cvFolds: 5,
+    trainedAt: '2026-12-13T00:00:00.000Z',
+    fetch: closeConnectionFetch,
+  });
+  assert.equal(peerBootstrap.organizationId, PEER_DINNER_ML_ORG_ID);
+  assert.equal(peerBootstrap.artifact.artifactDigest, peerV1.artifactDigest);
+  assert.equal(peerBootstrap.binding?.binding.artifactDigest, peerV1.artifactDigest);
+  assert.equal(peerBootstrap.binding?.binding.reloadReceipt?.verifiedDigest, peerV1.artifactDigest);
+  assert.equal(peerBootstrap.binding?.binding.reloadReceipt?.healthChecked, true);
+
+  const multilegBootstrap = await runBootstrapMultilegMlLoop({
+    gatewayUrl,
+    token: opToken,
+    artifactDir,
+    artifactOutPath: multilegV1Path,
+    endpointBaseUrl: computeProc.baseUrl,
+    secretRef: 'eigos_ml_compute_token',
+    modelVersion: '1.0.0',
+    seed: 42,
+    l2Lambda: 0.1,
+    scenarioCount: 60,
+    cvFolds: 5,
+    trainedAt: '2026-12-13T00:00:00.000Z',
+    fetch: closeConnectionFetch,
+  });
+  assert.equal(multilegBootstrap.artifact.artifactDigest, multilegV1.artifactDigest);
+
+  const opMlClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: opToken,
+    ontology: 'Eigos',
+    organization: PEER_DINNER_ML_ORG_ID,
+    fetch: closeConnectionFetch,
+  });
+
+  // 5. Security proofs: 1-byte tamper -> 409 Conflict; unbound function -> 409 Conflict; cross-tenant RLS -> 403 / 0 rows
+  const tamperedDigest = (peerV1.artifactDigest[0] === 'a' ? 'b' : 'a') + peerV1.artifactDigest.slice(1);
+  await assert.rejects(
+    () =>
+      opMlClient.registerModelArtifact({
+        artifactDigest: tamperedDigest,
+        modelName: DEFAULT_PEER_DINNER_MODEL_NAME,
+        modelVersion: '1.0.0',
+        artifactKind: 'weights_bundle',
+        artifactUri: pathToFileURL(peerV1Path).href,
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    '1-byte tampered ModelArtifact re-registration MUST fail closed with HTTP 409 Conflict',
+  );
+
+  // Tampered file on disk must be rejected with 409 by POST /v1/models/peer-dinner-ranker/reload preserving v1.0.0!
+  const tamperedPath = join(artifactDir, 'peer-dinner-tampered.json');
+  const tamperedContent = (await readFile(peerV1Path, 'utf8')).replace(
+    `"bias": ${peerV1.bias}`,
+    `"bias": ${peerV1.bias + 0.001}`,
+  );
+  await writeFile(tamperedPath, tamperedContent, 'utf8');
+  const tamperReloadRes = await closeConnectionFetch(`${computeProc.baseUrl}${PEER_DINNER_RELOAD_ROUTE}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${computeBearerToken}`,
+    },
+    body: JSON.stringify({
+      artifactPath: tamperedPath,
+      artifactDigest: peerV1.artifactDigest,
+    }),
+  });
+  assert.equal(tamperReloadRes.status, 409, '1-byte tampered artifact reload MUST return 409 Conflict');
+
+  // Unbound function cannot invoke eigos-peer-dinner-ranker!
+  await assert.rejects(
+    () =>
+      opMlClient.invokeComputeEndpoint({
+        name: DEFAULT_PEER_DINNER_ENDPOINT_NAME,
+        functionName: 'validateMultiLegTrip',
+        input: { candidates: [] },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Unbound function invoking eigos-peer-dinner-ranker MUST fail closed with 409 Conflict',
+  );
+
+  // Outsider & regular users have zero visibility into org:peer_dinner_ml
+  const outsiderMlClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: outsiderToken,
+    ontology: 'Eigos',
+    organization: PEER_DINNER_ML_ORG_ID,
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () => outsiderMlClient.listComputeOutcomes({ endpointName: DEFAULT_PEER_DINNER_ENDPOINT_NAME }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'Non-member Owner C MUST be blocked from org:peer_dinner_ml',
+  );
+  const outsiderPgCount = await vmDb.withOwner(charlieOutsider, async () => {
+    const { rows } = await vmDb!.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM ${vmDb!.schema}.compute_endpoints WHERE name = $1`,
+      [DEFAULT_PEER_DINNER_ENDPOINT_NAME],
+    );
+    return Number(rows[0]!.cnt);
+  });
+  assert.equal(outsiderPgCount, 0, 'Non-member Owner C must see 0 compute_endpoints rows under NOBYPASSRLS');
+
+  // 6. Set up consented cross-user Peer A2A pair (Alice <-> Bob) via PeerA2AService wired with real ComputeRegistry!
+  const peerComputeRegistry = new ComputeRegistry(vmDb, {
+    allowLocalHttp: true,
+    secrets,
+  });
+  const peerService = new PeerA2AService(vmDb, {
+    allowLoopbackHttp: true,
+    computeRegistry: peerComputeRegistry,
+  });
+
+  await vmDb.withOwner(alice, () =>
+    peerService.upsertPeerProfile(alice, {
+      handle: 'ml_alice',
+      displayName: 'Alice ML Host',
+      discoverability: 'contacts_only',
+    }),
+  );
+  await vmDb.withOwner(bob, () =>
+    peerService.upsertPeerProfile(bob, {
+      handle: 'ml_bob',
+      displayName: 'Bob ML Guest',
+      discoverability: 'contacts_only',
+    }),
+  );
+  const conn = await vmDb.withOwner(alice, () =>
+    peerService.requestPeerConnection(alice, { handle: 'ml_bob' }),
+  );
+  await vmDb.withOwner(bob, () =>
+    peerService.respondPeerConnection(bob, { connectionId: conn.id, action: 'accept' }),
+  );
+
+  const venues = makeVenueCandidates();
+  const secretCanaries = [
+    'SUPER_SECRET_ALLERGY_SHELLFISH_991',
+    'PRIVATE_CUISINE_NOTE_KOBE_882',
+    'SECRET_HOME_DISTRICT_XUHUI_773',
+    'SECRET_WORK_DISTRICT_YANGPU_664',
+    '31.19',
+    '121.44',
+    '31.28',
+    '121.52',
+    alice,
+    bob,
+    aliceSub,
+    bobSub,
+    'ml_alice',
+    'ml_bob',
+    '2027-08-15T18:30:00+08:00',
+    '2027-08-15T21:30:00+08:00',
+  ];
+
+  // Helper to create & respond on a cross-user dinner session (Alice + Bob + optional Guest) with secret canary PSP values
+  async function createAndPopulateSession(title: string, opts?: { withGuest?: boolean; expiresInHours?: number }) {
+    const proposed = await vmDb!.withOwner(alice, () =>
+      peerService.proposeDinnerCoordination(alice, {
+        title,
+        city: 'Shanghai',
+        durationMinutes: 120,
+        budgetMinorMin: 15_000,
+        budgetMinorMax: 30_000,
+        currency: 'CNY',
+        candidateWindows: [
+          { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          { start: '2027-08-16T12:00:00+08:00', end: '2027-08-16T14:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        ],
+        peerHandles: ['ml_bob'],
+        guestLabels: opts?.withGuest ? ['Charlie Secret Guest'] : [],
+        hostFreeWindows: [
+          { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          { start: '2027-08-16T12:00:00+08:00', end: '2027-08-16T14:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        ],
+        hostDietaryPrefs: {
+          preferredCuisines: ['Cantonese', 'Japanese'],
+          allergies: ['SUPER_SECRET_ALLERGY_SHELLFISH_991'],
+          notes: 'PRIVATE_CUISINE_NOTE_KOBE_882',
+          maxBudgetMinor: 29_500,
+        },
+        hostApproxArea: {
+          city: 'Shanghai',
+          district: 'SECRET_HOME_DISTRICT_XUHUI_773',
+          lat: 31.19,
+          lng: 121.44,
+        },
+        venueCandidates: venues,
+        expiresInHours: opts?.expiresInHours ?? 72,
+      }),
+    );
+
+    const afterBob = await vmDb!.withOwner(bob, () =>
+      peerService.submitCoordinationResponse(bob, {
+        sessionId: proposed.session.id,
+        status: 'responded',
+        freeWindows: [
+          { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          { start: '2027-08-16T12:00:00+08:00', end: '2027-08-16T14:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        ],
+        dietaryPrefs: {
+          preferredCuisines: ['Cantonese'],
+          maxBudgetMinor: 30_000,
+        },
+        approxArea: {
+          city: 'Shanghai',
+          district: 'SECRET_WORK_DISTRICT_YANGPU_664',
+          lat: 31.28,
+          lng: 121.52,
+        },
+      }),
+    );
+
+    if (opts?.withGuest && proposed.guestInvites[0]) {
+      const guestSession = await peerService.submitGuestCoordinationResponse(
+        proposed.guestInvites[0].guestToken,
+        {
+          status: 'responded',
+          freeWindows: [
+            { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          ],
+          dietaryPrefs: { preferredCuisines: ['Japanese', 'Cantonese'] },
+          approxArea: { city: 'Shanghai', district: 'SECRET_GUEST_DISTRICT_555', lat: 31.22, lng: 121.45 },
+        },
+      );
+      return { sessionId: proposed.session.id, guestToken: proposed.guestInvites[0].guestToken, view: guestSession };
+    }
+
+    return { sessionId: proposed.session.id, guestToken: undefined, view: afterBob };
+  }
+
+  async function readSessionRaw(sessionId: string): Promise<{ revision: number; properties: CoordinationSessionObject }> {
+    const { rows } = await adminDb.query<{ revision: number; properties: CoordinationSessionObject }>(
+      `SELECT revision, properties
+         FROM ${adminDb.schema}.objects
+        WHERE owner = $1 AND type = $2 AND id = $3`,
+      [`org:${coordOrgId(sessionId)}`, coordinationSessionType, sessionId],
+    );
+    assert.ok(rows[0], `Session ${sessionId} not found in objects table`);
+    return { revision: Number(rows[0].revision), properties: rows[0].properties };
+  }
+
+  // 7. SESSION 1: Auto-compute on all responses -> live ctx.compute.invoke -> Adversarial PSP Audit -> consensus_rank_1 + retry idempotency
+  const healthBeforeS1 = await fetchJsonHealth(`${computeProc.baseUrl}${PEER_DINNER_HEALTH_ROUTE}`);
+  const reqCountBeforeS1 = Number(healthBeforeS1.body.requestCount ?? 0);
+
+  const s1 = await createAndPopulateSession('Session 1 Rank-1 Consensus', { withGuest: true });
+  const s1Raw = await readSessionRaw(s1.sessionId);
+  assert.equal(s1Raw.properties.status, 'proposed');
+  assert.ok(s1Raw.properties.lastComputeInvocationId, 'Session 1 must stamp lastComputeInvocationId from live ML inference');
+  assert.equal(s1Raw.properties.lastModelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(s1Raw.properties.lastModelName, DEFAULT_PEER_DINNER_MODEL_NAME);
+  assert.equal(s1Raw.properties.lastModelVersion, '1.0.0');
+  assert.equal(s1Raw.properties.lastModelBindingId, peerBootstrap.binding!.binding.id);
+  assert.ok(s1Raw.properties.lastRankedCandidatesJson, 'Session 1 must persist anonymized lastRankedCandidatesJson');
+
+  const healthAfterS1 = await fetchJsonHealth(`${computeProc.baseUrl}${PEER_DINNER_HEALTH_ROUTE}`);
+  assert.ok(
+    Number(healthAfterS1.body.requestCount) > reqCountBeforeS1,
+    'Live apps/compute-ml peer-dinner-ranker requestCount must increment on Peer A2A compute',
+  );
+
+  // Also test direct read-only Ontology Function `rankCoordinationDinnerProposals` via live Gateway HTTP (member Alice succeeds, outsider C gets 403!)
+  const aliceCoordClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    organization: coordOrgId(s1.sessionId),
+    fetch: closeConnectionFetch,
+  });
+  const directRankRes = rankCoordinationDinnerProposalsResultSchema.parse(
+    await aliceCoordClient.evaluate(peerCoordinationFunctionNames.rankDinnerProposals, {
+      session: { type: coordinationSessionType, id: s1.sessionId },
+    }),
+  );
+  assert.equal(directRankRes.computeProvenance.modelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(directRankRes.computeProvenance.servedModelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(directRankRes.proposals.length, 3);
+
+  const outsiderBaseClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: outsiderToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () =>
+      outsiderBaseClient.evaluate(peerCoordinationFunctionNames.rankDinnerProposals, {
+        session: { type: coordinationSessionType, id: s1.sessionId },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'Unrelated Owner C MUST receive 403 PermissionDenied calling rankCoordinationDinnerProposals on Session 1',
+  );
+
+  // ADVERSARIAL PSP AUDIT: inspect PostgreSQL 17 `compute_invocations.request_payload` + `result` + `execution_trace(kind='compute')` + `CoordinationSession`!
+  const s1InvId = s1Raw.properties.lastComputeInvocationId!;
+  const invRowRes = await adminDb.query<{
+    id: string;
+    owner: string;
+    status: string;
+    function_name: string;
+    model_artifact_digest: string;
+    model_name: string;
+    model_version: string;
+    model_binding_id: string;
+    request_payload: Record<string, unknown>;
+    result: Record<string, unknown>;
+  }>(
+    `SELECT id, owner, status, function_name, model_artifact_digest, model_name, model_version,
+            model_binding_id, request_payload, result
+       FROM ${adminDb.schema}.compute_invocations
+      WHERE id = $1`,
+    [s1InvId],
+  );
+  assert.equal(invRowRes.rows.length, 1);
+  const invRow = invRowRes.rows[0]!;
+  assert.equal(invRow.owner, `org:${PEER_DINNER_ML_ORG_ID}`);
+  assert.equal(invRow.status, 'succeeded');
+  assert.equal(invRow.function_name, peerCoordinationFunctionNames.rankDinnerProposals);
+  assert.equal(invRow.model_artifact_digest, peerV1.artifactDigest);
+  assert.equal(invRow.model_name, DEFAULT_PEER_DINNER_MODEL_NAME);
+  assert.equal(invRow.model_version, '1.0.0');
+  assert.equal(invRow.model_binding_id, peerBootstrap.binding?.binding.id);
+
+  const rawReqPayloadStr = JSON.stringify(invRow.request_payload);
+  const rawResultStr = JSON.stringify(invRow.result);
+  const rawRankedJsonStr = s1Raw.properties.lastRankedCandidatesJson!;
+  const rawSessionPropsStr = JSON.stringify(s1Raw.properties);
+  for (const canary of [...secretCanaries, 'Charlie Secret Guest', 'SECRET_GUEST_DISTRICT_555']) {
+    assert.equal(
+      rawReqPayloadStr.includes(canary),
+      false,
+      `PSP LEAK DETECTED: compute_invocations.request_payload contained '${canary}'`,
+    );
+    assert.equal(
+      rawResultStr.includes(canary),
+      false,
+      `PSP LEAK DETECTED: compute_invocations.result contained '${canary}'`,
+    );
+    assert.equal(
+      rawRankedJsonStr.includes(canary),
+      false,
+      `PSP LEAK DETECTED: CoordinationSession.lastRankedCandidatesJson contained '${canary}'`,
+    );
+  }
+  // Ensure CoordinationSession stored row itself leaks zero participant private districts/allergies/notes
+  for (const pspOnly of [
+    'PRIVATE_CUISINE_NOTE_KOBE_882',
+    'SECRET_HOME_DISTRICT_XUHUI_773',
+    'SECRET_WORK_DISTRICT_YANGPU_664',
+    'SECRET_GUEST_DISTRICT_555',
+    '31.19',
+    '121.44',
+    '31.28',
+    '121.52',
+  ]) {
+    assert.equal(
+      rawSessionPropsStr.includes(pspOnly),
+      false,
+      `PSP LEAK DETECTED: CoordinationSession row contained '${pspOnly}'`,
+    );
+  }
+
+  // Verify exact 10 anonymized feature keys in stored request_payload
+  const storedInput = (invRow.request_payload.input ?? invRow.request_payload) as {
+    featureSpecDigest: string;
+    sessionSummary: Record<string, unknown>;
+    candidates: Array<{ candidateIndex: number; termsDigest: string; features: Record<string, number> }>;
+  };
+  assert.equal(storedInput.featureSpecDigest, PEER_DINNER_FEATURE_SPEC_DIGEST);
+  assert.deepEqual(
+    Object.keys(storedInput.sessionSummary).sort(),
+    ['activeParticipantCount', 'candidateCount', 'durationMinutes', 'sessionId'],
+  );
+  assert.ok(storedInput.candidates.length >= 3);
+  for (const cand of storedInput.candidates) {
+    assert.deepEqual(Object.keys(cand).sort(), ['candidateIndex', 'features', 'termsDigest']);
+    assert.deepEqual(Object.keys(cand.features).sort(), [...PEER_DINNER_FEATURE_NAMES].sort());
+  }
+
+  // Verify execution_trace(kind='compute') persisted with identical invocationId & modelArtifactDigest & x-mdn-served-model-digest match!
+  const traceRows = await adminDb.query<{ event: Record<string, unknown> }>(
+    `SELECT event FROM ${adminDb.schema}.execution_trace
+      WHERE owner = $1 AND event->>'kind' = 'compute' AND event->>'invocationId' = $2`,
+    [`org:${PEER_DINNER_ML_ORG_ID}`, s1InvId],
+  );
+  assert.equal(traceRows.rows.length, 1, 'execution_trace(kind=compute) must record invocation');
+  assert.equal(traceRows.rows[0]!.event.modelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(traceRows.rows[0]!.event.servedModelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(traceRows.rows[0]!.event.servedDigestMismatch, false);
+  assert.equal(traceRows.rows[0]!.event.functionName, peerCoordinationFunctionNames.rankDinnerProposals);
+
+  // Verify toSessionView exposes NO internal ML provenance noise or other participants' PSP!
+  const aliceView = await vmDb.withOwner(alice, () => peerService.getCoordinationSession(alice, s1.sessionId));
+  assert.equal('lastComputeInvocationId' in aliceView, false);
+  assert.equal('lastRankedCandidatesJson' in aliceView, false);
+  const bobInAliceView = aliceView.participants.find((p) => p.displayLabel === '@ml_bob')!;
+  assert.equal(bobInAliceView.freeWindows, undefined);
+  assert.equal(bobInAliceView.dietaryPrefs, undefined);
+  assert.equal(bobInAliceView.approxArea, undefined);
+
+  // Confirm rank-1 proposal across all 3 participants -> records `consensus_rank_1`!
+  const s1Rank1Digest = aliceView.proposals[0]!.termsDigest;
+  await vmDb.withOwner(alice, () =>
+    peerService.confirmCoordinationProposal(alice, { sessionId: s1.sessionId, termsDigest: s1Rank1Digest }),
+  );
+  await vmDb.withOwner(bob, () =>
+    peerService.confirmCoordinationProposal(bob, { sessionId: s1.sessionId, termsDigest: s1Rank1Digest }),
+  );
+  const guestConfirmed = await peerService.confirmGuestCoordinationProposal(s1.guestToken!, {
+    termsDigest: s1Rank1Digest,
+  });
+  assert.equal(guestConfirmed.status, 'confirmed');
+  const s1ConfirmedRev = (await readSessionRaw(s1.sessionId)).revision;
+
+  // Retry ConfirmCoordinationProposal idempotently -> ZERO spurious revision bump & ZERO duplicate outcome rows!
+  await vmDb.withOwner(alice, () =>
+    peerService.confirmCoordinationProposal(alice, { sessionId: s1.sessionId, termsDigest: s1Rank1Digest }),
+  );
+  assert.equal(
+    (await readSessionRaw(s1.sessionId)).revision,
+    s1ConfirmedRev,
+    'Idempotent confirm retry must not bump session revision',
+  );
+
+  const s1InvWithOutcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s1InvId, { includeOutcomes: true });
+  assert.equal(s1InvWithOutcomes.outcomes?.length, 1);
+  assert.equal(s1InvWithOutcomes.outcomes![0]!.outcomeLabel, 'consensus_rank_1');
+  assert.equal((s1InvWithOutcomes.outcomes![0]!.errorMetrics as Record<string, number>).top1Hit, 1);
+  assert.equal((s1InvWithOutcomes.outcomes![0]!.errorMetrics as Record<string, number>).rankRegret, 0);
+
+  // 8. SESSION 2: Proposal invalidation via RespondCoordination (`proposal_invalidated_by_response`),
+  //    then recompute + confirm rank-2 (`consensus_lower_rank`) + anti-spoofing checks!
+  const s2 = await createAndPopulateSession('Session 2 Invalidation & Rank-2 Consensus');
+  const s2InitialRaw = await readSessionRaw(s2.sessionId);
+  const s2FirstInvId = s2InitialRaw.properties.lastComputeInvocationId!;
+  assert.ok(s2FirstInvId);
+
+  const s2ViewBeforeInv = await vmDb.withOwner(alice, () => peerService.getCoordinationSession(alice, s2.sessionId));
+  const aliceS2Client = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    organization: coordOrgId(s2.sessionId),
+    fetch: closeConnectionFetch,
+  });
+
+  // Cross-session spoof on ConfirmCoordinationProposal MUST fail closed (409)!
+  await assert.rejects(
+    () =>
+      aliceS2Client.apply({
+        action: peerCoordinationActions.confirmProposal,
+        requestId: `spoof-confirm-s1-on-s2:${randomUUID()}`,
+        input: {
+          session: { type: coordinationSessionType, id: s2.sessionId },
+          termsDigest: s2ViewBeforeInv.proposals[0]!.termsDigest,
+          computeInvocationId: s1InvId,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-session computeInvocationId spoof on ConfirmCoordinationProposal MUST fail closed with 409',
+  );
+
+  // Cross-session spoof on CancelCoordinationSession MUST fail closed (409)!
+  await assert.rejects(
+    () =>
+      aliceS2Client.apply({
+        action: peerCoordinationActions.cancelSession,
+        requestId: `spoof-cancel-s1-on-s2:${randomUUID()}`,
+        input: {
+          session: { type: coordinationSessionType, id: s2.sessionId },
+          computeInvocationId: s1InvId,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-session computeInvocationId spoof on CancelCoordinationSession MUST fail closed with 409',
+  );
+
+  // Trigger RespondCoordination via live Gateway HTTP while `proposed` -> invalidates prior proposals (`proposed -> collecting`) and records `proposal_invalidated_by_response`!
+  const bobS2Client = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: bobToken,
+    ontology: 'Eigos',
+    organization: coordOrgId(s2.sessionId),
+    fetch: closeConnectionFetch,
+  });
+  await bobS2Client.apply({
+    action: peerCoordinationActions.respondCoordination,
+    requestId: `s2-invalidate:${randomUUID()}`,
+    input: {
+      session: { type: coordinationSessionType, id: s2.sessionId },
+      status: 'responded',
+      freeWindows: [
+        { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+      dietaryPrefs: { preferredCuisines: ['Japanese', 'Cantonese'], maxBudgetMinor: 29_000 },
+      approxArea: { city: 'Shanghai', district: 'SECRET_BOB_UPDATED_DISTRICT_999', lat: 31.26, lng: 121.50 },
+    },
+  });
+
+  const s2AfterInvalidateRaw = await readSessionRaw(s2.sessionId);
+  assert.equal(s2AfterInvalidateRaw.properties.status, 'collecting');
+  assert.equal(s2AfterInvalidateRaw.properties.lastComputeInvocationId, null);
+
+  const s2FirstInvOutcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s2FirstInvId, { includeOutcomes: true });
+  assert.equal(s2FirstInvOutcomes.outcomes?.length, 1);
+  assert.equal(s2FirstInvOutcomes.outcomes![0]!.outcomeLabel, 'proposal_invalidated_by_response');
+  assert.equal(
+    JSON.stringify(s2FirstInvOutcomes.outcomes![0]!.actualValue).includes('SECRET_BOB_UPDATED_DISTRICT_999'),
+    false,
+  );
+
+  // Recompute proposals via live Gateway HTTP (`ComputeCoordinationProposals` -> live Gateway `ctx.compute.invoke`), then confirm rank-2 (`consensus_lower_rank`)!
+  await aliceS2Client.apply({
+    action: peerCoordinationActions.computeProposals,
+    requestId: `s2-recompute:${randomUUID()}`,
+    input: { session: { type: coordinationSessionType, id: s2.sessionId } },
+  });
+  const s2Recomputed = await vmDb.withOwner(alice, () => peerService.getCoordinationSession(alice, s2.sessionId));
+  assert.ok(s2Recomputed.proposals.length >= 2);
+  const s2Rank2Digest = s2Recomputed.proposals[1]!.termsDigest;
+  const s2SecondRaw = await readSessionRaw(s2.sessionId);
+  const s2SecondInvId = s2SecondRaw.properties.lastComputeInvocationId!;
+  assert.notEqual(s2SecondInvId, s2FirstInvId);
+
+  await vmDb.withOwner(alice, () =>
+    peerService.confirmCoordinationProposal(alice, { sessionId: s2.sessionId, termsDigest: s2Rank2Digest }),
+  );
+  await vmDb.withOwner(bob, () =>
+    peerService.confirmCoordinationProposal(bob, { sessionId: s2.sessionId, termsDigest: s2Rank2Digest }),
+  );
+
+  const s2SecondOutcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s2SecondInvId, { includeOutcomes: true });
+  assert.equal(s2SecondOutcomes.outcomes?.length, 1);
+  assert.equal(s2SecondOutcomes.outcomes![0]!.outcomeLabel, 'consensus_lower_rank');
+  assert.equal((s2SecondOutcomes.outcomes![0]!.errorMetrics as Record<string, number>).top1Hit, 0);
+  assert.equal((s2SecondOutcomes.outcomes![0]!.errorMetrics as Record<string, number>).rankRegret, 1);
+
+  // 9. SESSION 3: Cancellation -> `session_canceled` + retry idempotency
+  const s3 = await createAndPopulateSession('Session 3 Canceled');
+  const s3InvId = (await readSessionRaw(s3.sessionId)).properties.lastComputeInvocationId!;
+  await vmDb.withOwner(alice, () => peerService.cancelCoordinationSession(alice, { sessionId: s3.sessionId }));
+  const s3CanceledRev = (await readSessionRaw(s3.sessionId)).revision;
+  await vmDb.withOwner(alice, () => peerService.cancelCoordinationSession(alice, { sessionId: s3.sessionId }));
+  assert.equal((await readSessionRaw(s3.sessionId)).revision, s3CanceledRev, 'Cancel retry must not bump revision');
+
+  const s3Outcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s3InvId, { includeOutcomes: true });
+  assert.equal(s3Outcomes.outcomes?.length, 1);
+  assert.equal(s3Outcomes.outcomes![0]!.outcomeLabel, 'session_canceled');
+
+  // 10. SESSION 4: Expiration -> `session_expired` + retry idempotency
+  const s4Id = randomUUID();
+  const s4OrgId = coordOrgId(s4Id);
+  const aliceBaseClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await aliceBaseClient.createOrganization({
+    id: s4OrgId,
+    displayName: 'Session 4 Short TTL',
+    members: [
+      { memberOwner: bob, role: 'editor' },
+      { memberOwner: PEER_SOLVER_ACTOR, role: 'editor' },
+      { memberOwner: PEER_GUEST_ACTOR, role: 'editor' },
+    ],
+  });
+  const aliceS4Client = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    organization: s4OrgId,
+    fetch: closeConnectionFetch,
+  });
+  await aliceS4Client.apply({
+    action: peerCoordinationActions.proposeDinner,
+    requestId: `s4-propose:${s4Id}`,
+    input: {
+      sessionId: s4Id,
+      title: 'Session 4 Expired',
+      city: 'Shanghai',
+      durationMinutes: 120,
+      currency: 'CNY',
+      candidateWindows: [
+        { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+      peerHandles: ['ml_bob'],
+      guestLabels: [],
+      venueCandidates: venues,
+      expiresInHours: 1,
+      expiresAt: new Date(Date.now() + 1_200).toISOString(),
+    },
+  });
+  await aliceS4Client.apply({
+    action: peerCoordinationActions.computeProposals,
+    requestId: `s4-compute:${s4Id}`,
+    input: { session: { type: coordinationSessionType, id: s4Id } },
+  });
+  const s4InvId = (await readSessionRaw(s4Id)).properties.lastComputeInvocationId!;
+  assert.ok(s4InvId, 'Session 4 must record ML invocation before expiry');
+  await new Promise((resolve) => setTimeout(resolve, 1_350));
+  await aliceS4Client.apply({
+    action: peerCoordinationActions.expireSession,
+    requestId: `s4-expire-1:${s4Id}`,
+    input: { session: { type: coordinationSessionType, id: s4Id } },
+  });
+  const s4ExpiredRev = (await readSessionRaw(s4Id)).revision;
+  await aliceS4Client.apply({
+    action: peerCoordinationActions.expireSession,
+    requestId: `s4-expire-2:${s4Id}`,
+    input: { session: { type: coordinationSessionType, id: s4Id } },
+  });
+  assert.equal((await readSessionRaw(s4Id)).revision, s4ExpiredRev, 'Expire retry must not bump revision');
+
+  const s4Outcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s4InvId, { includeOutcomes: true });
+  assert.equal(s4Outcomes.outcomes?.length, 1);
+  assert.equal(s4Outcomes.outcomes![0]!.outcomeLabel, 'session_expired');
+
+  // 11. Multi-model Coexistence + Cross-Function Anti-Spoofing (invoke MultiLegTrip ranker on SAME compute-ml process!)
+  const opBaseClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: opToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  const tripId = `trip-coexist-${randomUUID().slice(0, 8)}`;
+  await opBaseClient.apply({
+    action: multiLegTripActions.create,
+    requestId: `create-coexist-trip:${tripId}`,
+    input: buildMultiLegTripInput(tripId),
+  });
+  const multilegRanked = rankMultiLegTripReplansResultSchema.parse(
+    await opBaseClient.evaluate(multiLegTripFunctionNames.rankReplans, {
+      trip: { type: multiLegTripType, id: tripId },
+      legId: 'flight-1',
+      newStartAt: '2027-08-14T16:45:00+09:00',
+      newEndAt: '2027-08-14T18:00:00+09:00',
+      reason: 'Weather delay coexistence check',
+    }),
+  );
+  assert.equal(multilegRanked.computeProvenance.modelArtifactDigest, multilegV1.artifactDigest);
+
+  // Supplying MultiLegTrip's computeInvocationId into Peer A2A ConfirmCoordinationProposal MUST fail closed (409)!
+  const sCross = await createAndPopulateSession('Session Cross-Function Spoof Check');
+  const sCrossView = await vmDb.withOwner(alice, () => peerService.getCoordinationSession(alice, sCross.sessionId));
+  const aliceCrossClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    organization: coordOrgId(sCross.sessionId),
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () =>
+      aliceCrossClient.apply({
+        action: peerCoordinationActions.confirmProposal,
+        requestId: `cross-fn-spoof:${randomUUID()}`,
+        input: {
+          session: { type: coordinationSessionType, id: sCross.sessionId },
+          termsDigest: sCrossView.proposals[0]!.termsDigest,
+          computeInvocationId: multilegRanked.computeProvenance.invocationId,
+        },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'Cross-function computeInvocationId spoof MUST fail closed with 409',
+  );
+
+  // 12. Real CLI `scripts/ml/train-peer-dinner-ranker.ts --from-outcomes pg` reading real PG17 outcomes!
+  const cliV11Path = join(artifactDir, 'peer-dinner-ranker-cli-v1.1.0.json');
+  const cliOut = execFileSync(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      'scripts/ml/train-peer-dinner-ranker.ts',
+      '--out',
+      cliV11Path,
+      '--version',
+      '1.1.0',
+      '--seed',
+      '42',
+      '--scenarios',
+      '60',
+      '--from-outcomes',
+      'pg',
+      '--database-url',
+      vmUrl,
+      '--schema',
+      schema,
+      '--baseline-artifact',
+      peerV1Path,
+      '--trained-at',
+      '2026-12-13T01:00:00.000Z',
+    ],
+    { cwd: process.cwd(), encoding: 'utf8' },
+  );
+  const cliSummary = JSON.parse(cliOut.trim()) as {
+    modelVersion: string;
+    artifactDigest: string;
+    outcomeSamplesIncluded: number;
+    outcomeScenariosAdded: number;
+    weightDeltaL2: number;
+    metrics: { ndcgAt3: number; top1Accuracy: number; scenarioCount: number };
+  };
+  assert.equal(cliSummary.modelVersion, '1.1.0');
+  assert.notEqual(cliSummary.artifactDigest, peerV1.artifactDigest);
+  assert.equal(
+    cliSummary.outcomeScenariosAdded,
+    5,
+    `Expected all 5 real outcome scenarios (rank1, invalidated, lower_rank, canceled, expired), got ${cliSummary.outcomeScenariosAdded}`,
+  );
+  assert.ok(cliSummary.outcomeSamplesIncluded > 0);
+  assert.ok(cliSummary.weightDeltaL2 > 0, `Expected measurable weightDeltaL2 > 0, got ${cliSummary.weightDeltaL2}`);
+  assert.ok(cliSummary.metrics.ndcgAt3 > 0.5 && cliSummary.metrics.top1Accuracy > 0.4);
+
+  // 13. Full Closed-Loop Retrain (`v1.1.0`) + Verified Hot-Reload + Live v1.1.0 Stamp + Atomic Rollback (`v1.0.0`)!
+  const retrainRes = await runRetrainPeerDinnerMlLoop({
+    gatewayUrl,
+    token: opToken,
+    artifactDir,
+    modelVersion: '1.1.0',
+    seed: 42,
+    l2Lambda: 0.1,
+    scenarioCount: 60,
+    cvFolds: 5,
+    baselineArtifactPath: peerV1Path,
+    trainedAt: '2026-12-13T01:00:00.000Z',
+    fetch: closeConnectionFetch,
+  });
+  assert.equal(
+    retrainRes.artifact.artifactDigest,
+    cliSummary.artifactDigest,
+    'CLI and API retrain must produce identical deterministic v1.1.0 digest',
+  );
+  assert.ok((retrainRes.weightDeltaL2 ?? 0) > 0);
+  assert.equal(retrainRes.binding.binding.artifactDigest, retrainRes.artifact.artifactDigest);
+  assert.equal(retrainRes.binding.binding.reloadReceipt?.verifiedDigest, retrainRes.artifact.artifactDigest);
+
+  // Verify MultiLeg model slot was 100% untouched by Peer Dinner reload!
+  const healthAfterPromote = await fetchJsonHealth(`${computeProc.baseUrl}${HEALTH_ROUTE}`);
+  const modelsAfterPromote = healthAfterPromote.body.models as Record<string, Record<string, unknown>>;
+  assert.equal(modelsAfterPromote[MODEL_KEY_MULTILEG]?.activeArtifactDigest, multilegV1.artifactDigest);
+  assert.equal(modelsAfterPromote[MODEL_KEY_PEER_DINNER]?.activeArtifactDigest, retrainRes.artifact.artifactDigest);
+
+  // Next Peer A2A session automatically stamps v1.1.0 digest!
+  const s5 = await createAndPopulateSession('Session 5 Post-Retrain v1.1.0');
+  const s5Raw = await readSessionRaw(s5.sessionId);
+  assert.equal(s5Raw.properties.lastModelArtifactDigest, retrainRes.artifact.artifactDigest);
+  assert.equal(s5Raw.properties.lastModelVersion, '1.1.0');
+
+  // Atomic rollback back to v1.0.0 via `runRollbackPeerDinnerMlLoop`!
+  const rollbackRes = await runRollbackPeerDinnerMlLoop({
+    gatewayUrl,
+    token: opToken,
+    reason: 'E2E verified rollback to v1.0.0',
+    fetch: closeConnectionFetch,
+  });
+  assert.equal(rollbackRes.binding.artifactDigest, peerV1.artifactDigest);
+  assert.equal(rollbackRes.binding.reloadReceipt?.verifiedDigest, peerV1.artifactDigest);
+
+  // Next Peer A2A session automatically stamps v1.0.0 digest again, while MultiLeg still serves v1.0.0 cleanly!
+  const s6 = await createAndPopulateSession('Session 6 Post-Rollback v1.0.0');
+  const s6Raw = await readSessionRaw(s6.sessionId);
+  assert.equal(s6Raw.properties.lastModelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(s6Raw.properties.lastModelVersion, '1.0.0');
+
+  const multilegRankedAfterRollback = rankMultiLegTripReplansResultSchema.parse(
+    await opBaseClient.evaluate(multiLegTripFunctionNames.rankReplans, {
+      trip: { type: multiLegTripType, id: tripId },
+      legId: 'flight-1',
+      newStartAt: '2027-08-14T16:50:00+09:00',
+      newEndAt: '2027-08-14T18:05:00+09:00',
+      reason: 'Post-rollback coexistence check',
+    }),
+  );
+  assert.equal(multilegRankedAfterRollback.computeProvenance.modelArtifactDigest, multilegV1.artifactDigest);
+});
+
+test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposals and RespondCoordination transitions never disarm Automate background expiry', async (t) => {
+  const schema = 'eigos_p21_race_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const vmRole = 'eigos_p21_' + randomUUID().replaceAll('-', '').slice(0, 10);
+  const vmPassword = 'synthetic-vm-password-p21';
+  const adminDb = new Database(baseDbUrl, schema);
+  let restricted: Database | undefined;
+
+  t.after(async () => {
+    if (restricted) await restricted.close().catch(() => {});
+    await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`REVOKE USAGE ON SCHEMA "${schema}" FROM "${vmRole}"`).catch(() => {});
+    await adminDb.query(`DROP ROLE IF EXISTS "${vmRole}"`).catch(() => {});
+    await adminDb.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    await adminDb.close().catch(() => {});
+  });
+
+  await adminDb.query(`CREATE SCHEMA "${schema}"`);
+  await adminDb.initialize();
+  await initializeAutomation(adminDb);
+  await ensureAccountProviderCredentialsTable(adminDb);
+  await ensurePeerA2ATables(adminDb);
+
+  const installation = await eigosInstallation();
+  const adminMeta = new Metadata(adminDb, installation.model.document.id);
+  const adminBindings = installation.assemble(adminDb);
+  await setGrants(adminDb, 'deployment', [{ resource: 'Eigos', permission: 'manage_definition' }]);
+  const deployAccess = await Access.load(adminDb, { owner: 'deployment', scopes: [] });
+  const published = await adminMeta.publish(businessDefinition, adminBindings, deployAccess);
+  await installOwnerIsolation(adminDb);
+
+  const alice = 'p21-race-alice';
+  const bob = 'p21-race-bob';
+  const peerGrants = [
+    ...businessGrants(published),
+    { resource: 'Eigos', permission: 'view_definition' as const },
+  ];
+  await setGrants(adminDb, alice, peerGrants);
+  await setGrants(adminDb, bob, peerGrants);
+
+  await adminDb.query(
+    `CREATE ROLE "${vmRole}" LOGIN PASSWORD '${vmPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+  );
+  await adminDb.transaction((client) => grantVmRuntime(adminDb, vmRole, client));
+
+  const vmUrlObj = new URL(baseDbUrl);
+  vmUrlObj.username = vmRole;
+  vmUrlObj.password = vmPassword;
+  restricted = new Database(vmUrlObj.href, schema, adminDb.runtimeId, vmUrlObj.href, true);
+  await assertOwnerIsolation(restricted);
+
+  const metadata = new Metadata(restricted);
+  let discoveryCallCount = 0;
+  // Staggered async venue discovery forces Compute #1 to commit `collecting -> proposed` while Compute #2
+  // is still in-flight BEFORE calling `syncCoordinationSessionExpiryRuleForTransition('proposed')`!
+  const staggeredFunctions = new Functions(
+    peerA2AFunctions(restricted, {
+      venueDiscovery: {
+        async discoverVenues() {
+          discoveryCallCount += 1;
+          const myCall = discoveryCallCount;
+          await new Promise((resolve) => setTimeout(resolve, myCall === 1 ? 80 : 350));
+          return makeVenueCandidates();
+        },
+      },
+    }),
+    peerCoordinationDefinition.functionTypes,
+  );
+  const actions = new Actions(restricted, staggeredFunctions);
+  const automation = new Automation(restricted, metadata, actions);
+
+  const sessionId = randomUUID();
+  const orgId = coordOrgId(sessionId);
+
+  // Set up accepted bilateral connection between Alice & Bob
+  const pairId = pairOrgId(alice, bob);
+  await restricted.withOwner(alice, async () => {
+    const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+    await actions.apply(
+      accessA,
+      published,
+      peerCoordinationActions.upsertProfile,
+      { handle: 'p21_alice', displayName: 'Alice Race' },
+      `p21-prof-a:${sessionId}`,
+    );
+  });
+  await restricted.withOwner(bob, async () => {
+    const accessB = await Access.load(restricted!, { owner: bob, scopes: ['ontology:read', 'ontology:write'] });
+    await actions.apply(
+      accessB,
+      published,
+      peerCoordinationActions.upsertProfile,
+      { handle: 'p21_bob', displayName: 'Bob Race' },
+      `p21-prof-b:${sessionId}`,
+    );
+  });
+  await restricted.withOwner(alice, async () => {
+    const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+    await new Organizations(restricted!).create(accessA, {
+      id: pairId,
+      displayName: 'P2-1 Race Pair',
+      members: [{ memberOwner: bob, role: 'admin' }],
+    });
+    await accessA.refresh();
+    const connRef = await actions.apply(
+      accessA.forOrganization(pairId),
+      published,
+      peerCoordinationActions.requestConnection,
+      { handle: 'p21_bob' },
+      `p21-conn-req:${sessionId}`,
+    );
+    await restricted!.withOwner(bob, async () => {
+      const accessB = await Access.load(restricted!, { owner: bob, scopes: ['ontology:read', 'ontology:write'] });
+      await actions.apply(
+        accessB.forOrganization(pairId),
+        published,
+        peerCoordinationActions.respondConnection,
+        { connection: connRef, action: 'accept' },
+        `p21-conn-acc:${sessionId}`,
+      );
+    });
+  });
+
+  // Create coordination org, install Automate expiry rules, and propose session
+  // Compute expiresAt AFTER pair/profile setup so setup jitter cannot expire the session before Part B.
+  const expiresAt = new Date(Date.now() + 9_000);
+  await restricted.withOwner(alice, async () => {
+    const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+    await new Organizations(restricted!).create(accessA, {
+      id: orgId,
+      displayName: 'P2-1 Concurrency Race Dinner',
+      members: [
+        { memberOwner: bob, role: 'editor' },
+        { memberOwner: PEER_SOLVER_ACTOR, role: 'editor' },
+        { memberOwner: PEER_GUEST_ACTOR, role: 'editor' },
+      ],
+    });
+    await accessA.refresh();
+    await ensureCoordinationSessionExpiryRules(restricted!, metadata, actions, accessA, orgId, {
+      expiresAt,
+    });
+    const guestId = randomUUID();
+    await actions.apply(
+      accessA.forOrganization(orgId),
+      published,
+      peerCoordinationActions.proposeDinner,
+      {
+        sessionId,
+        title: 'P2-1 Concurrency Race Dinner',
+        city: 'Shanghai',
+        durationMinutes: 120,
+        currency: 'CNY',
+        candidateWindows: [
+          { start: '2027-08-20T18:30:00+08:00', end: '2027-08-20T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        ],
+        peerHandles: ['p21_bob'],
+        guestLabels: ['Race Guest'],
+        guestParticipantIds: [guestId],
+        expiresInHours: 1,
+        expiresAt: expiresAt.toISOString(),
+      },
+      `p21-propose:${sessionId}`,
+    );
+    await restricted!.query(
+      `INSERT INTO ${restricted!.schema}.peer_auth_tokens (id, token_type, token_hash, session_id, org_id, participant_id, owner_account_id, expires_at)
+       VALUES ($1, 'guest', $2, $3, $4, $5, $6, $7)`,
+      [randomUUID(), hashPeerSecretToken('p21-race-guest-token-1234567890'), sessionId, orgId, guestId, alice, new Date(Date.now() + 3600_000)],
+    );
+  });
+
+  // Wait 1.2s so desiredDwell strictly shrinks (ensuring sync WOULD mutate object_rules if it weren't race-protected!)
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+  // PART A: Race 2 concurrent ComputeCoordinationProposals (`collecting -> proposed`)!
+  const [comp1, comp2] = await Promise.allSettled([
+    restricted.withOwner(alice, async () => {
+      const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+      return actions.apply(
+        accessA.forOrganization(orgId),
+        published,
+        peerCoordinationActions.computeProposals,
+        { session: { type: coordinationSessionType, id: sessionId } },
+        `p21-race-compute-1:${sessionId}`,
+      );
+    }),
+    restricted.withOwner(bob, async () => {
+      const accessB = await Access.load(restricted!, { owner: bob, scopes: ['ontology:read', 'ontology:write'] });
+      return actions.apply(
+        accessB.forOrganization(orgId),
+        published,
+        peerCoordinationActions.computeProposals,
+        { session: { type: coordinationSessionType, id: sessionId } },
+        `p21-race-compute-2:${sessionId}`,
+      );
+    }),
+  ]);
+  const compFulfilled = [comp1, comp2].filter((r) => r.status === 'fulfilled').length;
+  const compRejected = [comp1, comp2].filter((r) => r.status === 'rejected').length;
+  assert.equal(compFulfilled, 1, 'Exactly one concurrent ComputeCoordinationProposals must succeed');
+  assert.equal(compRejected, 1, 'The stale concurrent ComputeCoordinationProposals must reject with Conflict');
+
+  for (let i = 0; i < 6; i++) {
+    await automation.scanProcessRules(true);
+  }
+  const proposedRuleNow = await restricted.query<{ revision: number }>(
+    `SELECT revision FROM ${restricted.schema}.object_rules WHERE owner = $1 AND name = $2`,
+    [`org:${orgId}`, COORDINATION_SESSION_EXPIRY_RULE_NAMES.proposed],
+  );
+  const proposedRuns = await restricted.query<{ id: string; state: string; rule_rev: string }>(
+    `SELECT id, state, process_trigger->>'revision' AS rule_rev
+       FROM ${restricted.schema}.workflow_runs
+      WHERE owner = $1
+        AND process_trigger->'process'->>'to' = 'proposed'
+        AND process_trigger->>'revision' = $2
+      ORDER BY created_at DESC LIMIT 1`,
+    [`org:${orgId}`, String(proposedRuleNow.rows[0]!.revision)],
+  );
+  assert.equal(
+    proposedRuns.rows.length,
+    1,
+    'Proposed expiry workflow run at CURRENT rule revision MUST remain armed after concurrent compute race',
+  );
+
+  // Wait 1.2s so desiredDwell shrinks again, then PART B: race 2 concurrent RespondCoordination (`proposed -> collecting`)!
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+  const [resp1, resp2] = await Promise.allSettled([
+    restricted.withOwner(alice, async () => {
+      const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+      return actions.apply(
+        accessA.forOrganization(orgId),
+        published,
+        peerCoordinationActions.respondCoordination,
+        {
+          session: { type: coordinationSessionType, id: sessionId },
+          status: 'responded',
+          freeWindows: [
+            { start: '2027-08-20T18:30:00+08:00', end: '2027-08-20T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          ],
+        },
+        `p21-race-resp-a:${sessionId}`,
+      );
+    }),
+    restricted.withOwner(bob, async () => {
+      const accessB = await Access.load(restricted!, { owner: bob, scopes: ['ontology:read', 'ontology:write'] });
+      return actions.apply(
+        accessB.forOrganization(orgId),
+        published,
+        peerCoordinationActions.respondCoordination,
+        {
+          session: { type: coordinationSessionType, id: sessionId },
+          status: 'responded',
+          freeWindows: [
+            { start: '2027-08-20T18:30:00+08:00', end: '2027-08-20T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          ],
+        },
+        `p21-race-resp-b:${sessionId}`,
+      );
+    }),
+  ]);
+  assert.equal(
+    resp1.status,
+    'fulfilled',
+    `Alice concurrent RespondCoordination must succeed${resp1.status === 'rejected' ? `: ${String(resp1.reason)}` : ''}`,
+  );
+  assert.equal(
+    resp2.status,
+    'fulfilled',
+    `Bob concurrent RespondCoordination must succeed${resp2.status === 'rejected' ? `: ${String(resp2.reason)}` : ''}`,
+  );
+
+  for (let i = 0; i < 6; i++) {
+    await automation.scanProcessRules(true);
+  }
+  const collectingRuleNow = await restricted.query<{ revision: number }>(
+    `SELECT revision FROM ${restricted.schema}.object_rules WHERE owner = $1 AND name = $2`,
+    [`org:${orgId}`, COORDINATION_SESSION_EXPIRY_RULE_NAMES.collecting],
+  );
+  const collectingRuns = await restricted.query<{ id: string; available_at: Date; rule_rev: string }>(
+    `SELECT id, available_at, process_trigger->>'revision' AS rule_rev
+       FROM ${restricted.schema}.workflow_runs
+      WHERE owner = $1
+        AND process_trigger->'process'->>'to' = 'collecting'
+        AND process_trigger->>'revision' = $2
+      ORDER BY created_at DESC LIMIT 1`,
+    [`org:${orgId}`, String(collectingRuleNow.rows[0]!.revision)],
+  );
+  assert.equal(
+    collectingRuns.rows.length,
+    1,
+    'Collecting expiry workflow run at CURRENT rule revision MUST remain armed after concurrent respond race',
+  );
+
+  // Wait past expiresAt and prove Automate actually auto-expires the session cleanly under restricted NOBYPASSRLS!
+  const waitMs = Math.max(300, collectingRuns.rows[0]!.available_at.getTime() - Date.now() + 400);
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  let expired = false;
+  for (let i = 0; i < 12; i++) {
+    await automation.runOne();
+    const status = await restricted.withOwner(alice, async () => {
+      const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+      const obj = await new Objects(restricted!, published, accessA.forOrganization(orgId)).read({
+        type: coordinationSessionType,
+        id: sessionId,
+      });
+      return obj.properties.status;
+    });
+    if (status === 'expired') {
+      expired = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.equal(
+    expired,
+    true,
+    'Automate background auto-expiry MUST still fire and expire the session after concurrent transitions',
+  );
+});

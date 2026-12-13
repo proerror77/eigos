@@ -190,6 +190,7 @@ export function createCapabilities(
     ...peerA2AFunctions(db, {
       allowLoopbackHttp: db.sandboxEnabled,
       ...(peerVenueDiscovery ? { venueDiscovery: peerVenueDiscovery } : {}),
+      getFunctions,
     }),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),

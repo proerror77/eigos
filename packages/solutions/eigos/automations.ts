@@ -1,13 +1,17 @@
+import { NotFound } from '../../core/identity.js';
 import {
   PEER_SOLVER_ACTOR,
   coordinationSessionStateLogType,
+  coordinationSessionType,
   peerCoordinationActions,
 } from '../../ontology/peer-a2a.js';
 import { Access } from '../../runtime/access.js';
 import type { Actions } from '../../runtime/actions.js';
 import { Automation, initializeAutomation } from '../../runtime/automation.js';
-import type { Database } from '../../runtime/database.js';
+import type { Database, Sql } from '../../runtime/database.js';
 import { Metadata } from '../../runtime/metadata.js';
+import { Objects } from '../../runtime/objects.js';
+import { lockEdits } from '../../runtime/scenario-store.js';
 
 export const COORDINATION_SESSION_EXPIRY_RULE_NAMES = {
   collecting: 'Peer A2A 聚餐协调收集阶段超时自动过期',
@@ -176,74 +180,154 @@ export async function ensureCoordinationSessionExpiryRules(
  * the remaining seconds before `session.expiresAt` right BEFORE a real state transition
  * (`collecting -> proposed` or `proposed -> collecting`), preventing full-dwell drift or
  * infinite expiry extension while leaving unaffected pending runs untouched.
+ *
+ * Concurrency safety (`New P2-1`): executes inside a single transaction taking
+ * `object_rules FOR UPDATE` -> `lockEdits(orgOwner)` (matching `Automation.verifyProcessTrigger`'s
+ * exact Rule-then-Owner lock order for zero deadlock risk) and re-verifies the live
+ * `CoordinationSession` status/revision before mutating `object_rules`. If a concurrent writer
+ * already transitioned the session into `targetState` (or terminated it), this returns `false`
+ * without bumping rule `revision` or advancing `process_commit` past the winning transition.
  */
 export async function syncCoordinationSessionExpiryRuleForTransition(
   db: Database,
   organizationId: string,
   targetState: 'collecting' | 'proposed',
   expiresAt: string | Date,
-  options?: { metadata?: Metadata; actions?: Actions; now?: Date; fallbackAccess?: Access },
+  options?: {
+    metadata?: Metadata;
+    actions?: Actions;
+    now?: Date;
+    fallbackAccess?: Access;
+    sessionId?: string;
+    expectedFromState?: 'collecting' | 'proposed';
+    expectedSessionRevision?: number;
+  },
 ): Promise<boolean> {
   const owner = `org:${organizationId}`;
   const ruleName = COORDINATION_SESSION_EXPIRY_RULE_NAMES[targetState];
-  const existingRes = await db.query<{
-    id: string;
-    revision: number;
-    enabled: boolean;
-    body: { process?: { dwellSeconds?: number } };
-  }>(
-    `SELECT id, revision, enabled, body
-     FROM ${db.schema}.object_rules
-     WHERE owner = $1 AND ontology = 'Eigos' AND name = $2 AND enabled AND NOT (body ? 'machineryReview')
-     LIMIT 1`,
-    [owner, ruleName],
-  );
-  const prev = existingRes.rows[0];
-  if (!prev) return false;
-
-  const desiredDwell = computeRemainingExpiryDwellSeconds(expiresAt, options?.now);
-  if (Number(prev.body?.process?.dwellSeconds ?? 0) === desiredDwell) {
-    return false;
-  }
-
   const metadata = options?.metadata ?? new Metadata(db);
   const automation = new Automation(db, metadata, options?.actions as Actions);
-  const spec = buildCoordinationSessionExpiryRuleSpecs(desiredDwell).find(
-    (s) => s.process.to === targetState,
-  )!;
+  const effectiveSessionId =
+    options?.sessionId ??
+    (organizationId.startsWith('coord_') ? organizationId.slice('coord_'.length) : undefined);
 
-  const applyWithAccess = async (actorOwner: string, orgAccess: Access): Promise<boolean> =>
-    db.withOwner(actorOwner, async () => {
-      const model = await metadata.active('Eigos');
-      await orgAccess.refresh();
-      await automation.rule(orgAccess, model, {
-        id: prev.id,
-        revision: Number(prev.revision),
-        enabled: true,
-        name: spec.name,
-        process: spec.process,
-        effect: spec.effect,
-      });
-      return true;
-    });
+  const applyWithAccess = async (
+    actorOwner: string,
+    loadOrgAccess: (client: Sql) => Promise<Access>,
+  ): Promise<boolean> =>
+    db.withOwner(actorOwner, () =>
+      db.transaction(async (client) => {
+        // Acquire Rule Row Lock BEFORE Owner Edit Lock (same order as Automation.verifyProcessTrigger).
+        const existingRes = await db.query<{
+          id: string;
+          revision: number;
+          enabled: boolean;
+          body: { process?: { dwellSeconds?: number } };
+        }>(
+          `SELECT id, revision, enabled, body
+           FROM ${db.schema}.object_rules
+           WHERE owner = $1 AND ontology = 'Eigos' AND name = $2 AND enabled AND NOT (body ? 'machineryReview')
+           LIMIT 1
+           FOR UPDATE`,
+          [owner, ruleName],
+          client,
+        );
+        const prev = existingRes.rows[0];
+        if (!prev) return false;
+
+        const model = await metadata.active('Eigos', client);
+        const orgAccess = await loadOrgAccess(client);
+        await orgAccess.refresh(client);
+
+        // Serialize against concurrent CoordinationSession commits so processStart() cannot jump
+        // over a transition that already committed into targetState.
+        await lockEdits(db, model, owner, client);
+
+        let liveExpiresAt: string | Date = expiresAt;
+        if (effectiveSessionId) {
+          const graph = new Objects(db, model, orgAccess, client);
+          const liveSessionObj = await graph
+            .read({ type: coordinationSessionType, id: effectiveSessionId })
+            .catch((error) => {
+              if (error instanceof NotFound) return undefined;
+              throw error;
+            });
+          if (!liveSessionObj) return false;
+          const liveStatus = String(liveSessionObj.properties.status ?? '');
+          if (
+            liveStatus === targetState ||
+            liveStatus === 'confirmed' ||
+            liveStatus === 'canceled' ||
+            liveStatus === 'expired'
+          ) {
+            return false;
+          }
+          if (options?.expectedFromState && liveStatus !== options.expectedFromState) {
+            return false;
+          }
+          if (
+            options?.expectedSessionRevision !== undefined &&
+            liveSessionObj.revision !== options.expectedSessionRevision
+          ) {
+            return false;
+          }
+          if (typeof liveSessionObj.properties.expiresAt === 'string') {
+            liveExpiresAt = liveSessionObj.properties.expiresAt;
+          }
+        }
+
+        const effectiveNow = options?.now ?? new Date();
+        const liveExpiresMs = typeof liveExpiresAt === 'string' ? Date.parse(liveExpiresAt) : liveExpiresAt.getTime();
+        if (Number.isFinite(liveExpiresMs) && liveExpiresMs <= effectiveNow.getTime()) {
+          return false;
+        }
+        const desiredDwell = computeRemainingExpiryDwellSeconds(liveExpiresAt, effectiveNow);
+        if (Number(prev.body?.process?.dwellSeconds ?? 0) === desiredDwell) {
+          return false;
+        }
+
+        const spec = buildCoordinationSessionExpiryRuleSpecs(desiredDwell).find(
+          (s) => s.process.to === targetState,
+        )!;
+
+        await automation.rule(
+          orgAccess,
+          model,
+          {
+            id: prev.id,
+            revision: Number(prev.revision),
+            enabled: true,
+            name: spec.name,
+            process: spec.process,
+            effect: spec.effect,
+          },
+          client,
+        );
+        return true;
+      }),
+    );
 
   // Prefer the dedicated least-privilege solver actor (member of every coord_<sessionId> org
   // with ExpireCoordinationSession + CoordinationSessionStateLog grants) so guest-triggered
   // transitions can re-anchor Automate expiry without granting guests ExpireCoordinationSession.
   try {
-    const solverAccess = await db.withOwner(PEER_SOLVER_ACTOR, () =>
-      Access.load(db, {
-        owner: PEER_SOLVER_ACTOR,
-        scopes: ['ontology:read', 'ontology:write'],
-      }),
-    );
-    const solverOrgAccess = solverAccess.forOrganization(organizationId);
-    return await applyWithAccess(PEER_SOLVER_ACTOR, solverOrgAccess);
+    return await applyWithAccess(PEER_SOLVER_ACTOR, async (client) => {
+      const solverAccess = await Access.load(
+        db,
+        {
+          owner: PEER_SOLVER_ACTOR,
+          scopes: ['ontology:read', 'ontology:write'],
+        },
+        client,
+      );
+      return solverAccess.forOrganization(organizationId);
+    });
   } catch {
     if (!options?.fallbackAccess) return false;
     try {
-      const fallbackOrg = options.fallbackAccess.forOrganization(organizationId);
-      return await applyWithAccess(options.fallbackAccess.actorOwner, fallbackOrg);
+      return await applyWithAccess(options.fallbackAccess.actorOwner, async () =>
+        options.fallbackAccess!.forOrganization(organizationId),
+      );
     } catch {
       return false;
     }

@@ -504,11 +504,12 @@ function buildAmapVenueDiscovery(ctx: ConsumerMcpContext): VenueDiscoveryProvide
 }
 
 function registerPeerConsumerTools(ctx: ConsumerMcpContext): void {
-  const { server, db, metadata, p, response, authorize, publicUrl, allowLoopbackHttp } = ctx;
+  const { server, db, metadata, capabilities, p, response, authorize, publicUrl, allowLoopbackHttp } = ctx;
   const peerService = new PeerA2AService(db, {
     publicUrl,
     allowLoopbackHttp,
     metadata,
+    getFunctions: () => capabilities.functions,
     venueDiscovery: ctx.venueDiscovery ?? buildAmapVenueDiscovery(ctx),
   });
 

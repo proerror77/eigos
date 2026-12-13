@@ -32,6 +32,7 @@ import {
   coordinationSessionType,
   peerConnectionType,
   peerCoordinationActions,
+  peerCoordinationFunctionNames,
   peerProfileType,
 } from './peer-a2a.js';
 import type { OntologyDocument } from './schema.js';
@@ -394,6 +395,7 @@ export const businessAgentProfiles: AgentProfile[] = [
     interfaces: ['NetCommitment'],
     links: [coordinationSessionParticipantsLink],
     actions: Object.values(peerCoordinationActions),
+    functions: [peerCoordinationFunctionNames.rankDinnerProposals],
     instructions: [
       {
         action: peerCoordinationActions.upsertProfile,
@@ -405,7 +407,8 @@ export const businessAgentProfiles: AgentProfile[] = [
       },
       {
         action: peerCoordinationActions.proposeDinner,
-        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP).',
+        function: peerCoordinationFunctionNames.rankDinnerProposals,
+        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP). When eigos-peer-dinner-ranker is active, ranking flows through rankCoordinationDinnerProposals using strictly 10 anonymized aggregate features.',
       },
       {
         action: peerCoordinationActions.confirmProposal,

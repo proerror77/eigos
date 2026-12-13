@@ -16,6 +16,13 @@ import {
   venueCandidateSchema,
 } from '../capabilities/peer-a2a/types.js';
 import {
+  rankedPeerDinnerCandidateSchema,
+} from '../capabilities/peer-a2a/dinner-ranker-model.js';
+import {
+  computeProvenanceSchema,
+  safeIdempotencyKeySchema,
+} from './multi-leg-trip.js';
+import {
   commitmentApproval,
   commitmentContact,
   commitmentState,
@@ -29,6 +36,7 @@ import {
   jsonSchema,
   sha256Digest,
   toFunctionName,
+  trimmedText,
 } from './primitives.js';
 import { objectRefSchema, type OntologyDocument } from './schema.js';
 
@@ -44,6 +52,14 @@ export const PEER_SOLVER_ACTOR = 'system:peer-a2a-solver';
 export const PEER_GUEST_ACTOR = 'system:peer-a2a-guest';
 export const PEER_SOLVER_GROUP = 'peer-coordination-solver';
 export const PEER_GUEST_GROUP = 'peer-coordination-guest-writer';
+/**
+ * Dedicated operator-scoped Foundry Organization holding the shared cross-user
+ * `eigos-peer-dinner-ranker` ComputeEndpoint, TrainingRuns, immutable ModelArtifacts,
+ * EndpointModelBindings, anonymized ComputeInvocations, and PredictionOutcomes.
+ * Does NOT match `DEFAULT_MEMBER_COLLAB_ORG_PREFIXES` (`coord_`, `pair_`, `trip_`),
+ * so consumer (`memberAccess: true`) tokens remain strictly isolated from it.
+ */
+export const PEER_DINNER_ML_ORG_ID = 'peer_dinner_ml';
 
 export const peerCoordinationActions = {
   upsertProfile: 'UpsertPeerProfile',
@@ -84,6 +100,7 @@ export const peerCoordinationFunctionNames = {
   confirmProposal: toFunctionName(peerCoordinationActions.confirmProposal),
   cancelSession: toFunctionName(peerCoordinationActions.cancelSession),
   expireSession: toFunctionName(peerCoordinationActions.expireSession),
+  rankDinnerProposals: 'rankCoordinationDinnerProposals',
 } as const;
 
 export const ontologyPeerConnectionStatusSchema = z.enum([
@@ -196,6 +213,12 @@ export const coordinationSessionObjectSchema = z.strictObject({
   icsPayload: z.string().nullable().optional(),
   handoffsJson: z.string().nullable().optional(),
   receipts: z.array(observedReceipt).max(20),
+  lastComputeInvocationId: z.uuid().nullable().optional(),
+  lastModelArtifactDigest: sha256Digest.nullable().optional(),
+  lastModelName: trimmedText(120).nullable().optional(),
+  lastModelVersion: trimmedText(64).nullable().optional(),
+  lastModelBindingId: z.uuid().nullable().optional(),
+  lastRankedCandidatesJson: z.string().nullable().optional(),
   createdAt: isoTimestamp,
   updatedAt: isoTimestamp,
 });
@@ -305,6 +328,8 @@ export const respondCoordinationActionInputSchema = z
 export const computeCoordinationProposalsActionInputSchema = z.strictObject({
   session: objectRefSchema,
   venueCandidates: z.array(venueCandidateSchema).max(25).optional(),
+  endpointName: trimmedText(80).optional(),
+  endpointVersion: trimmedText(64).optional(),
 });
 
 export const confirmCoordinationProposalActionInputSchema = z.strictObject({
@@ -313,16 +338,85 @@ export const confirmCoordinationProposalActionInputSchema = z.strictObject({
   approval: commitmentApproval.optional(),
   contact: commitmentContact.optional(),
   participantId: z.uuid().optional(),
+  computeInvocationId: z.uuid().optional(),
 });
 
 export const cancelCoordinationSessionActionInputSchema = z.strictObject({
   session: objectRefSchema,
   reason: z.string().trim().min(1).max(200).optional(),
+  computeInvocationId: z.uuid().optional(),
 });
 
 export const expireCoordinationSessionActionInputSchema = z.strictObject({
   session: objectRefSchema,
 });
+
+export const rankCoordinationDinnerProposalsInputSchema = z.strictObject({
+  session: objectRefSchema,
+  venueCandidates: z.array(venueCandidateSchema).max(25).optional(),
+  endpointName: trimmedText(80).optional(),
+  endpointVersion: trimmedText(64).optional(),
+  idempotencyKey: safeIdempotencyKeySchema.optional(),
+});
+export type RankCoordinationDinnerProposalsInput = z.input<typeof rankCoordinationDinnerProposalsInputSchema>;
+
+const dinnerProposalVenueSummarySchema = z.strictObject({
+  id: z.string().min(1).max(120),
+  name: z.string().min(1).max(120),
+  city: z.string().min(1).max(80),
+  district: z.string().min(1).max(80).optional(),
+  address: z.string().min(1).max(200).optional(),
+  cuisines: z.array(z.string().min(1).max(40)).max(12),
+  rating: z.number().finite().min(0).max(5).optional(),
+  reviewCount: z.number().int().min(0).max(10_000_000).optional(),
+  lat: z.number().finite().min(-90).max(90).optional(),
+  lng: z.number().finite().min(-180).max(180).optional(),
+  provider: z.string().min(1).max(40).optional(),
+  bookingUrl: z.string().max(2000).optional(),
+});
+
+const dinnerProposalCommuteSummarySchema = z.strictObject({
+  midpoint: z.strictObject({ lat: z.number().finite(), lng: z.number().finite() }).optional(),
+  averageKm: z.number().finite().nonnegative().optional(),
+  maxKm: z.number().finite().nonnegative().optional(),
+  participantCount: z.number().int().nonnegative().optional(),
+  participants: z.array(
+    z.strictObject({
+      participantLabel: z.string().min(1).max(80),
+      approxKm: z.number().finite().nonnegative().optional(),
+      approxDriveMinutes: z.number().int().nonnegative().optional(),
+    }),
+  ).max(20),
+});
+
+export const rankedDinnerProposalSchema = z.strictObject({
+  proposalIndex: z.number().int().nonnegative().max(20),
+  termsDigest: sha256Digest,
+  start: isoTimestamp,
+  end: isoTimestamp,
+  timeZone: z.string().min(1).max(64),
+  venue: dinnerProposalVenueSummarySchema,
+  estimatedPerPersonMinor: z.number().int().min(0).max(10_000_000),
+  currency: z.string().min(3).max(8),
+  matchedCuisines: z.array(z.string().min(1).max(40)).max(20),
+  respectedExclusions: z.array(z.string().min(1).max(40)).max(40),
+  attendanceCount: z.number().int().positive(),
+  totalParticipants: z.number().int().positive(),
+  missingParticipants: z.array(z.string().min(1).max(80)).max(20),
+  commuteSummary: dinnerProposalCommuteSummarySchema,
+});
+
+export const rankCoordinationDinnerProposalsResultSchema = z.strictObject({
+  session: objectRefSchema,
+  sessionId: z.uuid(),
+  revision: z.number().int().positive(),
+  topCandidateIndex: z.number().int().nonnegative().max(100),
+  topTermsDigest: sha256Digest,
+  proposals: z.array(rankedDinnerProposalSchema).min(1).max(3),
+  rankedCandidates: z.array(rankedPeerDinnerCandidateSchema).min(1).max(20),
+  computeProvenance: computeProvenanceSchema,
+});
+export type RankCoordinationDinnerProposalsResult = z.infer<typeof rankCoordinationDinnerProposalsResultSchema>;
 
 // ---------------------------------------------------------------------------
 // Ontology slice definition
@@ -402,6 +496,19 @@ const coordinationParticipantDef = defineObject({
   titleProperty: 'displayName',
   schema: coordinationParticipantObjectSchema,
 });
+
+// Mark internal ML provenance properties hidden on CoordinationSession (ZERO PSP).
+for (const propName of [
+  'lastComputeInvocationId',
+  'lastModelArtifactDigest',
+  'lastModelName',
+  'lastModelVersion',
+  'lastModelBindingId',
+  'lastRankedCandidatesJson',
+] as const) {
+  coordinationSessionDef.properties[propName]!.renderHints = { visibility: 'hidden' };
+  coordinationSessionDef.properties[propName]!.classification = { sensitivity: 'INTERNAL', compartments: [] };
+}
 
 // Mark internal PSP group-tag properties hidden in UI/render hints.
 coordinationParticipantDef.properties.solverReadGroup!.renderHints = { visibility: 'hidden' };
@@ -493,14 +600,24 @@ export const peerCoordinationDefinition: Pick<
       to: { type: coordinationParticipantType, name: 'session', cardinality: 'one' },
     }),
   ],
-  functionTypes: actionSpecs.map((spec) => ({
-    apiName: toFunctionName(spec.apiName),
-    description: spec.description,
-    parameters: jsonSchema(spec.parameters),
-    returns: jsonSchema(objectRefSchema),
-    edits: true,
-    dependencies: peerDeps,
-  })),
+  functionTypes: [
+    ...actionSpecs.map((spec) => ({
+      apiName: toFunctionName(spec.apiName),
+      description: spec.description,
+      parameters: jsonSchema(spec.parameters),
+      returns: jsonSchema(objectRefSchema),
+      edits: true,
+      dependencies: peerDeps,
+    })),
+    {
+      apiName: peerCoordinationFunctionNames.rankDinnerProposals,
+      description:
+        'Generate constraint-checked multi-party dinner (time slot × venue) candidates via governed server-side PSP solver access, extract strictly 10 anonymized aggregate features (zero PSP), and rank them via the governed Foundry ML ComputeRegistry endpoint (eigos-peer-dinner-ranker) with full immutable model provenance.',
+      parameters: jsonSchema(rankCoordinationDinnerProposalsInputSchema),
+      returns: jsonSchema(rankCoordinationDinnerProposalsResultSchema),
+      dependencies: peerDeps,
+    },
+  ],
   actionTypes: actionSpecs.map((spec) => ({
     apiName: spec.apiName,
     description: spec.description,
