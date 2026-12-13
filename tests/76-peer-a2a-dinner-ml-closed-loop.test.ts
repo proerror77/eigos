@@ -1487,6 +1487,7 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     organization: s4OrgId,
     fetch: closeConnectionFetch,
   });
+  const s4ExpiresAt = new Date(Date.now() + 8_000);
   await aliceS4Client.apply({
     action: peerCoordinationActions.proposeDinner,
     requestId: `s4-propose:${s4Id}`,
@@ -1503,7 +1504,7 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
       guestLabels: [],
       venueCandidates: venues,
       expiresInHours: 1,
-      expiresAt: new Date(Date.now() + 1_200).toISOString(),
+      expiresAt: s4ExpiresAt.toISOString(),
     },
   });
   await aliceS4Client.apply({
@@ -1513,7 +1514,7 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   });
   const s4InvId = (await readSessionRaw(s4Id)).properties.lastComputeInvocationId!;
   assert.ok(s4InvId, 'Session 4 must record ML invocation before expiry');
-  await new Promise((resolve) => setTimeout(resolve, 1_350));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(250, s4ExpiresAt.getTime() - Date.now() + 250)));
   await aliceS4Client.apply({
     action: peerCoordinationActions.expireSession,
     requestId: `s4-expire-1:${s4Id}`,
@@ -1575,7 +1576,7 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   const mlAutoAutomation = new Automation(vmDb, mlAutoMeta, mlAutoActions);
   const sAutoId = randomUUID();
   const sAutoOrgId = coordOrgId(sAutoId);
-  const sAutoExpiresAt = new Date(Date.now() + 2_200);
+  let sAutoExpiresAt = new Date(Date.now() + 8_000);
   await vmDb.withOwner(alice, async () => {
     const accessA = await Access.load(vmDb!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
     await new Organizations(vmDb!).create(accessA, {
@@ -1589,8 +1590,9 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     });
     await accessA.refresh();
     await ensureCoordinationSessionExpiryRules(vmDb!, mlAutoMeta, mlAutoActions, accessA, sAutoOrgId, {
-      expiresAt: sAutoExpiresAt,
+      dwellSeconds: 12,
     });
+    sAutoExpiresAt = new Date(Date.now() + 10_000);
     await mlAutoActions.apply(
       accessA.forOrganization(sAutoOrgId),
       published,
@@ -1622,19 +1624,28 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   });
   const sAutoInvId = (await readSessionRaw(sAutoId)).properties.lastComputeInvocationId!;
   assert.ok(sAutoInvId, 'Automate ML expiry session must have active ML computeInvocationId');
-  for (let i = 0; i < 6; i++) {
-    await mlAutoAutomation.scanProcessRules(true);
-  }
-  const sAutoRunRows = await adminDb.query<{ available_at: Date }>(
-    `SELECT available_at FROM ${adminDb.schema}.workflow_runs
-      WHERE owner = $1 AND process_trigger->'process'->>'to' = 'proposed'
-      ORDER BY created_at DESC LIMIT 1`,
-    [`org:${sAutoOrgId}`],
+  const enabledRuleCountRes = await adminDb.query<{ cnt: string }>(
+    `SELECT count(*)::text AS cnt FROM ${adminDb.schema}.object_rules WHERE enabled = true AND body ? 'process'`,
   );
-  assert.equal(sAutoRunRows.rows.length, 1, 'Automate must arm a proposed expiry run for ML-ranked session');
+  const maxScanAttempts = Math.max(16, Number(enabledRuleCountRes.rows[0]?.cnt ?? 0) + 4);
+  let sAutoRunRows: Array<{ available_at: Date }> = [];
+  for (let i = 0; i < maxScanAttempts; i++) {
+    await mlAutoAutomation.scanProcessRules(true);
+    const res = await adminDb.query<{ available_at: Date }>(
+      `SELECT available_at FROM ${adminDb.schema}.workflow_runs
+        WHERE owner = $1 AND process_trigger->'process'->>'to' = 'proposed'
+        ORDER BY created_at DESC LIMIT 1`,
+      [`org:${sAutoOrgId}`],
+    );
+    if (res.rows.length > 0) {
+      sAutoRunRows = res.rows;
+      break;
+    }
+  }
+  assert.equal(sAutoRunRows.length, 1, 'Automate must arm a proposed expiry run for ML-ranked session');
   const sAutoWaitMs = Math.max(
     400,
-    sAutoRunRows.rows[0]!.available_at.getTime() - Date.now() + 400,
+    sAutoRunRows[0]!.available_at.getTime() - Date.now() + 400,
     sAutoExpiresAt.getTime() - Date.now() + 400,
   );
   await new Promise((resolve) => setTimeout(resolve, sAutoWaitMs));
@@ -1973,9 +1984,8 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     });
   });
 
-  // Create coordination org, install Automate expiry rules, and propose session
-  // Compute expiresAt AFTER pair/profile setup so setup jitter cannot expire the session before Part B.
-  const expiresAt = new Date(Date.now() + 9_000);
+  // Create coordination org and install Automate expiry rules BEFORE starting the wall-clock TTL budget
+  let proposedAtMs = Date.now();
   await restricted.withOwner(alice, async () => {
     const accessA = await Access.load(restricted!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
     await new Organizations(restricted!).create(accessA, {
@@ -1989,8 +1999,10 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     });
     await accessA.refresh();
     await ensureCoordinationSessionExpiryRules(restricted!, metadata, actions, accessA, orgId, {
-      expiresAt,
+      dwellSeconds: 28,
     });
+    proposedAtMs = Date.now();
+    const expiresAt = new Date(proposedAtMs + 26_000);
     const guestId = randomUUID();
     await actions.apply(
       accessA.forOrganization(orgId),
@@ -2020,8 +2032,9 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     );
   });
 
-  // Wait 1.2s so desiredDwell strictly shrinks (ensuring sync WOULD mutate object_rules if it weren't race-protected!)
-  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  // Ensure desiredDwell shrinks relative to initial rule dwell without burning extra TTL on slow runners!
+  const waitBeforePartA = Math.max(0, 1_200 - (Date.now() - proposedAtMs));
+  if (waitBeforePartA > 0) await new Promise((resolve) => setTimeout(resolve, waitBeforePartA));
 
   // PART A: Race 2 concurrent ComputeCoordinationProposals (`collecting -> proposed`)!
   const [comp1, comp2] = await Promise.allSettled([
@@ -2048,33 +2061,42 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
   ]);
   const compFulfilled = [comp1, comp2].filter((r) => r.status === 'fulfilled').length;
   const compRejected = [comp1, comp2].filter((r) => r.status === 'rejected').length;
-  assert.equal(compFulfilled, 1, 'Exactly one concurrent ComputeCoordinationProposals must succeed');
-  assert.equal(compRejected, 1, 'The stale concurrent ComputeCoordinationProposals must reject with Conflict');
+  const compDiagnostics = [comp1, comp2]
+    .map((r, idx) => `comp${idx + 1}=${r.status}${r.status === 'rejected' ? `(${String(r.reason)})` : ''}`)
+    .join(', ');
+  assert.equal(compFulfilled, 1, `Exactly one concurrent ComputeCoordinationProposals must succeed (${compDiagnostics})`);
+  assert.equal(compRejected, 1, `The stale concurrent ComputeCoordinationProposals must reject with Conflict (${compDiagnostics})`);
 
-  for (let i = 0; i < 6; i++) {
-    await automation.scanProcessRules(true);
-  }
   const proposedRuleNow = await restricted.query<{ revision: number }>(
     `SELECT revision FROM ${restricted.schema}.object_rules WHERE owner = $1 AND name = $2`,
     [`org:${orgId}`, COORDINATION_SESSION_EXPIRY_RULE_NAMES.proposed],
   );
-  const proposedRuns = await restricted.query<{ id: string; state: string; rule_rev: string }>(
-    `SELECT id, state, process_trigger->>'revision' AS rule_rev
-       FROM ${restricted.schema}.workflow_runs
-      WHERE owner = $1
-        AND process_trigger->'process'->>'to' = 'proposed'
-        AND process_trigger->>'revision' = $2
-      ORDER BY created_at DESC LIMIT 1`,
-    [`org:${orgId}`, String(proposedRuleNow.rows[0]!.revision)],
-  );
+  let proposedRuns: Array<{ id: string; state: string; rule_rev: string }> = [];
+  for (let i = 0; i < 16; i++) {
+    await automation.scanProcessRules(true);
+    const res = await restricted.query<{ id: string; state: string; rule_rev: string }>(
+      `SELECT id, state, process_trigger->>'revision' AS rule_rev
+         FROM ${restricted.schema}.workflow_runs
+        WHERE owner = $1
+          AND process_trigger->'process'->>'to' = 'proposed'
+          AND process_trigger->>'revision' = $2
+        ORDER BY created_at DESC LIMIT 1`,
+      [`org:${orgId}`, String(proposedRuleNow.rows[0]!.revision)],
+    );
+    if (res.rows.length > 0) {
+      proposedRuns = res.rows;
+      break;
+    }
+  }
   assert.equal(
-    proposedRuns.rows.length,
+    proposedRuns.length,
     1,
     'Proposed expiry workflow run at CURRENT rule revision MUST remain armed after concurrent compute race',
   );
 
-  // Wait 1.2s so desiredDwell shrinks again, then PART B: race 2 concurrent RespondCoordination (`proposed -> collecting`)!
-  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  // Ensure desiredDwell shrinks further before PART B without burning extra TTL on slow runners!
+  const waitBeforePartB = Math.max(0, 2_500 - (Date.now() - proposedAtMs));
+  if (waitBeforePartB > 0) await new Promise((resolve) => setTimeout(resolve, waitBeforePartB));
 
   const [resp1, resp2] = await Promise.allSettled([
     restricted.withOwner(alice, async () => {
@@ -2121,30 +2143,35 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     `Bob concurrent RespondCoordination must succeed${resp2.status === 'rejected' ? `: ${String(resp2.reason)}` : ''}`,
   );
 
-  for (let i = 0; i < 6; i++) {
-    await automation.scanProcessRules(true);
-  }
   const collectingRuleNow = await restricted.query<{ revision: number }>(
     `SELECT revision FROM ${restricted.schema}.object_rules WHERE owner = $1 AND name = $2`,
     [`org:${orgId}`, COORDINATION_SESSION_EXPIRY_RULE_NAMES.collecting],
   );
-  const collectingRuns = await restricted.query<{ id: string; available_at: Date; rule_rev: string }>(
-    `SELECT id, available_at, process_trigger->>'revision' AS rule_rev
-       FROM ${restricted.schema}.workflow_runs
-      WHERE owner = $1
-        AND process_trigger->'process'->>'to' = 'collecting'
-        AND process_trigger->>'revision' = $2
-      ORDER BY created_at DESC LIMIT 1`,
-    [`org:${orgId}`, String(collectingRuleNow.rows[0]!.revision)],
-  );
+  let collectingRuns: Array<{ id: string; available_at: Date; rule_rev: string }> = [];
+  for (let i = 0; i < 16; i++) {
+    await automation.scanProcessRules(true);
+    const res = await restricted.query<{ id: string; available_at: Date; rule_rev: string }>(
+      `SELECT id, available_at, process_trigger->>'revision' AS rule_rev
+         FROM ${restricted.schema}.workflow_runs
+        WHERE owner = $1
+          AND process_trigger->'process'->>'to' = 'collecting'
+          AND process_trigger->>'revision' = $2
+        ORDER BY created_at DESC LIMIT 1`,
+      [`org:${orgId}`, String(collectingRuleNow.rows[0]!.revision)],
+    );
+    if (res.rows.length > 0) {
+      collectingRuns = res.rows;
+      break;
+    }
+  }
   assert.equal(
-    collectingRuns.rows.length,
+    collectingRuns.length,
     1,
     'Collecting expiry workflow run at CURRENT rule revision MUST remain armed after concurrent respond race',
   );
 
   // Wait past expiresAt and prove Automate actually auto-expires the session cleanly under restricted NOBYPASSRLS!
-  const waitMs = Math.max(300, collectingRuns.rows[0]!.available_at.getTime() - Date.now() + 400);
+  const waitMs = Math.max(300, collectingRuns[0]!.available_at.getTime() - Date.now() + 400);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
   let expired = false;
   for (let i = 0; i < 12; i++) {

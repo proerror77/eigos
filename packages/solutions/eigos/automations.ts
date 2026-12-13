@@ -1,4 +1,4 @@
-import { NotFound } from '../../core/identity.js';
+import { NotFound, PermissionDenied } from '../../core/identity.js';
 import {
   PEER_SOLVER_ACTOR,
   coordinationSessionStateLogType,
@@ -323,7 +323,7 @@ export async function syncCoordinationSessionExpiryRuleForTransition(
       return solverAccess.forOrganization(organizationId);
     });
   } catch (solverErr) {
-    if (!options?.fallbackAccess) {
+    if (!options?.fallbackAccess || !(solverErr instanceof PermissionDenied)) {
       console.warn(
         JSON.stringify({
           event: 'peer_expiry_rule_sync_failed',
