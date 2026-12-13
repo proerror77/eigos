@@ -36,6 +36,7 @@ import {
   type VenueDiscoveryProvider,
 } from '../../packages/capabilities/peer-a2a/index.js';
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
+import { orgScopedPeerCoordinationActions } from '../../packages/ontology/peer-a2a.js';
 import { ACTION_EFFECT_BY_NAME } from '../../packages/solutions/eigos/definition.js';
 import { publicError } from './public-error.js';
 
@@ -503,10 +504,11 @@ function buildAmapVenueDiscovery(ctx: ConsumerMcpContext): VenueDiscoveryProvide
 }
 
 function registerPeerConsumerTools(ctx: ConsumerMcpContext): void {
-  const { server, db, p, response, authorize, publicUrl, allowLoopbackHttp } = ctx;
+  const { server, db, metadata, p, response, authorize, publicUrl, allowLoopbackHttp } = ctx;
   const peerService = new PeerA2AService(db, {
     publicUrl,
     allowLoopbackHttp,
+    metadata,
     venueDiscovery: ctx.venueDiscovery ?? buildAmapVenueDiscovery(ctx),
   });
 
@@ -633,6 +635,7 @@ async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise
     model.interfaces.has(targetType) ? model.concreteTypes(targetType) : undefined;
 
   for (const action of document.actionTypes) {
+    if (orgScopedPeerCoordinationActions.has(action.apiName)) continue;
     const toolName = `action_${action.apiName}`;
     const guidance = profileInstructionsFor(document.agentProfiles, 'action', action.apiName);
     const paramHint = summarizeParameters(action.parameters, action.objectParameters);

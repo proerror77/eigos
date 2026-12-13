@@ -15,6 +15,7 @@ import { digest } from '../packages/core/identity.js';
 import { businessAgentProfiles } from '../packages/ontology/agent-profiles.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { networkContract } from '../packages/ontology/network-contract.js';
+import { orgScopedPeerCoordinationActions } from '../packages/ontology/peer-a2a.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { taskCatalogueScope } from '../packages/runtime/agent-catalogue.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
@@ -231,6 +232,18 @@ test('P0-1: Consumer MCP exposes real typed JSON schemas and accurate destructiv
       openWorldHint: false,
     });
 
+    // 5b. Consumer /mcp must NOT expose the 8 org-scoped Peer A2A action_* tools (which fail 403 without forOrganization),
+    //     while keeping owner-scoped action_UpsertPeerProfile and all 12 dedicated peer_* MCP tools available.
+    for (const excluded of orgScopedPeerCoordinationActions) {
+      assert.equal(
+        byName.has(`action_${excluded}`),
+        false,
+        `Org-scoped Peer A2A tool action_${excluded} must not be exposed on consumer /mcp`,
+      );
+    }
+    assert.ok(byName.has('action_UpsertPeerProfile'), 'Owner-scoped action_UpsertPeerProfile must remain available');
+    assert.ok(byName.has('peer_propose_dinner'), 'Dedicated peer_* consumer MCP tools must remain available');
+
     // 6. Zero consumer action_* / function_* tools degrade published schemas to untyped records or leak `$schema`.
     const actionDefByName = new Map(businessDefinition.actionTypes.map(a => [a.apiName, a]));
     const fnDefByName = new Map(businessDefinition.functionTypes.map(fn => [fn.apiName, fn]));
@@ -329,8 +342,8 @@ test('P0-2: Server startup verifies Peer A2A FORCE RLS fail-closed when owner is
     await assertOwnerIsolation(restricted);
     await assertEigosStartupIsolation(restricted);
 
-    // 3. Remove FORCE ROW LEVEL SECURITY on one Peer A2A table -> startup check MUST fail closed!
-    await f.db.query(`ALTER TABLE ${f.db.schema}.peer_profiles NO FORCE ROW LEVEL SECURITY`);
+    // 3. Remove FORCE ROW LEVEL SECURITY on peer_auth_tokens -> startup check MUST fail closed!
+    await f.db.query(`ALTER TABLE ${f.db.schema}.peer_auth_tokens NO FORCE ROW LEVEL SECURITY`);
     await assert.rejects(
       () => assertEigosStartupIsolation(restricted!),
       /Peer A2A coordination tables require ENABLE \+ FORCE ROW LEVEL SECURITY and restrictive policies/,
@@ -360,7 +373,7 @@ test('P0-2: Server startup verifies Peer A2A FORCE RLS fail-closed when owner is
     assert.equal(bootFailed, true, 'Server boot with EIGOS_ENFORCE_OWNER_RLS=true must fail closed when Peer A2A FORCE RLS is missing');
 
     // 5. Restoring FORCE RLS makes startup verification pass again.
-    await f.db.query(`ALTER TABLE ${f.db.schema}.peer_profiles FORCE ROW LEVEL SECURITY`);
+    await f.db.query(`ALTER TABLE ${f.db.schema}.peer_auth_tokens FORCE ROW LEVEL SECURITY`);
     await assertEigosStartupIsolation(restricted);
   } finally {
     await restricted?.close();
@@ -489,14 +502,16 @@ test('P0-5: CI governance guards against shadow-SQL drift, untagged Action effec
   assert.deepEqual(checkShadowSqlTables(), []);
   const discovered = scanShadowSqlTables();
   const discoveredTables = new Set(discovered.map(d => d.table));
-  for (const table of ['account_provider_credentials', 'peer_profiles', 'peer_connections', 'coordination_sessions', 'coordination_participants', 'vm_installation']) {
+  for (const table of ['account_provider_credentials', 'peer_auth_tokens', 'vm_installation']) {
     assert(discoveredTables.has(table), `Expected allowlisted table '${table}' to be discovered by scanShadowSqlTables()`);
     assert.ok(APP_SQL_TABLE_ALLOWLIST[table], `Expected '${table}' in APP_SQL_TABLE_ALLOWLIST`);
   }
   assert.equal(APP_SQL_TABLE_ALLOWLIST.account_provider_credentials!.category, 'encrypted_secrets');
+  assert.equal(APP_SQL_TABLE_ALLOWLIST.peer_auth_tokens!.category, 'auth_iam');
   assert.equal(APP_SQL_TABLE_ALLOWLIST.vm_installation!.category, 'ops_runtime');
-  for (const peerTable of ['peer_profiles', 'peer_connections', 'coordination_sessions', 'coordination_participants']) {
-    assert.equal(APP_SQL_TABLE_ALLOWLIST[peerTable]!.category, 'grandfathered_pending_p1_ontology');
+  for (const retiredTable of ['peer_profiles', 'peer_connections', 'coordination_sessions', 'coordination_participants']) {
+    assert.equal(APP_SQL_TABLE_ALLOWLIST[retiredTable], undefined, `Retired Peer A2A shadow table '${retiredTable}' must not remain allowlisted`);
+    assert.equal(discoveredTables.has(retiredTable), false, `Retired Peer A2A shadow table '${retiredTable}' must not be declared`);
   }
 
   // 2. Synthetic temp repo containing an unauthorized shadow-SQL table MUST be rejected!
@@ -522,7 +537,7 @@ test('P0-5: CI governance guards against shadow-SQL drift, untagged Action effec
     // Declaring an allowlisted table in an unexpected file MUST also fail governance.
     await writeFile(
       join(tempRoot, 'packages/capabilities/shadow/schema.ts'),
-      'export const ddl = `CREATE TABLE IF NOT EXISTS ${s}.peer_profiles (owner text PRIMARY KEY)`;\n',
+      'export const ddl = `CREATE TABLE IF NOT EXISTS ${s}.peer_auth_tokens (id uuid PRIMARY KEY)`;\n',
     );
     const locViolations = checkShadowSqlTables(tempRoot);
     assert.equal(locViolations.length, 1);

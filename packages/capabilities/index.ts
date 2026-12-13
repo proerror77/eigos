@@ -9,6 +9,8 @@ import { restaurantFunctions } from './dining/restaurant-services.js';
 import { scheduleJourneyFunctions } from './scheduling/schedule-journey.js';
 import { itineraryContinuityFunctions } from './scheduling/itinerary-continuity.js';
 import { multiLegTripFunctions } from './scheduling/multi-leg-trip.js';
+import { peerA2AFunctions } from './peer-a2a/functions.js';
+import { createLiveVenueDiscoveryProvider } from './peer-a2a/venue-discovery.js';
 import { fliggyHandoffFunctions } from './fliggy/travel-handoff.js';
 import type { ConnectionConfig } from '../core/config.js';
 import { configuredSource } from './didi/config.js';
@@ -172,11 +174,23 @@ export function createCapabilities(
   const sharedAmap = configuredAmap(connections.amap, connections.amapFetch, connections.betaAmap);
   const getFunctions = () => capabilities.functions;
   const notifications = configuredTravelNotifications(db, getFunctions, connections.travelPA, connections.travelPAFetch);
+  const peerVenueDiscovery =
+    connections.amap || connections.betaAmap?.path || connections.amapFetch
+      ? createLiveVenueDiscoveryProvider({
+          connectionFile: connections.amap,
+          betaConnectionFile: connections.betaAmap?.path,
+          fetcher: connections.amapFetch,
+        })
+      : undefined;
   const handlers = new Map([
     ...schedulingFunctions(db, getFunctions),
     ...scenarioMetricsFunctions(db),
     ...itineraryContinuityFunctions(db, () => capabilities.actions),
     ...multiLegTripFunctions(),
+    ...peerA2AFunctions(db, {
+      allowLoopbackHttp: db.sandboxEnabled,
+      ...(peerVenueDiscovery ? { venueDiscovery: peerVenueDiscovery } : {}),
+    }),
     ...scheduleJourneyFunctions,
     ...transferDecisionFunctions(),
     ...itineraryDecisionFunctions(db),

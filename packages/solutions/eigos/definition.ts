@@ -13,6 +13,16 @@ import {
   multiLegTripStatusSchema,
   multiLegTripType,
 } from '../../ontology/multi-leg-trip.js';
+import {
+  coordinationParticipantType,
+  coordinationSessionStateLogType,
+  coordinationSessionType,
+  peerConnectionType,
+  peerCoordinationActions,
+  peerCoordinationDefinition,
+  peerProfileType,
+} from '../../ontology/peer-a2a.js';
+import { coordinationStatusSchema } from '../../capabilities/peer-a2a/types.js';
 import { executeHotelDependentTrip, hotelDependencyCriterion, tripHotelDependencyDefinition } from '../../ontology/trip-hotel-dependency.js';
 import { travelHandoffDefinition } from '../../ontology/travel-handoff.js';
 import { calendarJourneyDefinition as journey, calendarJourneyState, journeyType } from '../../ontology/calendar-journey.js';
@@ -221,7 +231,7 @@ function composeDocument(
 export const businessDefinition: OntologyDocument = composeDocument(
   {
     id: ride.id,
-    version: '67',
+    version: '68',
     agentProfiles: structuredClone(businessAgentProfiles),
     decisionPolicies: structuredClone([
       ...(itineraryDecisionDefinition.decisionPolicies ?? []),
@@ -281,6 +291,7 @@ export const businessDefinition: OntologyDocument = composeDocument(
     didiInteractive.slice,
     rideWatchDefinition,
     partnerRideLifecycle,
+    peerCoordinationDefinition,
   ],
 );
 
@@ -380,6 +391,7 @@ addProcessLogs(businessDefinition, [
   { type: localDeliveryCheckoutType, property: 'state' },
   { type: localDeliveryCheckoutType, property: 'observation' },
   { type: localDeliveryOrderType, property: 'fulfillment' },
+  { type: coordinationSessionType, property: 'state' },
 ]);
 
 for (const name of Object.values(syntheticPartnerRideProcesses)) {
@@ -663,6 +675,27 @@ objectByName(multiLegTripStatusLogType).machinery = {
       { from, to: 'canceled', action: multiLegTripActions.cancel },
     ]),
     { from: 'active', to: 'completed' },
+  ],
+};
+
+objectByName(coordinationSessionStateLogType).machinery = {
+  states: coordinationStatusSchema.options.map(name => ({
+    name,
+    ...(name === 'confirmed' || name === 'canceled' || name === 'expired'
+      ? { terminal: true }
+      : { dwellSeconds: 3600 }),
+  })),
+  transitions: [
+    { from: null, to: 'collecting', action: peerCoordinationActions.proposeDinner },
+    { from: 'collecting', to: 'proposed', action: peerCoordinationActions.computeProposals },
+    { from: 'proposed', to: 'proposed', action: peerCoordinationActions.computeProposals },
+    { from: 'proposed', to: 'collecting', action: peerCoordinationActions.respondCoordination },
+    { from: 'proposed', to: 'confirmed', action: peerCoordinationActions.confirmProposal },
+    { from: 'confirmed', to: 'canceled', action: peerCoordinationActions.cancelSession },
+    ...(['collecting', 'proposed'] as const).flatMap(from => [
+      { from, to: 'canceled', action: peerCoordinationActions.cancelSession },
+      { from, to: 'expired', action: peerCoordinationActions.expireSession },
+    ]),
   ],
 };
 
@@ -1147,6 +1180,7 @@ const stateDwellTargets: Record<string, number> = {
   risk: 600,
   due: 600,
   draft: 3600,
+  collecting: 3600,
   active: 86400,
   disrupted: 900,
   pending: 900,
@@ -1469,6 +1503,8 @@ export const SENSITIVE_OBJECT_TYPES_REQUIRING_COMPARTMENTS: readonly string[] = 
   'DidiImmediateRide',
   'DidiRideWatch',
   'MultiLegTrip',
+  peerProfileType,
+  coordinationParticipantType,
 ];
 
 type PropertyClassificationSpec = {
@@ -1612,6 +1648,15 @@ const domainPropertyClassifications: Record<string, Record<string, PropertyClass
     checkIn: confidentialCompartment(CAL),
     estimatedArrival: confidentialCompartment(CAL),
   },
+  [peerProfileType]: {
+    defaultDietaryPrefs: confidentialCompartment(PII),
+    defaultArea: confidentialCompartment(LOC),
+  },
+  [coordinationParticipantType]: {
+    freeWindows: confidentialCompartment(CAL),
+    dietaryPrefs: confidentialCompartment(PII),
+    approxArea: confidentialCompartment(LOC),
+  },
 };
 
 for (const [objectName, fields] of Object.entries(domainPropertyClassifications)) {
@@ -1733,6 +1778,17 @@ businessDefinition.typeGroups = [
     displayName: '方案',
     description: 'Persisted scenario metadata',
     objectTypes: ['OntologyScenario'],
+  },
+  {
+    apiName: 'PeerCoordination',
+    displayName: 'Peer A2A 协同',
+    description: 'Consented Peer A2A profiles, bilateral pair organizations, multi-party dinner coordination sessions, and PSP-protected participant responses',
+    objectTypes: [
+      peerProfileType,
+      peerConnectionType,
+      coordinationSessionType,
+      coordinationParticipantType,
+    ],
   },
 ];
 
@@ -1889,6 +1945,8 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'PreparePartnerRideHandoff',
     'CreateSyntheticPartnerRideQuote',
     'ObserveSyntheticPartnerRide',
+    peerCoordinationActions.proposeDinner,
+    peerCoordinationActions.computeProposals,
   ],
   irreversible_commit: [
     'CommitSchedulePlan',
@@ -1906,6 +1964,8 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'ExpireTableCheckReservation',
     'ExpireSyntheticPartnerRideQuote',
     'RejectScenarioReview',
+    peerCoordinationActions.cancelSession,
+    peerCoordinationActions.expireSession,
   ],
   internal_state: [
     'SaveScheduleActivity',
@@ -1944,6 +2004,11 @@ const actionEffectGroups: Record<ActionEffectClass, readonly string[]> = {
     'ReplanTripHotelDependency',
     'RegisterMerchantAgent',
     'PrepareMerchantAgentBooking',
+    peerCoordinationActions.upsertProfile,
+    peerCoordinationActions.requestConnection,
+    peerCoordinationActions.respondConnection,
+    peerCoordinationActions.respondCoordination,
+    peerCoordinationActions.confirmProposal,
   ],
 };
 

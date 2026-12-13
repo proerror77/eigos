@@ -2,22 +2,29 @@
 
 EIGOS Peer A2A 让不同用户的个人 Agent 在**最小暴露隐私**与**双向显式同意**的前提下协同安排多方聚餐，同时为尚未拥有个人 Agent 的外部好友提供 30 秒免注册的 `/c/:token` 网页回退通道。
 
-## 1. 隐私边界与 PostgreSQL RLS 隔离模型
+## 1. 统一 Ontology 对象模型、Foundry Organization 与隐私隔离边界
 
-EIGOS 既有的单人私有表继续保留严格的 `eigos.owner` 单归属隔离；Peer A2A 的跨用户状态仅存放在 4 张独立的参与方作用域表（均启用 `ENABLE` + `FORCE ROW LEVEL SECURITY` 与 `RESTRICTIVE` 策略，且全部通过 `db:init` / `db:upgrade` / VM 角色脚本预置，**零运行时 DDL**）：
+EIGOS Peer A2A 已完全统一到 **EIGOS Ontology v68**（零业务 shadow-SQL 表），所有业务状态均通过受治理的 Ontology Action（`Actions.apply`，完整留存 `edit_history` 与 `execution_trace`）写入，并复用 MDN-Foundry v0.20.0 的协作 Organization、原生 Property Security Policy（PSP）与 Machinery 状态机：
 
-| 数据表 | RLS 访问范围 | 隐私与存储约束 |
+| Ontology 对象 / 表 | 作用域（Scope）与隔离机制 | 隐私与存储约束 |
 | --- | --- | --- |
-| `peer_profiles` | 本人全权限；`SELECT` 仅对已 `accepted` 好友、活跃同会话参与者或 `discoverability = 'contacts_only'` 时的精准 `handle` 查询开放 | 绝不暴露邮箱、手机号、原始日程或精确门牌号；坐标量化至小数点后 2 位（约 1.1 km） |
-| `peer_connections` | 仅限 `owner_a` / `owner_b`；兑换一次性邀请码时额外匹配精确的 `eigos.peer_invite_hash` | 一次性邀请码仅以 SHA-256 十六进制摘要（`invite_code_hash`）持久化，不存明文 |
-| `coordination_sessions` | 仅限 `host_owner`、`participant_owners` 成员或匹配 `eigos.peer_guest_token_hash` 的外部访客 | 无跨表子查询（无环深度 0）；仅保留会话摘要、候选方案、最终 `.ics` 与交接元数据 |
-| `coordination_participants` | `SELECT` 随可见会话开放；`INSERT` / `DELETE` 仅限发起人；`UPDATE` 仅限本人、发起人或对应 `guest_token_hash` | `free_windows`（`strictObject`）严格拒绝 `summary`、`title`、`description`、`attendees` 等日历隐私字段；`approx_area` 拒绝详细街道地址；访客令牌仅存 SHA-256 摘要 |
+| `PeerProfile` | `scope: 'owner'`（单人私有 `eigos.owner` 隔离）；跨用户仅通过 fail-closed `SECURITY DEFINER` 辅助函数按已 `accepted` 好友、活跃同会话非拒绝参与者或 `discoverability = 'contacts_only'` 精确 `@handle` 查询返回安全卡片 | 绝不暴露邮箱、手机号、原始日程或精确门牌号；坐标量化至小数点后 2 位（约 1.1 km）；`defaultDietaryPrefs` / `defaultArea` 受 `PII` / `LOC` 隐私隔间保护 |
+| `PeerConnection` | `scope: 'organization'`，限定在确定性协作组织 `org:pair_<hash>` 内（仅 `ownerA` / `ownerB` 两个成员，第三方完全不可见） | 双向状态机（`pending` / `accepted` / `declined` / `blocked` / `revoked`）；已拉黑后禁止被拉黑方覆写 `requesterAccountId` |
+| `CoordinationSession` | `scope: 'organization'`，限定在专属协作组织 `org:coord_<sessionId>` 内，实现 `NetCommitment` 接口并生成 `CoordinationSessionStateLog` Machinery 状态日志与 Automate 过期 SLA 规则 | 共享 `proposalsJson` 仅保留聚合通勤指标（`<3` 人提供坐标时省略 `midpoint`，不存他人 `approxKm`）；共享 `handoffsJson` 仅存餐厅交接，**绝不持久化任何参与者的出发城区或 `rides[]`** |
+| `CoordinationParticipant` | `scope: 'organization'`（通过 `CoordinationSessionParticipants` Link 关联至 `CoordinationSession`），安装原生 Foundry **PSP（`object_policies`）** | `freeWindows`（`strictObject` 拒绝 `summary`/`title`/`description`/`attendees`）、`dietaryPrefs` 与 `approxArea`（拒绝门牌号并量化至 0.01°）对同会话其他成员严格脱敏为 `null`，且阻塞谓词探测与越权修改；仅本人与受治理的最小权限求解主体（`system:peer-a2a-solver`）可读取求解，访客仅可通过薄 BFF（`system:peer-a2a-guest` + `clientId = guest:<participantId>`）读写自身记录 |
+| `peer_auth_tokens`（仅存认证密钥） | 最小化严格私有表（`ENABLE` + `FORCE ROW LEVEL SECURITY` + `RESTRICTIVE` 策略，零运行时 DDL）；仅放行创建者、精确 `eigos.peer_invite_hash` / `eigos.peer_guest_token_hash` 匹配，以及该会话组织 `admin` 或 `system:peer-a2a-solver` | 仅持久化一次性好友邀请码与 `/c/:token` 访客令牌的 SHA-256 摘要（不存明文）；旧版 4 张 shadow-SQL 业务表在 v68 激活后的 `afterActivation` 原子事务中迁移并下线 |
 
-> 关键不变量：任何未受邀的第三方用户（User C）对 4 张表的可见行数均为 0；Gateway 在 `/account` 门户中通过 `db.withOwner(owner, ...)` 绑定会话归属，在 `/c/:token` 中不设置 `eigos.owner`，仅通过事务级 `eigos.peer_guest_token_hash` 访问该访客自己的会话视图。
+> 关键不变量：任何未受邀的第三方用户（User C）无法进入 `org:pair_*` / `org:coord_*`，对 `PeerConnection`、`CoordinationSession`、`CoordinationParticipant` 与 `peer_auth_tokens` 的可见行数均为 0；同会话成员（含多访客场景）互相不可见对方的私密空闲时段、饮食偏好、粗略出发地或他人 `token_hash`；每个查看者（认证成员或 `/c/:token` 访客）的滴滴出行交接（`rides` / `myRideHandoff`）均在读取时仅基于本人经 PSP 授权的 `approxArea` 动态派生。
+
+### Machinery 生命周期与 Automate 过期 SLA
+
+- `CoordinationSessionStateLog` 记录 `collecting` → `proposed` → `confirmed` / `canceled` / `expired` 以及响应变更触发的 `proposed` → `collecting` 状态迁移。
+- 若任意参与者在 `proposed` 阶段更新回复（新增过敏原、修改时段或拒绝），`RespondCoordination` 会原子清空旧提案与旧确认并回退到 `collecting`；`ConfirmCoordinationProposal` 要求至少 **2 名未拒绝的活跃参与者（含至少 1 名非发起人）** 全员确认同一 `termsDigest` 才可锁定，杜绝单人自锁。
+- 发起会话时通过 `ensureCoordinationSessionExpiryRules` 在 `org:coord_<sessionId>` 下自动配置 Palantir Automate 进程驻留规则（`ExpireCoordinationSession`），并在每次 `collecting ↔ proposed` 真实状态迁移前将目标状态规则的驻留时间重新锚定至原始 `session.expiresAt` 的剩余时长（附 +1s 时钟偏移缓冲），防止计时器重置或无限延期；到期后自动将未锁定会话转为 `expired` 并撤销全部活跃访客令牌。
 
 ## 2. 双模式投递（Dual-Mode Delivery）
 
-每个用户在 `peer_profiles` 中按是否配置 `a2aEndpointUrl` 自动选择投递模式：
+每个用户在 `PeerProfile` 中按是否配置 `federatedEndpointUrl`（`a2aEndpointUrl`）自动选择投递模式：
 
 1. **Mode 1 · Hosted Inbox（默认，无需公网服务器）**
    - `a2aEndpointUrl` 留空时默认生效。
@@ -86,11 +93,11 @@ EIGOS 既有的单人私有表继续保留严格的 `eigos.owner` 单归属隔�
 
 1. **RFC 5545 `.ics` 日历文件**（`buildDinnerIcs`）：每物理行严格折叠在 75 字节以内，内含锁定的起止时间、餐厅地点、参与者列表与 `Terms Digest`，可通过 `/account/peer/coordinations/:sessionId/ics` 或 `/c/:token/ics` 下载导入任意日历客户端。
 2. **Route 1 餐厅预订交接**（`handoffs.restaurant`）：包含门店名、城市/城区/地址、日期时段、人数、预估人均预算、供应商与经过 HTTPS 校验的 `bookingUrl`（可直接跳转或衔接 EIGOS 餐饮预订能力）。
-3. **Route 1 滴滴出行交接**（`handoffs.rides`）：按每个参与者生成独立出行交接（目的地、粗略出发城区、目标到达时间、建议叫车窗口与推荐工具 `action_BookDidiImmediateRide`），已绑定个人滴滴 MCP Key 的会员可直接由 Agent 执行询价与叫车。
+3. **Route 1 滴滴出行交接**（`handoffs.rides` / `myRideHandoff`）：读取时仅按当前查看者本人经 PSP 授权的粗略出发区域动态派生（目的地、本人粗略出发城区、目标到达时间、建议叫车窗口与推荐工具 `action_BookDidiImmediateRide`），绝不在共享会话中存储或向他人暴露其他参与者的出发区域；已绑定个人滴滴 MCP Key 的会员可直接由 Agent 执行询价与叫车。
 
 ### 消费者 MCP 工具一览（`/mcp`）
 
-以下 12 个工具对已授权的 EIGOS 会员自动注册（需对应 `tasks:read` / `tasks:write` scope）：
+以下 12 个专用 `peer_*` 工具对已授权的 EIGOS 会员自动注册（需对应 `tasks:read` / `tasks:write` scope），内部自动管理 `pair_*` / `coord_*` 协作组织并调用对应受治理 Ontology Action（8 个组织作用域的底层 `action_*` 工具不直接暴露给 `/mcp` 消费者，仅保留单人作用域的 `action_UpsertPeerProfile`）：
 
 | 工具名 | 权限 | 说明 |
 | --- | --- | --- |

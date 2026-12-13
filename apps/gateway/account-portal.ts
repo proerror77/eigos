@@ -1295,21 +1295,25 @@ export function mountAccountPortal(app: express.Express, config: Config & { EIGO
     }
     let peerSection = '';
     if (step === 3 && session && account && account.approved_at && !account.revoked_at && peerA2A) {
-      const [peerProfile, peerConnections, rawPeerCoordinations] = await Promise.all([
-        peerA2A.getPeerProfile(session.owner),
-        peerA2A.listPeerConnections(session.owner),
-        peerA2A.listPendingCoordinations(session.owner),
-      ]);
-      const peerCoordinations = rawPeerCoordinations.filter((s) => s.isHost || s.myParticipantId !== null);
-      peerSection = renderPeerA2ASection({
-        publicUrl: config.PUBLIC_URL,
-        profile: peerProfile,
-        connections: peerConnections,
-        coordinations: peerCoordinations,
-        issuedInvite: issuedPeerInvite,
-        issuedCoord: issuedPeerCoord,
-        prefillInvite,
-      });
+      try {
+        const [peerProfile, peerConnections, rawPeerCoordinations] = await Promise.all([
+          peerA2A.getPeerProfile(session.owner),
+          peerA2A.listPeerConnections(session.owner),
+          peerA2A.listPendingCoordinations(session.owner),
+        ]);
+        const peerCoordinations = rawPeerCoordinations.filter((s) => s.isHost || s.myParticipantId !== null);
+        peerSection = renderPeerA2ASection({
+          publicUrl: config.PUBLIC_URL,
+          profile: peerProfile,
+          connections: peerConnections,
+          coordinations: peerCoordinations,
+          issuedInvite: issuedPeerInvite,
+          issuedCoord: issuedPeerCoord,
+          prefillInvite,
+        });
+      } catch (error) {
+        if (!(error instanceof PermissionDenied)) throw error;
+      }
     }
     // A status the page body already spells out is not repeated as a banner.
     const banner = status && status !== explains ? `<p role="status">${statuses[status]}</p>` : '';

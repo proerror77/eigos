@@ -344,6 +344,7 @@ export interface ProposalCommuteSummary {
   midpoint?: { lat: number; lng: number };
   averageKm?: number;
   maxKm?: number;
+  participantCount?: number;
   participants: ParticipantCommuteEstimate[];
 }
 

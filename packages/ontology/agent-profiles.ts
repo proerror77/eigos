@@ -25,6 +25,15 @@ import {
   multiLegTripStatusLogType,
   multiLegTripType,
 } from './multi-leg-trip.js';
+import {
+  coordinationParticipantType,
+  coordinationSessionParticipantsLink,
+  coordinationSessionStateLogType,
+  coordinationSessionType,
+  peerConnectionType,
+  peerCoordinationActions,
+  peerProfileType,
+} from './peer-a2a.js';
 import type { OntologyDocument } from './schema.js';
 
 export { sandboxAgentCapability, historicalAgentSandboxResources } from './sandbox.js';
@@ -366,6 +375,41 @@ export const businessAgentProfiles: AgentProfile[] = [
       {
         function: multiLegTripFunctionNames.buildHandoffs,
         text: 'Generate structured Route 1 FlyAI flight/hotel search queries and DiDi ride estimate parameters per leg so the PA can execute supplier handoffs without re-typing details.',
+      },
+    ],
+  },
+  {
+    apiName: 'PeerCoordination',
+    terms: [
+      'peer a2a', 'peer agent', 'peer coordination', 'dinner coordination', 'peer dinner', 'peer invite',
+      'friend dinner', 'agent互联', '好友聚餐', '多人聚餐', '聚餐协调', '好友约饭', '邀请好友',
+    ],
+    objects: [
+      peerProfileType,
+      peerConnectionType,
+      coordinationSessionType,
+      coordinationParticipantType,
+      coordinationSessionStateLogType,
+    ],
+    interfaces: ['NetCommitment'],
+    links: [coordinationSessionParticipantsLink],
+    actions: Object.values(peerCoordinationActions),
+    instructions: [
+      {
+        action: peerCoordinationActions.upsertProfile,
+        text: 'Use peer_register_profile (or action_UpsertPeerProfile) to register or update the owner’s PeerProfile handle, discoverability, and coarse privacy defaults before exchanging Peer A2A invitations.',
+      },
+      {
+        action: peerCoordinationActions.requestConnection,
+        text: 'Consumer PAs must call the peer_* MCP tools (peer_create_invite, peer_accept_invite, peer_request_connection, peer_respond_connection, peer_discover_agents) to establish bilateral consent inside pair_<hash> Organizations.',
+      },
+      {
+        action: peerCoordinationActions.proposeDinner,
+        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP).',
+      },
+      {
+        action: peerCoordinationActions.confirmProposal,
+        text: 'Consumer PAs must call peer_confirm_coordination with the exact canonical SHA-256 proposal termsDigest (or peer_cancel_coordination for organizer cancellation). Unanimous confirmation from at least two active participants locks the session, emits RFC 5545 .ics, and derives per-viewer Route 1 handoffs.',
       },
     ],
   },
