@@ -390,7 +390,7 @@ export class PeerA2AService {
       peerA2AFunctions(db, {
         allowLoopbackHttp: this.allowLoopbackHttp,
         venueDiscovery: this.venueDiscovery,
-        getFunctions: () => options.getFunctions?.() ?? selfFunctions,
+        getFunctions: () => options.getFunctions?.() ?? (options.computeRegistry ? selfFunctions : undefined),
         now: this.nowFn,
       }),
       peerCoordinationDefinition.functionTypes,

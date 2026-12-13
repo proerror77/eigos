@@ -24,7 +24,7 @@ EIGOS Peer A2A 已完全统一到 **EIGOS Ontology v69**（零业务 shadow-SQL 
 
 ### 1.1 跨用户聚餐推荐 ML 排序与结果反馈闭环（`eigos-peer-dinner-ranker`）
 
-- **严格 PSP 隐私边界**：在 `system:peer-a2a-solver` 内部读取 PSP 保护的参与者约束、生成候选（时段 × 餐厅）后，只向受治理的只读函数 `rankCoordinationDinnerProposals` 与 `ctx.compute.invoke('eigos-peer-dinner-ranker', ...)` 发送 **10 维完全脱敏聚合特征**（`overlap_participant_ratio`、`mean_commute_km`、`max_commute_km`、`commute_fairness_std`、`dietary_match_ratio`、`allergy_conflict_count`、`budget_fit_score`、`venue_rating_norm`、`venue_review_volume_log`、`time_slot_prime_score`）与 `sessionId` / `termsDigest`；绝不向 `compute_invocations.request_payload` 写入任何原始 `freeWindows`、`approxArea` 坐标或城区文本、`dietaryPrefs`、`allergies`、用户标识或两方中点/单人通勤距离。
+- **严格 PSP 隐私边界**：在 `system:peer-a2a-solver` 内部读取 PSP 保护的参与者约束、生成候选（时段 × 餐厅）后，仅由内部求解主体或显式授权的 `org:peer_dinner_ml` 运营方通过 `rankCoordinationDinnerProposals` 与 `ctx.compute.invoke('eigos-peer-dinner-ranker', ...)` 发送 **10 维完全脱敏聚合特征**（`overlap_participant_ratio`、`mean_commute_km`、`max_commute_km`、`commute_fairness_std`、`dietary_match_ratio`、`allergy_conflict_count`、`budget_fit_score`、`venue_rating_norm`、`venue_review_volume_log`、`time_slot_prime_score`）与 `sessionId` / `termsDigest`；绝不向 `compute_invocations.request_payload` 写入任何原始 `freeWindows`、`approxArea` 坐标或城区文本、`dietaryPrefs`、`allergies`、用户标识或两方中点/单人通勤距离，也绝不在共享 `CoordinationSession` 上持久化任何特征向量。`rankCoordinationDinnerProposals` 不授予消费者账号组且不暴露于消费者 `/mcp`。
 - **共享模型注册表与零新增隧道**：`eigos-peer-dinner-ranker` 托管于运营商专属组织 `org:peer_dinner_ml`（消费者 token 严格隔离，仅运营方与 `system:peer-a2a-solver` 可访问），复用单进程 `apps/compute-ml`（`127.0.0.1:3271`）与单一 Cloudflare Tunnel（`https://compute.eigos.mandonothing.com`）上的 `/v1/models/peer-dinner-ranker/{predict,reload,healthz}`，与 `eigos-multileg-replan-ranker` 互不干扰；未注册/未绑定端点时 `ComputeCoordinationProposals` 自动回退至确定性离线排序。
 - **权威业务结果反馈与增量重训**：`ConfirmCoordinationProposal`（`consensus_rank_1` / `consensus_lower_rank`）、`RespondCoordination` 提案失效（`proposal_invalidated_by_response`）、`CancelCoordinationSession`（`session_canceled`）与 `ExpireCoordinationSession`（`session_expired`）在事务内经跨会话与跨函数防伪校验后自动写入 Foundry `ml_prediction_outcomes`，可通过 `scripts/ml/train-peer-dinner-ranker.ts --from-outcomes` 与 `scripts/ml/bootstrap-peer-dinner-ml-loop.ts retrain` 按 `invocationId` 分组 5 折交叉验证产出不可变 `v1.1.0` 并原子热切换或回滚。
 
@@ -103,7 +103,7 @@ EIGOS Peer A2A 已完全统一到 **EIGOS Ontology v69**（零业务 shadow-SQL 
 
 ### 消费者 MCP 工具一览（`/mcp`）
 
-以下 12 个专用 `peer_*` 工具对已授权的 EIGOS 会员自动注册（需对应 `tasks:read` / `tasks:write` scope），内部自动管理 `pair_*` / `coord_*` 协作组织并调用对应受治理 Ontology Action（8 个组织作用域的底层 `action_*` 工具不直接暴露给 `/mcp` 消费者，仅保留单人作用域的 `action_UpsertPeerProfile`）：
+以下 12 个专用 `peer_*` 工具对已授权的 EIGOS 会员自动注册（需对应 `tasks:read` / `tasks:write` scope），内部自动管理 `pair_*` / `coord_*` 协作组织并调用对应受治理 Ontology Action（8 个组织作用域的底层 `action_*` 工具与仅限运营方/求解器的 `function_rankCoordinationDinnerProposals` 不直接暴露给 `/mcp` 消费者，仅保留单人作用域的 `action_UpsertPeerProfile`）：
 
 | 工具名 | 权限 | 说明 |
 | --- | --- | --- |

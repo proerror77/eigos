@@ -1592,10 +1592,8 @@ export function computePeerDinnerWeightDeltaL2(
  */
 export function convertFoundryOutcomesToPeerDinnerSamples(rawRecords: readonly unknown[]): {
   samples: PeerDinnerOutcomeSample[];
-  skippedNonRankingCount: number;
 } {
   const samples: PeerDinnerOutcomeSample[] = [];
-  let skippedNonRankingCount = 0;
 
   for (let idx = 0; idx < rawRecords.length; idx++) {
     const raw = rawRecords[idx];
@@ -1679,5 +1677,5 @@ export function convertFoundryOutcomesToPeerDinnerSamples(rawRecords: readonly u
     samples.push(converted);
   }
 
-  return { samples, skippedNonRankingCount };
+  return { samples };
 }

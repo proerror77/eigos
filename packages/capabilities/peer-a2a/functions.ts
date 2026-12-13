@@ -1043,7 +1043,6 @@ export function peerA2AFunctions(
         lastModelName: null,
         lastModelVersion: null,
         lastModelBindingId: null,
-        lastRankedCandidatesJson: null,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -1193,6 +1192,7 @@ export function peerA2AFunctions(
           now: preNow,
           sessionId: preSession.id,
           expectedFromState: 'proposed',
+          expectedSessionRevision: preSessionObj.revision,
           ...(actorOwner !== PEER_GUEST_ACTOR ? { fallbackAccess: context.objects.access } : {}),
         },
       );
@@ -1224,7 +1224,7 @@ export function peerA2AFunctions(
       // P1-6: Changing any participant response after proposals were generated invalidates stale proposals
       // and prior confirmations, transitioning the session cleanly back to `collecting`.
       if (session.status === 'proposed') {
-        if (!txObjects.model.scenario && session.lastComputeInvocationId) {
+        if (!txObjects.model.scenario && session.status === 'proposed' && session.lastComputeInvocationId) {
           const { verified, solverMlAccess } = await verifyPeerDinnerComputeInvocationInTx(
             db,
             txObjects.model,
@@ -1271,7 +1271,6 @@ export function peerA2AFunctions(
           lastModelName: null,
           lastModelVersion: null,
           lastModelBindingId: null,
-          lastRankedCandidatesJson: null,
           updatedAt: nowIso,
         });
         for (const item of participants) {
@@ -1334,10 +1333,14 @@ export function peerA2AFunctions(
 
     const endpointName = input.endpointName ?? DEFAULT_PEER_DINNER_ENDPOINT_NAME;
     const fns = options.getFunctions?.();
+    const hasComputeBridge =
+      Boolean(context.compute) ||
+      Boolean((fns as unknown as { computeRegistry?: unknown } | undefined)?.computeRegistry);
     const useMlRanker =
       Boolean(fns) &&
       (input.endpointName !== undefined ||
-        (await hasActivePeerDinnerMlEndpoint(db, context.objects.model, endpointName, input.endpointVersion)));
+        (hasComputeBridge &&
+          (await hasActivePeerDinnerMlEndpoint(db, context.objects.model, endpointName, input.endpointVersion))));
 
     let proposals: DinnerProposal[];
     let mlResult: RankCoordinationDinnerProposalsResult | null = null;
@@ -1441,7 +1444,6 @@ export function peerA2AFunctions(
         lastModelName: mlResult ? mlResult.computeProvenance.modelName : null,
         lastModelVersion: mlResult ? mlResult.computeProvenance.modelVersion : null,
         lastModelBindingId: mlResult ? (mlResult.computeProvenance.modelBindingId ?? null) : null,
-        lastRankedCandidatesJson: mlResult ? JSON.stringify(mlResult.rankedCandidates) : null,
         updatedAt: nowIso,
       });
 
@@ -1706,9 +1708,12 @@ export function peerA2AFunctions(
         await recordPeerActionTrace(db, txObjects, context, peerCoordinationFunctionNames.cancelSession);
         return sessionObj.ref;
       }
+      if (session.status === 'expired') {
+        throw new Conflict('Coordination session has already expired');
+      }
 
       const targetInvocationId = input.computeInvocationId ?? session.lastComputeInvocationId ?? undefined;
-      if (!txObjects.model.scenario && targetInvocationId && session.status !== 'confirmed') {
+      if (!txObjects.model.scenario && targetInvocationId && session.status === 'proposed') {
         const { verified, solverMlAccess } = await verifyPeerDinnerComputeInvocationInTx(
           db,
           txObjects.model,
@@ -1803,7 +1808,7 @@ export function peerA2AFunctions(
         throw new Conflict('Coordination session has not yet reached expiresAt');
       }
 
-      if (!txObjects.model.scenario && session.lastComputeInvocationId) {
+      if (!txObjects.model.scenario && session.status === 'proposed' && session.lastComputeInvocationId) {
         const { verified, solverMlAccess } = await verifyPeerDinnerComputeInvocationInTx(
           db,
           txObjects.model,
@@ -1860,7 +1865,7 @@ export function peerA2AFunctions(
     });
   });
 
-  // 10. rankCoordinationDinnerProposals (read-only Ontology Function invoking governed ML ComputeRegistry)
+  // 10. rankCoordinationDinnerProposals (operator / internal-solver-only read-only Ontology Function invoking governed ML ComputeRegistry)
   handlers.set(
     peerCoordinationFunctionNames.rankDinnerProposals,
     async (rawInput, context): Promise<RankCoordinationDinnerProposalsResult> => {
@@ -1871,65 +1876,27 @@ export function peerA2AFunctions(
 
       const sessionId = input.session.id;
       const sessionOrgId = coordOrgId(sessionId);
-      const actorOwner = context.objects.access.actorOwner;
       const scopeOwner = context.objects.access.principal.owner;
 
-      // Step 1: Authorize caller against org:coord_<sessionId> (only PEER_SOLVER_ACTOR or an active
-      // member of this specific session's organization may rank proposals for it).
-      let sessionObj: { ref: ObjectRef; revision: number; properties: Record<string, unknown> };
-      if (actorOwner === PEER_SOLVER_ACTOR) {
-        sessionObj = await db.withOwner(PEER_SOLVER_ACTOR, async () => {
-          const solverBase = await Access.load(db, {
-            owner: PEER_SOLVER_ACTOR,
-            scopes: ['ontology:read'],
-          });
-          const sessionAccess = solverBase.forOrganization(sessionOrgId);
-          return new Objects(db, context.objects.model, sessionAccess).read(input.session);
-        });
-      } else if (scopeOwner === orgScopeOwner(sessionOrgId)) {
-        sessionObj = await context.objects.read(input.session);
-      } else {
-        let sessionAccess: Access;
-        try {
-          sessionAccess = context.objects.access.forOrganization(sessionOrgId);
-        } catch {
-          throw new PermissionDenied(`Caller is not a member of organization ${sessionOrgId}`);
-        }
-        sessionObj = await new Objects(db, context.objects.model, sessionAccess).read(input.session);
+      // Strict caller authorization (P1-1): NEVER allow consumer accounts (`memberAccess: true`),
+      // read-only participants, or callers outside `org:peer_dinner_ml` to invoke directly or
+      // self-escalate into `PEER_SOLVER_ACTOR` / `org:peer_dinner_ml`. Only internal solver
+      // delegation (from ComputeCoordinationProposals) or platform operators with explicit write
+      // authorization in `org:peer_dinner_ml` may execute this Function.
+      if (context.principal.memberAccess) {
+        throw new PermissionDenied(
+          'rankCoordinationDinnerProposals is restricted to internal solver delegation and authorized peer_dinner_ml operators',
+        );
       }
-
-      const session = sessionObj.properties as CoordinationSessionObject;
-      assertSessionMutable(session, nowFn());
-
-      // Step 2: If invoked outside org:peer_dinner_ml (e.g., directly by a participant in coord_<sessionId>
-      // or consumer /mcp), delegate cleanly to PEER_SOLVER_ACTOR scoped to org:peer_dinner_ml via
-      // Functions.invoke so Foundry's native context.compute bridge runs in org:peer_dinner_ml.
       if (scopeOwner !== PEER_DINNER_ML_SCOPE_OWNER) {
-        const fns = options.getFunctions?.();
-        if (!fns) {
-          throw new Conflict(
-            'Governed Function runtime is unavailable to delegate rankCoordinationDinnerProposals to peer_dinner_ml',
-          );
-        }
-        return db.withOwner(PEER_SOLVER_ACTOR, async () => {
-          const solverBase = await Access.load(db, {
-            owner: PEER_SOLVER_ACTOR,
-            scopes: ['ontology:read', 'ontology:write'],
-          });
-          const solverMlAccess = solverBase.forOrganization(PEER_DINNER_ML_ORG_ID);
-          return fns.invoke(
-            context.objects.model,
-            peerCoordinationFunctionNames.rankDinnerProposals,
-            input,
-            {
-              principal: solverMlAccess.principal,
-              objects: new Objects(db, context.objects.model, solverMlAccess),
-              signal: context.signal,
-              operationId: context.operationId,
-              taskId: context.taskId,
-            },
-          );
-        }) as Promise<RankCoordinationDinnerProposalsResult>;
+        throw new PermissionDenied(
+          `rankCoordinationDinnerProposals must execute within organization '${PEER_DINNER_ML_ORG_ID}'`,
+        );
+      }
+      if (!context.objects.access.canWriteScope(PEER_DINNER_ML_SCOPE_OWNER)) {
+        throw new PermissionDenied(
+          `rankCoordinationDinnerProposals requires write authorization in organization '${PEER_DINNER_ML_ORG_ID}'`,
+        );
       }
 
       if (!context.compute) {
@@ -1937,6 +1904,18 @@ export function peerA2AFunctions(
           'Governed ComputeRegistry bridge (context.compute) is unavailable for rankCoordinationDinnerProposals',
         );
       }
+
+      const sessionObj = await db.withOwner(PEER_SOLVER_ACTOR, async () => {
+        const solverBase = await Access.load(db, {
+          owner: PEER_SOLVER_ACTOR,
+          scopes: ['ontology:read'],
+        });
+        const sessionAccess = solverBase.forOrganization(sessionOrgId);
+        return new Objects(db, context.objects.model, sessionAccess).read(input.session);
+      });
+
+      const session = sessionObj.properties as CoordinationSessionObject;
+      assertSessionMutable(session, nowFn());
 
       // Step 3: Inside PEER_SOLVER_ACTOR, read PSP-unmasked participants, generate candidate proposals,
       // and extract STRICTLY 10 anonymized aggregate features (ZERO raw PSP in computeInput!).

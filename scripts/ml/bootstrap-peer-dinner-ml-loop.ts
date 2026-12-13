@@ -395,19 +395,19 @@ export async function runRetrainPeerDinnerMlLoop(
   });
 
   const { samples: outcomeSamples } = convertFoundryOutcomesToPeerDinnerSamples(enrichedOutcomes);
-  if (outcomeSamples.length < minOutcomes) {
-    throw new Error(
-      `Retrain requires at least ${minOutcomes} outcome(s) from '${endpointName}', found ${outcomeSamples.length}`,
-    );
-  }
 
-  // 3. Merge real outcomes (grouped by invocationId) into bootstrap dataset and train immutable v1.1.0
+  // 3. Merge real outcomes (grouped by invocationId) into bootstrap dataset and enforce minOutcomes post-dedup
   const bootstrap = generateBootstrapPeerDinnerDataset(seed, scenarioCount);
   const merged = mergePeerDinnerOutcomesIntoTrainingSamples(
     bootstrap.samples,
     outcomeSamples,
     outcomeWeight,
   );
+  if (merged.outcomeScenariosAdded < minOutcomes) {
+    throw new Error(
+      `Retrain requires at least ${minOutcomes} distinct outcome scenario(s) from '${endpointName}', found ${merged.outcomeScenariosAdded} (${merged.deduplicatedCount} deduplicated)`,
+    );
+  }
   const trained = trainPeerDinnerRankerModel(merged.samples, {
     modelName,
     modelVersion,

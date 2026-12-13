@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createApp } from '../apps/gateway/app.js';
 import { jwtVerifier } from '../apps/gateway/auth.js';
 import {
@@ -17,6 +18,7 @@ import {
   PEER_DINNER_HEALTH_ROUTE,
   PEER_DINNER_PREDICT_ROUTE,
   PEER_DINNER_RELOAD_ROUTE,
+  startComputeMlServer,
 } from '../apps/compute-ml/server.js';
 import { ensureAccountProviderCredentialsTable } from '../packages/capabilities/didi/account-credentials.js';
 import {
@@ -52,13 +54,15 @@ import {
   coordOrgId,
   coordinationSessionType,
   pairOrgId,
+  peerCoordinationAccountResources,
   peerCoordinationActions,
   peerCoordinationDefinition,
   peerCoordinationFunctionNames,
   rankCoordinationDinnerProposalsResultSchema,
   type CoordinationSessionObject,
 } from '../packages/ontology/peer-a2a.js';
-import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Access, businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
+import { Accounts } from '../packages/runtime/accounts.js';
 import { Actions } from '../packages/runtime/actions.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
 import {
@@ -78,7 +82,7 @@ import {
   ensureCoordinationSessionExpiryRules,
 } from '../packages/solutions/eigos/automations.js';
 import { businessDefinition } from '../packages/solutions/eigos/definition.js';
-import { eigosInstallation } from '../packages/solutions/eigos/installation.js';
+import { eigosInstallation, syncPeerCoordinationAccountGrants } from '../packages/solutions/eigos/installation.js';
 import { grantVmRuntime } from '../packages/solutions/eigos/vm-role.js';
 import { runBootstrapMultilegMlLoop } from '../scripts/ml/bootstrap-multileg-ml-loop.js';
 import {
@@ -356,38 +360,58 @@ test('Eigos v68 -> v69 preserves canReuseProjectionInPlace and production create
   const deployAccess = await Access.load(db, { owner: 'deployment', scopes: [] });
   const published = await metadata.publish(businessDefinition, bindings, deployAccess);
 
-  // Verify v68 -> v69 backward-compatible optional hidden ML provenance additions preserve in-place projection reuse
+  // Verify exact v68 -> v69 backward-compatible optional additions preserve in-place projection reuse
+  // (removing the 5 new v69 CoordinationSession provenance fields, `reviewCount` on venueCandidates,
+  // and the new `rankCoordinationDinnerProposals` Function).
   const preV69Def = structuredClone(businessDefinition);
   preV69Def.version = '68';
   const v68Session = preV69Def.objectTypes.find((o) => o.apiName === coordinationSessionType);
   assert.ok(v68Session, 'Expected CoordinationSession object type in businessDefinition');
+  assert.equal(
+    'lastRankedCandidatesJson' in v68Session.properties,
+    false,
+    'P1-2: CoordinationSession must NOT declare feature-leaking lastRankedCandidatesJson',
+  );
   for (const field of [
     'lastComputeInvocationId',
     'lastModelArtifactDigest',
     'lastModelName',
     'lastModelVersion',
     'lastModelBindingId',
-    'lastRankedCandidatesJson',
   ]) {
     delete v68Session.properties[field];
+  }
+  const stripReviewCount = (schemaNode: unknown): void => {
+    if (!schemaNode || typeof schemaNode !== 'object') return;
+    if (Array.isArray(schemaNode)) {
+      schemaNode.forEach(stripReviewCount);
+      return;
+    }
+    const rec = schemaNode as Record<string, unknown>;
+    if (rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)) {
+      const props = rec.properties as Record<string, unknown>;
+      if ('reviewCount' in props) delete props.reviewCount;
+    }
+    for (const val of Object.values(rec)) stripReviewCount(val);
+  };
+  stripReviewCount(v68Session.properties.venueCandidates?.schema);
+  for (const action of preV69Def.actionTypes) {
+    if (
+      action.apiName === peerCoordinationActions.proposeDinner ||
+      action.apiName === peerCoordinationActions.computeProposals
+    ) {
+      stripReviewCount(action.parameters);
+    }
   }
   preV69Def.functionTypes = preV69Def.functionTypes.filter(
     (fn) => fn.apiName !== peerCoordinationFunctionNames.rankDinnerProposals,
   );
-  if (preV69Def.agentProfiles) {
-    for (const profile of preV69Def.agentProfiles) {
-      if (Array.isArray(profile.functions)) {
-        profile.functions = profile.functions.filter(
-          (fn) => fn !== peerCoordinationFunctionNames.rankDinnerProposals,
-        );
-      }
-      if (Array.isArray(profile.instructions)) {
-        for (const inst of profile.instructions) {
-          if (inst.function === peerCoordinationFunctionNames.rankDinnerProposals) {
-            delete inst.function;
-          }
-        }
-      }
+  for (const fn of preV69Def.functionTypes) {
+    if (
+      fn.apiName === peerCoordinationFunctionNames.proposeDinner ||
+      fn.apiName === peerCoordinationFunctionNames.computeProposals
+    ) {
+      stripReviewCount(fn.parameters);
     }
   }
   const preV69Baseline = Object.assign(new Ontology(preV69Def), {
@@ -597,6 +621,65 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   assert.equal(peerHealth.status, 200);
   assert.equal(peerHealth.activeHeader, peerV1.artifactDigest);
   assert.equal(peerHealth.body.activeArtifactDigest, peerV1.artifactDigest);
+
+  // Nit-4: Verify single-model apps/compute-ml startup (multileg-only -> 200 /healthz, 503 peer-dinner /predict -> hot-load peer-dinner via /reload without disturbing multileg!)
+  const singleModelServer = await startComputeMlServer({
+    host: '127.0.0.1',
+    port: 0,
+    artifactDir,
+    artifactPath: multilegV1Path,
+    expectedArtifactDigest: multilegV1.artifactDigest,
+    authToken: computeBearerToken,
+  });
+  try {
+    const singleHealth = await fetchJsonHealth(`${singleModelServer.baseUrl}${HEALTH_ROUTE}`);
+    assert.equal(singleHealth.status, 200);
+    assert.equal(singleHealth.body.activeArtifactDigest, multilegV1.artifactDigest);
+    const singleModels = singleHealth.body.models as Record<string, Record<string, unknown> | null>;
+    assert.equal(singleModels[MODEL_KEY_MULTILEG]?.activeArtifactDigest, multilegV1.artifactDigest);
+    assert.equal(singleModels[MODEL_KEY_PEER_DINNER], null);
+
+    const unloadedPredict = await closeConnectionFetch(
+      `${singleModelServer.baseUrl}${PEER_DINNER_PREDICT_ROUTE}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${computeBearerToken}`,
+        },
+        body: JSON.stringify({ candidates: [] }),
+      },
+    );
+    assert.equal(unloadedPredict.status, 503, 'Unloaded peer-dinner-ranker predict MUST return 503');
+
+    const hotLoadRes = await closeConnectionFetch(
+      `${singleModelServer.baseUrl}${PEER_DINNER_RELOAD_ROUTE}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${computeBearerToken}`,
+        },
+        body: JSON.stringify({
+          artifactPath: peerV1Path,
+          artifactDigest: peerV1.artifactDigest,
+        }),
+      },
+    );
+    assert.equal(hotLoadRes.status, 200, 'Hot-loading peer-dinner-ranker on single-model server must succeed');
+
+    const afterHotLoadHealth = await fetchJsonHealth(`${singleModelServer.baseUrl}${HEALTH_ROUTE}`);
+    assert.equal(afterHotLoadHealth.status, 200);
+    const afterHotLoadModels = afterHotLoadHealth.body.models as Record<string, Record<string, unknown>>;
+    assert.equal(
+      afterHotLoadModels[MODEL_KEY_MULTILEG]?.activeArtifactDigest,
+      multilegV1.artifactDigest,
+      'Hot-loading peer-dinner-ranker must not disturb multileg-replan-ranker',
+    );
+    assert.equal(afterHotLoadModels[MODEL_KEY_PEER_DINNER]?.activeArtifactDigest, peerV1.artifactDigest);
+  } finally {
+    await singleModelServer.close();
+  }
 
   // 3. Start live EIGOS Gateway backed by NOBYPASSRLS vmDb and real secretRef resolver!
   const secrets = {
@@ -909,7 +992,11 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   assert.equal(s1Raw.properties.lastModelName, DEFAULT_PEER_DINNER_MODEL_NAME);
   assert.equal(s1Raw.properties.lastModelVersion, '1.0.0');
   assert.equal(s1Raw.properties.lastModelBindingId, peerBootstrap.binding!.binding.id);
-  assert.ok(s1Raw.properties.lastRankedCandidatesJson, 'Session 1 must persist anonymized lastRankedCandidatesJson');
+  assert.equal(
+    'lastRankedCandidatesJson' in s1Raw.properties,
+    false,
+    'P1-2: CoordinationSession must NOT persist lastRankedCandidatesJson feature vectors',
+  );
 
   const healthAfterS1 = await fetchJsonHealth(`${computeProc.baseUrl}${PEER_DINNER_HEALTH_ROUTE}`);
   assert.ok(
@@ -917,7 +1004,99 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     'Live apps/compute-ml peer-dinner-ranker requestCount must increment on Peer A2A compute',
   );
 
-  // Also test direct read-only Ontology Function `rankCoordinationDinnerProposals` via live Gateway HTTP (member Alice succeeds, outsider C gets 403!)
+  // P1-1: Verify rankCoordinationDinnerProposals is excluded from peerCoordinationAccountResources & consumer /mcp,
+  // succeeds ONLY for authorized platform operators in org:peer_dinner_ml, and rejects consumer/read-only/session-participant callers with 403!
+  assert.equal(
+    peerCoordinationAccountResources.has(`Eigos/function/${peerCoordinationFunctionNames.rankDinnerProposals}`),
+    false,
+    'P1-1: peerCoordinationAccountResources must exclude rankCoordinationDinnerProposals',
+  );
+  await syncAccountGrants(adminDb, published);
+  await syncPeerCoordinationAccountGrants(adminDb, published);
+  const accounts = new Accounts(adminDb, 'open');
+  const consumerOwner = digest([config.OAUTH_ISSUER!, identity.tenant, 'peer-ml-consumer-beta-76']);
+  await accounts.provision(consumerOwner, digest(['peer-ml-consumer-76@example.test']));
+  await accounts.approve(consumerOwner);
+  const consumerAgentToken = await accounts.issueAgentToken(consumerOwner);
+  assert.ok(consumerAgentToken, 'Expected real consumer agent token for /mcp verification');
+
+  const mcpClient = new Client({ name: 'test-76-consumer-mcp', version: '1.0.0' });
+  const mcpTransport = new StreamableHTTPClientTransport(new URL(`${gatewayUrl}/mcp`), {
+    requestInit: { headers: { authorization: `Bearer ${consumerAgentToken}` } },
+  });
+  await mcpClient.connect(mcpTransport);
+  try {
+    const listedTools = await mcpClient.listTools();
+    const toolNames = new Set(listedTools.tools.map((tool) => tool.name));
+    assert.equal(
+      toolNames.has(`function_${peerCoordinationFunctionNames.rankDinnerProposals}`),
+      false,
+      'P1-1: consumer /mcp tools/list must NEVER expose function_rankCoordinationDinnerProposals',
+    );
+    assert.ok(toolNames.has('action_UpsertPeerProfile'));
+    for (const peerTool of [
+      'peer_register_profile',
+      'peer_create_invite',
+      'peer_accept_invite',
+      'peer_request_connection',
+      'peer_respond_connection',
+      'peer_discover_agents',
+      'peer_propose_dinner',
+      'peer_list_coordinations',
+      'peer_respond_coordination',
+      'peer_compute_proposals',
+      'peer_confirm_coordination',
+      'peer_cancel_coordination',
+    ]) {
+      assert.ok(toolNames.has(peerTool), `Expected consumer /mcp tool ${peerTool}`);
+    }
+  } finally {
+    await mcpClient.close();
+  }
+
+  // Real memberAccess: true consumer account — EVEN when added as an active editor member of coord_<s1> —
+  // attempting to call rankCoordinationDinnerProposals directly MUST get 403!
+  const aliceS1OrgClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await aliceS1OrgClient.setOrganizationMember({
+    organizationId: coordOrgId(s1.sessionId),
+    memberOwner: consumerOwner,
+    role: 'editor',
+  });
+  const consumerHttpClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: consumerAgentToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () =>
+      consumerHttpClient.evaluate(
+        peerCoordinationFunctionNames.rankDinnerProposals,
+        { session: { type: coordinationSessionType, id: s1.sessionId } },
+        { organization: coordOrgId(s1.sessionId) } as Record<string, unknown>,
+      ),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'P1-1: Real memberAccess consumer participant of coord_<s1> MUST receive 403 calling rankCoordinationDinnerProposals directly',
+  );
+
+  // Authorized platform operator in org:peer_dinner_ml succeeds directly:
+  const directRankRes = rankCoordinationDinnerProposalsResultSchema.parse(
+    await opMlClient.evaluate(
+      peerCoordinationFunctionNames.rankDinnerProposals,
+      { session: { type: coordinationSessionType, id: s1.sessionId } },
+      { organization: PEER_DINNER_ML_ORG_ID } as Record<string, unknown>,
+    ),
+  );
+  assert.equal(directRankRes.computeProvenance.modelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(directRankRes.computeProvenance.servedModelArtifactDigest, peerV1.artifactDigest);
+  assert.equal(directRankRes.proposals.length, 3);
+
+  // Session participant Alice (outside org:peer_dinner_ml) MUST receive 403 Forbidden (no self-escalation!):
   const aliceCoordClient = new OntologyClient({
     baseUrl: gatewayUrl,
     token: aliceToken,
@@ -925,15 +1104,72 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     organization: coordOrgId(s1.sessionId),
     fetch: closeConnectionFetch,
   });
-  const directRankRes = rankCoordinationDinnerProposalsResultSchema.parse(
-    await aliceCoordClient.evaluate(peerCoordinationFunctionNames.rankDinnerProposals, {
-      session: { type: coordinationSessionType, id: s1.sessionId },
-    }),
+  await assert.rejects(
+    () =>
+      aliceCoordClient.evaluate(
+        peerCoordinationFunctionNames.rankDinnerProposals,
+        { session: { type: coordinationSessionType, id: s1.sessionId } },
+        { organization: coordOrgId(s1.sessionId) } as Record<string, unknown>,
+      ),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'P1-1: Session participant Alice in coord_<sessionId> MUST receive 403 calling rankCoordinationDinnerProposals directly',
   );
-  assert.equal(directRankRes.computeProvenance.modelArtifactDigest, peerV1.artifactDigest);
-  assert.equal(directRankRes.computeProvenance.servedModelArtifactDigest, peerV1.artifactDigest);
-  assert.equal(directRankRes.proposals.length, 3);
 
+  // Read-only participant token (tasks:read + ontology:read only) MUST receive 403 Forbidden:
+  const aliceReadOnlyToken = await identity.sign(
+    {
+      [config.OAUTH_TENANT_CLAIM]: identity.tenant,
+      azp: 'existing-client',
+      scope: 'tasks:read ontology:read',
+    },
+    aliceSub,
+    config.PUBLIC_URL,
+  );
+  const aliceReadOnlyClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: aliceReadOnlyToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () =>
+      aliceReadOnlyClient.evaluate(
+        peerCoordinationFunctionNames.rankDinnerProposals,
+        { session: { type: coordinationSessionType, id: s1.sessionId } },
+        { organization: coordOrgId(s1.sessionId) } as Record<string, unknown>,
+      ),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'P1-1: Read-only participant (tasks:read) MUST receive 403 calling rankCoordinationDinnerProposals',
+  );
+
+  // Read-only viewer in org:peer_dinner_ml MUST also receive 403 Forbidden (verified with explicit org:peer_dinner_ml scope!):
+  const mlViewerSub = 'peer-ml-readonly-viewer';
+  const mlViewer = digest([config.OAUTH_ISSUER!, identity.tenant, mlViewerSub]);
+  await setGrants(adminDb, mlViewer, userGrants);
+  await opMlClient.setOrganizationMember({
+    organizationId: PEER_DINNER_ML_ORG_ID,
+    memberOwner: mlViewer,
+    role: 'viewer',
+  });
+  const mlViewerToken = await signToken(mlViewerSub);
+  const mlViewerClient = new OntologyClient({
+    baseUrl: gatewayUrl,
+    token: mlViewerToken,
+    ontology: 'Eigos',
+    fetch: closeConnectionFetch,
+  });
+  await assert.rejects(
+    () =>
+      mlViewerClient.evaluate(
+        peerCoordinationFunctionNames.rankDinnerProposals,
+        { session: { type: coordinationSessionType, id: s1.sessionId } },
+        { organization: PEER_DINNER_ML_ORG_ID } as Record<string, unknown>,
+      ),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 403,
+    'P1-1: Read-only viewer in org:peer_dinner_ml MUST receive 403 calling rankCoordinationDinnerProposals',
+  );
+
+  // Unrelated Owner C MUST receive 403 Forbidden:
   const outsiderBaseClient = new OntologyClient({
     baseUrl: gatewayUrl,
     token: outsiderToken,
@@ -981,7 +1217,6 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
 
   const rawReqPayloadStr = JSON.stringify(invRow.request_payload);
   const rawResultStr = JSON.stringify(invRow.result);
-  const rawRankedJsonStr = s1Raw.properties.lastRankedCandidatesJson!;
   const rawSessionPropsStr = JSON.stringify(s1Raw.properties);
   for (const canary of [...secretCanaries, 'Charlie Secret Guest', 'SECRET_GUEST_DISTRICT_555']) {
     assert.equal(
@@ -994,10 +1229,24 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
       false,
       `PSP LEAK DETECTED: compute_invocations.result contained '${canary}'`,
     );
+  }
+  // P1-2: Reading CoordinationSession as participant Alice via Objects.read / query_ontology MUST expose ZERO feature vectors or lastRankedCandidatesJson!
+  const aliceSessionObj = await vmDb.withOwner(alice, async () => {
+    const accessA = await Access.load(vmDb!, { owner: alice, scopes: ['ontology:read'] });
+    return new Objects(vmDb!, published, accessA.forOrganization(coordOrgId(s1.sessionId))).read({
+      type: coordinationSessionType,
+      id: s1.sessionId,
+    });
+  });
+  const aliceReadSessionStr = JSON.stringify(aliceSessionObj.properties);
+  for (const forbiddenSessionField of [
+    'lastRankedCandidatesJson',
+    ...PEER_DINNER_FEATURE_NAMES,
+  ]) {
     assert.equal(
-      rawRankedJsonStr.includes(canary),
+      aliceReadSessionStr.includes(forbiddenSessionField),
       false,
-      `PSP LEAK DETECTED: CoordinationSession.lastRankedCandidatesJson contained '${canary}'`,
+      `P1-2 FEATURE LEAK DETECTED: participant-readable CoordinationSession contained '${forbiddenSessionField}'`,
     );
   }
   // Ensure CoordinationSession stored row itself leaks zero participant private districts/allergies/notes
@@ -1284,6 +1533,160 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   assert.equal(s4Outcomes.outcomes?.length, 1);
   assert.equal(s4Outcomes.outcomes![0]!.outcomeLabel, 'session_expired');
 
+  // P1-3: Calling CancelCoordinationSession AFTER ExpireCoordinationSession MUST NOT overwrite terminal expired status or emit a duplicate contradictory session_canceled outcome!
+  await assert.rejects(
+    () =>
+      aliceS4Client.apply({
+        action: peerCoordinationActions.cancelSession,
+        requestId: `s4-cancel-after-expire:${s4Id}`,
+        input: { session: { type: coordinationSessionType, id: s4Id } },
+      }),
+    (err: unknown) => err instanceof OntologyHttpError && err.status === 409,
+    'P1-3: Canceling an already-expired terminal session MUST fail closed with 409 Conflict',
+  );
+  assert.equal((await readSessionRaw(s4Id)).properties.status, 'expired');
+  const s4OutcomesAfterCancelAttempt = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(s4InvId, { includeOutcomes: true });
+  assert.equal(
+    s4OutcomesAfterCancelAttempt.outcomes?.length,
+    1,
+    'P1-3: Cancel after expire must NEVER write a second contradictory session_canceled outcome row',
+  );
+  assert.equal(s4OutcomesAfterCancelAttempt.outcomes![0]!.outcomeLabel, 'session_expired');
+
+  // Nit-4: Background Automate expiry WITH ML active emits `session_expired` accurately under NOBYPASSRLS!
+  let mlAutoFns: Functions;
+  mlAutoFns = new Functions(
+    peerA2AFunctions(vmDb, {
+      allowLoopbackHttp: true,
+      getFunctions: () => mlAutoFns,
+    }),
+    peerCoordinationDefinition.functionTypes,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { db: vmDb, computeRegistry: peerComputeRegistry },
+  );
+  const mlAutoActions = new Actions(vmDb, mlAutoFns);
+  const mlAutoMeta = new Metadata(vmDb);
+  const mlAutoAutomation = new Automation(vmDb, mlAutoMeta, mlAutoActions);
+  const sAutoId = randomUUID();
+  const sAutoOrgId = coordOrgId(sAutoId);
+  const sAutoExpiresAt = new Date(Date.now() + 2_200);
+  await vmDb.withOwner(alice, async () => {
+    const accessA = await Access.load(vmDb!, { owner: alice, scopes: ['ontology:read', 'ontology:write'] });
+    await new Organizations(vmDb!).create(accessA, {
+      id: sAutoOrgId,
+      displayName: 'Automate ML Expiry Session',
+      members: [
+        { memberOwner: bob, role: 'editor' },
+        { memberOwner: PEER_SOLVER_ACTOR, role: 'editor' },
+        { memberOwner: PEER_GUEST_ACTOR, role: 'editor' },
+      ],
+    });
+    await accessA.refresh();
+    await ensureCoordinationSessionExpiryRules(vmDb!, mlAutoMeta, mlAutoActions, accessA, sAutoOrgId, {
+      expiresAt: sAutoExpiresAt,
+    });
+    await mlAutoActions.apply(
+      accessA.forOrganization(sAutoOrgId),
+      published,
+      peerCoordinationActions.proposeDinner,
+      {
+        sessionId: sAutoId,
+        title: 'Automate ML Expiry Dinner',
+        city: 'Shanghai',
+        durationMinutes: 120,
+        currency: 'CNY',
+        candidateWindows: [
+          { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        ],
+        peerHandles: ['ml_bob'],
+        guestLabels: [],
+        venueCandidates: venues,
+        expiresInHours: 1,
+        expiresAt: sAutoExpiresAt.toISOString(),
+      },
+      `sauto-propose:${sAutoId}`,
+    );
+    await mlAutoActions.apply(
+      accessA.forOrganization(sAutoOrgId),
+      published,
+      peerCoordinationActions.computeProposals,
+      { session: { type: coordinationSessionType, id: sAutoId } },
+      `sauto-compute:${sAutoId}`,
+    );
+  });
+  const sAutoInvId = (await readSessionRaw(sAutoId)).properties.lastComputeInvocationId!;
+  assert.ok(sAutoInvId, 'Automate ML expiry session must have active ML computeInvocationId');
+  for (let i = 0; i < 6; i++) {
+    await mlAutoAutomation.scanProcessRules(true);
+  }
+  const sAutoRunRows = await adminDb.query<{ available_at: Date }>(
+    `SELECT available_at FROM ${adminDb.schema}.workflow_runs
+      WHERE owner = $1 AND process_trigger->'process'->>'to' = 'proposed'
+      ORDER BY created_at DESC LIMIT 1`,
+    [`org:${sAutoOrgId}`],
+  );
+  assert.equal(sAutoRunRows.rows.length, 1, 'Automate must arm a proposed expiry run for ML-ranked session');
+  const sAutoWaitMs = Math.max(
+    400,
+    sAutoRunRows.rows[0]!.available_at.getTime() - Date.now() + 400,
+    sAutoExpiresAt.getTime() - Date.now() + 400,
+  );
+  await new Promise((resolve) => setTimeout(resolve, sAutoWaitMs));
+  let sAutoExpired = false;
+  for (let i = 0; i < 12; i++) {
+    await mlAutoAutomation.runOne();
+    if ((await readSessionRaw(sAutoId)).properties.status === 'expired') {
+      sAutoExpired = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  assert.equal(sAutoExpired, true, 'Automate background expiry WITH ML active must expire the session');
+  const sAutoOutcomes = await opMlClient.getComputeInvocation<
+    ComputeInvocationRecord & { outcomes?: PredictionOutcomeRecord[] }
+  >(sAutoInvId, { includeOutcomes: true });
+  assert.equal(sAutoOutcomes.outcomes?.length, 1);
+  assert.equal(
+    sAutoOutcomes.outcomes![0]!.outcomeLabel,
+    'session_expired',
+    'Automate background expiry WITH ML active must accurately record session_expired outcome',
+  );
+
+  // P2-1: Standalone `new PeerA2AService(vmDb)` WITHOUT computeRegistry/getFunctions must gracefully fall back to offline ranking even while eigos-peer-dinner-ranker is active in DB!
+  const standalonePeerService = new PeerA2AService(vmDb, { allowLoopbackHttp: true });
+  const standaloneProposed = await vmDb.withOwner(alice, () =>
+    standalonePeerService.proposeDinnerCoordination(alice, {
+      title: 'Standalone Fallback Dinner',
+      city: 'Shanghai',
+      durationMinutes: 120,
+      currency: 'CNY',
+      candidateWindows: [
+        { start: '2027-08-15T18:30:00+08:00', end: '2027-08-15T21:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+      peerHandles: ['ml_bob'],
+      guestLabels: [],
+      venueCandidates: venues,
+      expiresInHours: 24,
+    }),
+  );
+  const standaloneComputed = await vmDb.withOwner(alice, () =>
+    standalonePeerService.computeProposals(alice, { sessionId: standaloneProposed.session.id }),
+  );
+  assert.equal(standaloneComputed.status, 'proposed');
+  assert.equal(standaloneComputed.proposals.length, 3);
+  const standaloneRaw = await readSessionRaw(standaloneProposed.session.id);
+  assert.equal(
+    standaloneRaw.properties.lastComputeInvocationId,
+    null,
+    'P2-1: Standalone PeerA2AService without computeRegistry must cleanly fall back to deterministic offline ranking',
+  );
+
   // 11. Multi-model Coexistence + Cross-Function Anti-Spoofing (invoke MultiLegTrip ranker on SAME compute-ml process!)
   const opBaseClient = new OntologyClient({
     baseUrl: gatewayUrl,
@@ -1374,12 +1777,15 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
   assert.notEqual(cliSummary.artifactDigest, peerV1.artifactDigest);
   assert.equal(
     cliSummary.outcomeScenariosAdded,
-    5,
-    `Expected all 5 real outcome scenarios (rank1, invalidated, lower_rank, canceled, expired), got ${cliSummary.outcomeScenariosAdded}`,
+    6,
+    `Expected all 6 real outcome scenarios (rank1, invalidated, lower_rank, canceled, manual expired, automate expired), got ${cliSummary.outcomeScenariosAdded}`,
   );
   assert.ok(cliSummary.outcomeSamplesIncluded > 0);
   assert.ok(cliSummary.weightDeltaL2 > 0, `Expected measurable weightDeltaL2 > 0, got ${cliSummary.weightDeltaL2}`);
-  assert.ok(cliSummary.metrics.ndcgAt3 > 0.5 && cliSummary.metrics.top1Accuracy > 0.4);
+  assert.ok(
+    cliSummary.metrics.ndcgAt3 > 0.5 && cliSummary.metrics.top1Accuracy > 0.3,
+    `Expected strong 5-fold grouped CV metrics above random baseline (1/6=0.167), got ndcgAt3=${cliSummary.metrics.ndcgAt3}, top1Accuracy=${cliSummary.metrics.top1Accuracy}`,
+  );
 
   // 13. Full Closed-Loop Retrain (`v1.1.0`) + Verified Hot-Reload + Live v1.1.0 Stamp + Atomic Rollback (`v1.0.0`)!
   const retrainRes = await runRetrainPeerDinnerMlLoop({

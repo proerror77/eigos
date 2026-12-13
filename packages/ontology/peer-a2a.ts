@@ -103,6 +103,15 @@ export const peerCoordinationFunctionNames = {
   rankDinnerProposals: 'rankCoordinationDinnerProposals',
 } as const;
 
+/**
+ * Operator / internal-solver-only Peer A2A read-only Functions that operate inside
+ * `org:peer_dinner_ml` and must NEVER be granted to consumer `group:eigos-account-actions`
+ * or exposed as consumer `/mcp` tools.
+ */
+export const operatorOnlyPeerCoordinationFunctions: ReadonlySet<string> = new Set([
+  peerCoordinationFunctionNames.rankDinnerProposals,
+]);
+
 export const ontologyPeerConnectionStatusSchema = z.enum([
   'pending',
   'accepted',
@@ -218,7 +227,6 @@ export const coordinationSessionObjectSchema = z.strictObject({
   lastModelName: trimmedText(120).nullable().optional(),
   lastModelVersion: trimmedText(64).nullable().optional(),
   lastModelBindingId: z.uuid().nullable().optional(),
-  lastRankedCandidatesJson: z.string().nullable().optional(),
   createdAt: isoTimestamp,
   updatedAt: isoTimestamp,
 });
@@ -497,14 +505,13 @@ const coordinationParticipantDef = defineObject({
   schema: coordinationParticipantObjectSchema,
 });
 
-// Mark internal ML provenance properties hidden on CoordinationSession (ZERO PSP).
+// Mark internal ML provenance properties hidden on CoordinationSession (ZERO PSP, ZERO feature vectors).
 for (const propName of [
   'lastComputeInvocationId',
   'lastModelArtifactDigest',
   'lastModelName',
   'lastModelVersion',
   'lastModelBindingId',
-  'lastRankedCandidatesJson',
 ] as const) {
   coordinationSessionDef.properties[propName]!.renderHints = { visibility: 'hidden' };
   coordinationSessionDef.properties[propName]!.classification = { sensitivity: 'INTERNAL', compartments: [] };
@@ -635,5 +642,7 @@ export const peerCoordinationAccountResources = new Set<string>([
   `Eigos/object/${coordinationParticipantType}`,
   `Eigos/object/${coordinationSessionStateLogType}`,
   ...Object.values(peerCoordinationActions).map((name) => `Eigos/action/${name}`),
-  ...Object.values(peerCoordinationFunctionNames).map((name) => `Eigos/function/${name}`),
+  ...Object.values(peerCoordinationFunctionNames)
+    .filter((name) => !operatorOnlyPeerCoordinationFunctions.has(name))
+    .map((name) => `Eigos/function/${name}`),
 ]);

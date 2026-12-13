@@ -322,13 +322,35 @@ export async function syncCoordinationSessionExpiryRuleForTransition(
       );
       return solverAccess.forOrganization(organizationId);
     });
-  } catch {
-    if (!options?.fallbackAccess) return false;
+  } catch (solverErr) {
+    if (!options?.fallbackAccess) {
+      console.warn(
+        JSON.stringify({
+          event: 'peer_expiry_rule_sync_failed',
+          organizationId,
+          targetState,
+          actor: 'solver',
+          errorName: solverErr instanceof Error ? solverErr.name : 'UnknownError',
+          message: solverErr instanceof Error ? solverErr.message : String(solverErr),
+        }),
+      );
+      return false;
+    }
     try {
       return await applyWithAccess(options.fallbackAccess.actorOwner, async () =>
         options.fallbackAccess!.forOrganization(organizationId),
       );
-    } catch {
+    } catch (fallbackErr) {
+      console.warn(
+        JSON.stringify({
+          event: 'peer_expiry_rule_sync_failed',
+          organizationId,
+          targetState,
+          actor: 'fallback',
+          errorName: fallbackErr instanceof Error ? fallbackErr.name : 'UnknownError',
+          message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+        }),
+      );
       return false;
     }
   }

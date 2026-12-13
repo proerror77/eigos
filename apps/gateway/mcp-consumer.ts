@@ -36,7 +36,10 @@ import {
   type VenueDiscoveryProvider,
 } from '../../packages/capabilities/peer-a2a/index.js';
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
-import { orgScopedPeerCoordinationActions } from '../../packages/ontology/peer-a2a.js';
+import {
+  operatorOnlyPeerCoordinationFunctions,
+  orgScopedPeerCoordinationActions,
+} from '../../packages/ontology/peer-a2a.js';
 import { ACTION_EFFECT_BY_NAME } from '../../packages/solutions/eigos/definition.js';
 import { publicError } from './public-error.js';
 
@@ -659,7 +662,7 @@ async function registerAuthorizedOntologyTools(ctx: ConsumerMcpContext): Promise
   }
 
   for (const fn of document.functionTypes) {
-    if (fn.edits) continue;
+    if (fn.edits || operatorOnlyPeerCoordinationFunctions.has(fn.apiName)) continue;
     const toolName = `function_${fn.apiName}`;
     const guidance = profileInstructionsFor(document.agentProfiles, 'function', fn.apiName);
     const paramHint = summarizeParameters(fn.parameters);
