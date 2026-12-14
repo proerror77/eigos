@@ -50,7 +50,7 @@ export const BUILDER_SERVICE_NAMES: ReadonlySet<string> = new Set([
   'create_branch', 'get_branch', 'list_branches', 'update_branch',
   'prepare_branch', 'review_branch', 'merge_branch', 'rebase_branch', 'catch_up_branch',
   // Publishing & projects
-  'publish_workflow', 'withdraw_workflow', 'publish_public_place', 'withdraw_public_place',
+  'publish_workflow', 'rollback_workflow', 'withdraw_workflow', 'publish_public_place', 'withdraw_public_place',
   'project', 'assign_project',
   // Packages & migrations
   'export_package', 'import_package', 'migrate_definitions', 'migrate_data', 'migration_receipt',
@@ -715,7 +715,7 @@ export function mountBuilderMcp(
   metadata: Metadata,
   capabilities: InstalledRuntime,
   principal: (request: Request) => Principal,
-  options?: Pick<HostAppOptions, 'dataConnections' | 'compute' | 'maxCachedOntologies'>,
+  options?: Pick<HostAppOptions, 'dataConnections' | 'compute' | 'maxCachedOntologies' | 'workflowLlmDriver'>,
 ): void {
   const configuredDataConnections = options?.dataConnections
     ?? configuredDataConnectionOptions({
@@ -735,6 +735,7 @@ export function mountBuilderMcp(
   const serviceOptions = {
     ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
     computeRegistry,
+    ...(options?.workflowLlmDriver ? { workflowLlmDriver: options.workflowLlmDriver } : {}),
   };
   const serviceCache = new OntologyServiceCache(
     'Eigos',
@@ -794,7 +795,7 @@ export function mountBuilderMcp(
     }));
 
     for (const [name, service] of services) {
-      if (!BUILDER_SERVICE_NAMES.has(name)) continue;
+      if (service.httpOnly || !BUILDER_SERVICE_NAMES.has(name)) continue;
       server.registerTool('ontology_' + name, {
         description: service.description,
         inputSchema: service.mcpInputSchema,
@@ -812,7 +813,7 @@ export function mountBuilderMcp(
         const selected = resolveBuilderServiceNamespace(serviceCache, services, _ontology);
         const org = _organization !== undefined ? organizationIdSchema.parse(_organization) : undefined;
         const operation = selected.get(name);
-        if (!operation) throw new NotFound('Ontology service is unavailable');
+        if (!operation || operation.httpOnly) throw new NotFound('Ontology service is unavailable');
         if (!readScope && operation.invokeForMcpOperator && matchesOperator(config.EIGOS_MCP_OPERATOR_MACHINERY)) {
           return operation.invokeForMcpOperator(p, args, org);
         }
