@@ -383,6 +383,9 @@ const dinnerProposalVenueSummarySchema = z.strictObject({
   bookingUrl: z.string().max(2000).optional(),
 });
 
+/** Maximum supported session size: 1 host + up to 12 consented peers + up to 12 external guests. */
+const MAX_COORDINATION_PARTICIPANTS = 25;
+
 const dinnerProposalCommuteSummarySchema = z.strictObject({
   midpoint: z.strictObject({ lat: z.number().finite(), lng: z.number().finite() }).optional(),
   averageKm: z.number().finite().nonnegative().optional(),
@@ -394,7 +397,7 @@ const dinnerProposalCommuteSummarySchema = z.strictObject({
       approxKm: z.number().finite().nonnegative().optional(),
       approxDriveMinutes: z.number().int().nonnegative().optional(),
     }),
-  ).max(20),
+  ).max(MAX_COORDINATION_PARTICIPANTS),
 });
 
 export const rankedDinnerProposalSchema = z.strictObject({
@@ -410,7 +413,7 @@ export const rankedDinnerProposalSchema = z.strictObject({
   respectedExclusions: z.array(z.string().min(1).max(40)).max(40),
   attendanceCount: z.number().int().positive(),
   totalParticipants: z.number().int().positive(),
-  missingParticipants: z.array(z.string().min(1).max(80)).max(20),
+  missingParticipants: z.array(z.string().min(1).max(80)).max(MAX_COORDINATION_PARTICIPANTS),
   commuteSummary: dinnerProposalCommuteSummarySchema,
 });
 

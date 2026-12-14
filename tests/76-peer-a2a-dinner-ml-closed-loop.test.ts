@@ -26,7 +26,10 @@ import {
   DEFAULT_PEER_DINNER_MODEL_NAME,
   PEER_DINNER_FEATURE_NAMES,
   PEER_DINNER_FEATURE_SPEC_DIGEST,
+  assignPeerDinnerCvFolds,
   generateBootstrapPeerDinnerDataset,
+  mergePeerDinnerOutcomesIntoTrainingSamples,
+  resolvePeerDinnerCvGroupId,
   trainPeerDinnerRankerModel,
 } from '../packages/capabilities/peer-a2a/dinner-ranker-model.js';
 import { hashPeerSecretToken, peerA2AFunctions } from '../packages/capabilities/peer-a2a/functions.js';
@@ -38,7 +41,7 @@ import {
   trainReplanRankerModel,
 } from '../packages/capabilities/scheduling/multi-leg-replan-model.js';
 import { readConfig } from '../packages/core/config.js';
-import { digest } from '../packages/core/identity.js';
+import { InvalidInput, digest } from '../packages/core/identity.js';
 import {
   multiLegTripActions,
   multiLegTripFunctionNames,
@@ -1487,7 +1490,7 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     organization: s4OrgId,
     fetch: closeConnectionFetch,
   });
-  const s4ExpiresAt = new Date(Date.now() + 8_000);
+  const s4ExpiresAt = new Date(Date.now() + 18_000);
   await aliceS4Client.apply({
     action: peerCoordinationActions.proposeDinner,
     requestId: `s4-propose:${s4Id}`,
@@ -1590,9 +1593,9 @@ test('Zero-Mock Real PG17 + NOBYPASSRLS + Dual-Process Peer A2A Dinner ML Closed
     });
     await accessA.refresh();
     await ensureCoordinationSessionExpiryRules(vmDb!, mlAutoMeta, mlAutoActions, accessA, sAutoOrgId, {
-      dwellSeconds: 12,
+      dwellSeconds: 42,
     });
-    sAutoExpiresAt = new Date(Date.now() + 10_000);
+    sAutoExpiresAt = new Date(Date.now() + 40_000);
     await mlAutoActions.apply(
       accessA.forOrganization(sAutoOrgId),
       published,
@@ -1999,10 +2002,10 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     });
     await accessA.refresh();
     await ensureCoordinationSessionExpiryRules(restricted!, metadata, actions, accessA, orgId, {
-      dwellSeconds: 28,
+      dwellSeconds: 50,
     });
     proposedAtMs = Date.now();
-    const expiresAt = new Date(proposedAtMs + 26_000);
+    const expiresAt = new Date(proposedAtMs + 48_000);
     const guestId = randomUUID();
     await actions.apply(
       accessA.forOrganization(orgId),
@@ -2194,5 +2197,328 @@ test('PR #374 Round-2 New P2-1 regression: concurrent ComputeCoordinationProposa
     expired,
     true,
     'Automate background auto-expiry MUST still fire and expire the session after concurrent transitions',
+  );
+});
+
+test('PR #375 P2 regressions: CV folds group by sessionId while ranking metrics stay invocation-level, and result schema supports full 25-participant sessions', () => {
+  // -------------------------------------------------------------------------
+  // Thread 1 (PRRT_kwDOVIlxxc7Dfxz0): session-level CV folds + invocation-level ranking metrics
+  // -------------------------------------------------------------------------
+  const makeFeatureVec = (idx: number) => ({
+    overlap_participant_ratio: Math.max(0.2, 1 - idx * 0.08),
+    mean_commute_km: 2.5 + idx * 0.7,
+    max_commute_km: 4.0 + idx * 1.1,
+    commute_fairness_std: 0.6 + idx * 0.25,
+    dietary_match_ratio: Math.max(0.1, 1 - idx * 0.07),
+    allergy_conflict_count: 0,
+    budget_fit_score: Math.max(0.2, 0.95 - idx * 0.06),
+    venue_rating_norm: Math.max(0.5, 0.96 - idx * 0.04),
+    venue_review_volume_log: Math.max(1.0, 3.2 - idx * 0.15),
+    time_slot_prime_score: idx % 2 === 0 ? 1.0 : 0.7,
+  });
+
+  const makeOutcomeCandidates = (tag: string, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      candidateIndex: idx,
+      termsDigest: digest(['pr375-cv-cand', tag, idx]),
+      features: makeFeatureVec(idx),
+      rank: idx + 1,
+    }));
+
+  const sharedSessionId = 'sess-reranked-001';
+  const boot = generateBootstrapPeerDinnerDataset(42, 20);
+  const invalidatedCandidates = makeOutcomeCandidates('inv1', 4);
+  const rerankedCandidates = makeOutcomeCandidates('inv2', 4);
+
+  const mergedWithBoot = mergePeerDinnerOutcomesIntoTrainingSamples(boot.samples, [
+    {
+      outcomeId: 'out-inv1',
+      idempotencyKey: 'idem-inv1',
+      invocationId: 'inv-invalidated-001',
+      sessionId: sharedSessionId,
+      outcomeType: 'proposal_invalidated_by_response',
+      candidates: invalidatedCandidates,
+    },
+    {
+      outcomeId: 'out-inv2',
+      idempotencyKey: 'idem-inv2',
+      invocationId: 'inv-consensus-002',
+      sessionId: sharedSessionId,
+      outcomeType: 'consensus_lower_rank',
+      chosenTermsDigest: rerankedCandidates[1]!.termsDigest,
+      chosenCandidateIndex: 1,
+      candidates: rerankedCandidates,
+    },
+  ]);
+
+  const inv1Samples = mergedWithBoot.samples.filter((s) => s.scenarioId === 'outcome-inv-inv-invalidated-001');
+  const inv2Samples = mergedWithBoot.samples.filter((s) => s.scenarioId === 'outcome-inv-inv-consensus-002');
+  assert.equal(inv1Samples.length, 1);
+  assert.equal(inv2Samples.length, 4);
+
+  const expectedSessionGroup = `outcome-session-${sharedSessionId}`;
+  for (const s of [...inv1Samples, ...inv2Samples]) {
+    assert.equal(s.cvGroupId, expectedSessionGroup);
+    assert.equal(resolvePeerDinnerCvGroupId(s), expectedSessionGroup);
+  }
+  assert.notEqual(
+    inv1Samples[0]!.scenarioId,
+    inv2Samples[0]!.scenarioId,
+    'Distinct invocations of the same session must keep distinct invocation-level scenarioIds',
+  );
+  // Bootstrap samples without explicit cvGroupId fall back to scenarioId
+  assert.equal(boot.samples[0]!.cvGroupId, undefined);
+  assert.equal(resolvePeerDinnerCvGroupId(boot.samples[0]!), boot.samples[0]!.scenarioId);
+
+  // Across many seeds, both invocations of sharedSessionId MUST land in the exact same CV fold,
+  // whereas stripping cvGroupId (grouping only by invocation-level scenarioId) would split them!
+  let splitCountWithoutSessionGrouping = 0;
+  for (let seed = 1; seed <= 25; seed++) {
+    const foldAssignment = assignPeerDinnerCvFolds(mergedWithBoot.samples, 5, seed);
+    assert.equal(
+      foldAssignment.groupFolds.size,
+      boot.scenarioCount + 1,
+      'Two invocations from one session must form a single session-level CV group',
+    );
+    const sharedFoldSet = new Set<number>();
+    for (let i = 0; i < mergedWithBoot.samples.length; i++) {
+      const sample = mergedWithBoot.samples[i]!;
+      if (sample.cvGroupId === expectedSessionGroup) {
+        sharedFoldSet.add(foldAssignment.sampleFolds[i]!);
+      }
+    }
+    assert.equal(
+      sharedFoldSet.size,
+      1,
+      `Seed ${seed}: both invocations of ${sharedSessionId} must be assigned to the exact same CV fold`,
+    );
+
+    const legacyScenarioOnlySamples = mergedWithBoot.samples.map(({ cvGroupId: _omit, ...rest }) => rest);
+    const legacyFolds = assignPeerDinnerCvFolds(legacyScenarioOnlySamples, 5, seed);
+    if (
+      legacyFolds.groupFolds.get('outcome-inv-inv-invalidated-001') !==
+      legacyFolds.groupFolds.get('outcome-inv-inv-consensus-002')
+    ) {
+      splitCountWithoutSessionGrouping += 1;
+    }
+  }
+  assert.ok(
+    splitCountWithoutSessionGrouping > 0,
+    'Sanity check: scenarioId-only folding splits the two invocations across train/val folds on multiple seeds',
+  );
+
+  const trainedWithSharedSession = trainPeerDinnerRankerModel(mergedWithBoot.samples, {
+    cvFolds: 5,
+    seed: 42,
+    trainedAt: '2026-12-14T00:00:00.000Z',
+  });
+  assert.equal(
+    trainedWithSharedSession.metrics.scenarioCount,
+    boot.scenarioCount + 2,
+    'Ranking metrics must still track both invocations of the same session as separate scenarios',
+  );
+
+  // Direct black-box proof on trainPeerDinnerRankerModel:
+  // (a) Two distinct invocations belonging to ONE session cannot satisfy >= 2 CV groups!
+  const sessACands1 = makeOutcomeCandidates('sessA-inv1', 10);
+  const sessACands2 = makeOutcomeCandidates('sessA-inv2', 10);
+  const sessBCands1 = makeOutcomeCandidates('sessB-inv1', 10);
+  const singleSessionTwoInvocations = mergePeerDinnerOutcomesIntoTrainingSamples([], [
+    {
+      outcomeId: 'out-a1',
+      idempotencyKey: 'idem-a1',
+      invocationId: 'inv-a1',
+      sessionId: 'sess-alpha',
+      outcomeType: 'consensus_rank_1',
+      chosenTermsDigest: sessACands1[0]!.termsDigest,
+      chosenCandidateIndex: 0,
+      candidates: sessACands1,
+    },
+    {
+      outcomeId: 'out-a2',
+      idempotencyKey: 'idem-a2',
+      invocationId: 'inv-a2',
+      sessionId: 'sess-alpha',
+      outcomeType: 'consensus_lower_rank',
+      chosenTermsDigest: sessACands2[1]!.termsDigest,
+      chosenCandidateIndex: 1,
+      candidates: sessACands2,
+    },
+  ]);
+  assert.equal(singleSessionTwoInvocations.samples.length, 20);
+  assert.throws(
+    () => trainPeerDinnerRankerModel(singleSessionTwoInvocations.samples, { cvFolds: 5, seed: 42 }),
+    (err: unknown) => err instanceof InvalidInput && /at least 2 distinct CV groups/i.test(err.message),
+    'Two invocations of a single session must NOT form 2 CV folds',
+  );
+
+  // (b) Two sessions with three total consensus invocations -> 2 CV folds (by sessionId), 3 scored ranking scenarios (by invocationId)!
+  const twoSessionsThreeInvocations = mergePeerDinnerOutcomesIntoTrainingSamples([], [
+    {
+      outcomeId: 'out-a1',
+      idempotencyKey: 'idem-a1',
+      invocationId: 'inv-a1',
+      sessionId: 'sess-alpha',
+      outcomeType: 'consensus_rank_1',
+      chosenTermsDigest: sessACands1[0]!.termsDigest,
+      chosenCandidateIndex: 0,
+      candidates: sessACands1,
+    },
+    {
+      outcomeId: 'out-a2',
+      idempotencyKey: 'idem-a2',
+      invocationId: 'inv-a2',
+      sessionId: 'sess-alpha',
+      outcomeType: 'consensus_lower_rank',
+      chosenTermsDigest: sessACands2[1]!.termsDigest,
+      chosenCandidateIndex: 1,
+      candidates: sessACands2,
+    },
+    {
+      outcomeId: 'out-b1',
+      idempotencyKey: 'idem-b1',
+      invocationId: 'inv-b1',
+      sessionId: 'sess-beta',
+      outcomeType: 'consensus_rank_1',
+      chosenTermsDigest: sessBCands1[0]!.termsDigest,
+      chosenCandidateIndex: 0,
+      candidates: sessBCands1,
+    },
+  ]);
+  const twoSessionArtifact = trainPeerDinnerRankerModel(twoSessionsThreeInvocations.samples, {
+    cvFolds: 5,
+    seed: 42,
+    trainedAt: '2026-12-14T00:00:00.000Z',
+  });
+  assert.equal(
+    twoSessionArtifact.metrics.folds,
+    2,
+    'Effective CV folds must match the 2 distinct sessions (cvGroupId), not the 3 invocations',
+  );
+  assert.equal(twoSessionArtifact.hyperparameters.cvFolds, 2);
+  assert.equal(
+    twoSessionArtifact.metrics.scenarioCount,
+    3,
+    'All 3 distinct invocations across the 2 sessions must remain separate ranking scenarios for OOF metrics',
+  );
+
+  // -------------------------------------------------------------------------
+  // Thread 2 (PRRT_kwDOVIlxxc7Dfxz5): full 25-participant session (24 missingParticipants) parses cleanly
+  // -------------------------------------------------------------------------
+  const sessionId = randomUUID();
+  const topTermsDigest = digest(['pr375-25-person-proposal', sessionId]);
+  const missing24 = [
+    ...Array.from({ length: 12 }, (_, i) => `@peer_${String(i + 1).padStart(2, '0')}`),
+    ...Array.from({ length: 12 }, (_, i) => `External Guest ${String(i + 1).padStart(2, '0')}`),
+  ];
+  assert.equal(missing24.length, 24);
+
+  const commute25 = Array.from({ length: 25 }, (_, i) => ({
+    participantLabel: i === 0 ? 'Host Alice' : missing24[i - 1]!,
+    approxKm: 3.2,
+    approxDriveMinutes: 14,
+  }));
+
+  const makeRankResultPayload = (
+    missingParticipants: string[],
+    commuteParticipants: typeof commute25,
+  ) => ({
+    session: { type: coordinationSessionType, id: sessionId },
+    sessionId,
+    revision: 1,
+    topCandidateIndex: 0,
+    topTermsDigest,
+    proposals: [
+      {
+        proposalIndex: 0,
+        termsDigest: topTermsDigest,
+        start: '2027-08-15T18:30:00+08:00',
+        end: '2027-08-15T20:30:00+08:00',
+        timeZone: 'Asia/Shanghai',
+        venue: {
+          id: 'venue-25-person',
+          name: 'Grand Banquet Hall',
+          city: 'Shanghai',
+          cuisines: ['Cantonese'],
+          rating: 4.8,
+          reviewCount: 1500,
+        },
+        estimatedPerPersonMinor: 25_000,
+        currency: 'CNY',
+        matchedCuisines: ['Cantonese'],
+        respectedExclusions: [],
+        attendanceCount: 1,
+        totalParticipants: 25,
+        missingParticipants,
+        commuteSummary: {
+          averageKm: 3.2,
+          maxKm: 3.2,
+          participantCount: commuteParticipants.length,
+          participants: commuteParticipants,
+        },
+      },
+    ],
+    rankedCandidates: [
+      {
+        rank: 1,
+        candidateIndex: 0,
+        termsDigest: topTermsDigest,
+        logit: 0.9,
+        calibratedLogit: 0.85,
+        predictedConsensusProbability: 0.7,
+        fairnessRiskScore: 0.15,
+        contributors: [
+          {
+            feature: 'overlap_participant_ratio' as const,
+            rawValue: 0.04,
+            contribution: -0.2,
+            direction: 'negative' as const,
+          },
+        ],
+        features: makeFeatureVec(0),
+      },
+    ],
+    computeProvenance: {
+      invocationId: randomUUID(),
+      endpointId: randomUUID(),
+      endpointRid: 'ri.mdn.compute-endpoint.peer-dinner',
+      endpointName: DEFAULT_PEER_DINNER_ENDPOINT_NAME,
+      modelArtifactDigest: digest(['pr375-model-artifact']),
+      servedModelArtifactDigest: digest(['pr375-model-artifact']),
+      modelName: DEFAULT_PEER_DINNER_MODEL_NAME,
+      modelVersion: '1.0.0',
+      modelBindingId: randomUUID(),
+      featureSpecDigest: PEER_DINNER_FEATURE_SPEC_DIGEST,
+      latencyMs: 4.2,
+    },
+  });
+
+  const parsed24Missing = rankCoordinationDinnerProposalsResultSchema.parse(
+    makeRankResultPayload(missing24, []),
+  );
+  assert.equal(parsed24Missing.proposals[0]!.attendanceCount, 1);
+  assert.equal(parsed24Missing.proposals[0]!.totalParticipants, 25);
+  assert.equal(parsed24Missing.proposals[0]!.missingParticipants.length, 24);
+
+  const parsed25Commute = rankCoordinationDinnerProposalsResultSchema.parse(
+    makeRankResultPayload(missing24, commute25),
+  );
+  assert.equal(parsed25Commute.proposals[0]!.commuteSummary.participants.length, 25);
+
+  // Exceeding the 25-participant session maximum (26) must still be rejected cleanly
+  assert.equal(
+    rankCoordinationDinnerProposalsResultSchema.safeParse(
+      makeRankResultPayload([...missing24, 'Extra 25', 'Extra 26'], []),
+    ).success,
+    false,
+  );
+  assert.equal(
+    rankCoordinationDinnerProposalsResultSchema.safeParse(
+      makeRankResultPayload(missing24, [
+        ...commute25,
+        { participantLabel: 'Extra 26', approxKm: 1.0, approxDriveMinutes: 10 },
+      ]),
+    ).success,
+    false,
   );
 });

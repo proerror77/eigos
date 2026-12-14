@@ -210,8 +210,13 @@ export const peerDinnerOutcomeSampleSchema = z.strictObject({
 export type PeerDinnerOutcomeSample = z.infer<typeof peerDinnerOutcomeSampleSchema>;
 
 export interface PeerDinnerTrainingSample {
-  /** Group key for leak-free grouped K-fold CV (always invocationId for real outcomes). */
+  /** Invocation-level scenario key for per-invocation ranking evaluation metrics (NDCG@3, top-1 accuracy). */
   scenarioId: string;
+  /**
+   * Optional session-level group key for leak-free grouped K-fold CV
+   * (e.g. `outcome-session-${sessionId}`). Falls back to `scenarioId` when omitted.
+   */
+  cvGroupId?: string;
   candidateIndex: number;
   termsDigest: string;
   features: PeerDinnerFeatureVector;
@@ -1265,8 +1270,65 @@ function computeOutOfFoldMetrics(
 }
 
 /**
+ * Resolves the grouped cross-validation fold key for a training sample.
+ * Real outcomes carry a session-level `cvGroupId` (`outcome-session-${sessionId}`)
+ * so re-ranked invocations of the same dinner session never split across train and
+ * validation folds; bootstrap/standalone samples fall back to `scenarioId`.
+ */
+export function resolvePeerDinnerCvGroupId(
+  sample: Pick<PeerDinnerTrainingSample, 'scenarioId' | 'cvGroupId'>,
+): string {
+  const group = sample.cvGroupId?.trim();
+  return group && group.length > 0 ? group : sample.scenarioId;
+}
+
+/**
+ * Deterministically assigns training samples to grouped K-fold CV partitions keyed by
+ * session-level `cvGroupId` (falling back to `scenarioId`) so candidates from the same
+ * session never leak across training and validation folds.
+ */
+export function assignPeerDinnerCvFolds(
+  samples: readonly Pick<PeerDinnerTrainingSample, 'scenarioId' | 'cvGroupId'>[],
+  requestedFolds = 5,
+  seed = 42,
+): {
+  cvFolds: number;
+  groupFolds: Map<string, number>;
+  sampleFolds: number[];
+} {
+  if (!Number.isInteger(requestedFolds) || requestedFolds < 2) {
+    throw new InvalidInput(`requestedFolds must be an integer >= 2; received ${requestedFolds}`);
+  }
+  const uniqueGroups = [...new Set(samples.map((s) => resolvePeerDinnerCvGroupId(s)))].sort((a, b) =>
+    a.localeCompare(b, 'en'),
+  );
+  const cvFolds = Math.min(requestedFolds, uniqueGroups.length);
+  if (cvFolds < 2) {
+    throw new InvalidInput('Training requires at least 2 distinct CV groups for group cross-validation');
+  }
+
+  // Deterministic Fisher-Yates shuffle of CV groups (sessions/scenarios) for leak-free grouped K-fold CV
+  const rng = createSeededRng(seed);
+  const shuffledGroups = [...uniqueGroups];
+  for (let i = shuffledGroups.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = shuffledGroups[i]!;
+    shuffledGroups[i] = shuffledGroups[j]!;
+    shuffledGroups[j] = tmp;
+  }
+
+  const groupFolds = new Map<string, number>();
+  for (let i = 0; i < shuffledGroups.length; i++) {
+    groupFolds.set(shuffledGroups[i]!, i % cvFolds);
+  }
+  const sampleFolds = samples.map((s) => groupFolds.get(resolvePeerDinnerCvGroupId(s))!);
+  return { cvFolds, groupFolds, sampleFolds };
+}
+
+/**
  * Trains a calibrated L2 logistic regression Peer A2A dinner ranker with strictly grouped K-fold CV
- * (grouped by `scenarioId` / `invocationId` so zero candidates from the same session leak across folds)
+ * (grouped by session-level `cvGroupId`, falling back to `scenarioId`, so zero candidates from the
+ * same session leak across train/validation folds while ranking metrics remain invocation-level)
  * and out-of-fold temperature calibration, emitting an immutable verified artifact.
  */
 export function trainPeerDinnerRankerModel(
@@ -1292,28 +1354,7 @@ export function trainPeerDinnerRankerModel(
     throw new InvalidInput('l2Lambda must be a positive finite number');
   }
 
-  const uniqueScenarios = [...new Set(samples.map((s) => s.scenarioId))].sort((a, b) =>
-    a.localeCompare(b, 'en'),
-  );
-  const cvFolds = Math.min(requestedFolds, uniqueScenarios.length);
-  if (cvFolds < 2) {
-    throw new InvalidInput('Training requires at least 2 distinct scenarios for group cross-validation');
-  }
-
-  // Deterministic Fisher-Yates shuffle of groups (sessions/invocations) for leak-free grouped K-fold CV
-  const rng = createSeededRng(seed);
-  const shuffledScenarios = [...uniqueScenarios];
-  for (let i = shuffledScenarios.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    const tmp = shuffledScenarios[i]!;
-    shuffledScenarios[i] = shuffledScenarios[j]!;
-    shuffledScenarios[j] = tmp;
-  }
-
-  const scenarioFold = new Map<string, number>();
-  for (let i = 0; i < shuffledScenarios.length; i++) {
-    scenarioFold.set(shuffledScenarios[i]!, i % cvFolds);
-  }
+  const { cvFolds, sampleFolds } = assignPeerDinnerCvFolds(samples, requestedFolds, seed);
 
   const rawMatrix = samples.map((s) => featureVectorToArray(s.features));
   const labels = samples.map((s) => s.label);
@@ -1324,13 +1365,13 @@ export function trainPeerDinnerRankerModel(
     return s.weight;
   });
 
-  // Out-of-fold logits with per-fold scaler fit (zero cross-fold leakage)
+  // Out-of-fold logits with per-fold scaler fit (zero cross-fold / cross-session leakage)
   const oofLogits = new Array<number>(samples.length).fill(0);
   for (let fold = 0; fold < cvFolds; fold++) {
     const trainIndices: number[] = [];
     const valIndices: number[] = [];
     for (let i = 0; i < samples.length; i++) {
-      if (scenarioFold.get(samples[i]!.scenarioId) === fold) {
+      if (sampleFolds[i] === fold) {
         valIndices.push(i);
       } else {
         trainIndices.push(i);
@@ -1380,7 +1421,12 @@ export function trainPeerDinnerRankerModel(
     model: 'peer-dinner-ranker',
     sampleCount: samples.length,
     outcomeSamplesIncluded,
-    rows: samples.map((s) => [s.scenarioId, s.candidateIndex, s.termsDigest, s.label, s.weight, s.features]),
+    rows: samples.map((s) => {
+      const cvGroupId = resolvePeerDinnerCvGroupId(s);
+      return cvGroupId !== s.scenarioId
+        ? [s.scenarioId, cvGroupId, s.candidateIndex, s.termsDigest, s.label, s.weight, s.features]
+        : [s.scenarioId, s.candidateIndex, s.termsDigest, s.label, s.weight, s.features];
+    }),
   });
 
   const body: PeerDinnerRankerArtifactBody = {
@@ -1425,8 +1471,9 @@ const PEER_DINNER_OUTCOME_LABELS = new Set<string>(peerDinnerOutcomeTypeSchema.o
 
 /**
  * Merges real logged Foundry `ml_prediction_outcomes` samples into base bootstrap samples,
- * strictly grouping each real outcome by `invocationId` so 5-fold CV never leaks across
- * candidates of the same session/invocation.
+ * preserving invocation-level `scenarioId` for ranking evaluation metrics while grouping
+ * 5-fold CV by session-level `cvGroupId` (`outcome-session-${sessionId}`) so re-ranked
+ * invocations of the same session never leak across train and validation folds.
  */
 export function mergePeerDinnerOutcomesIntoTrainingSamples(
   baseSamples: readonly PeerDinnerTrainingSample[],
@@ -1454,6 +1501,7 @@ export function mergePeerDinnerOutcomesIntoTrainingSamples(
     idx: number;
     outcome: PeerDinnerOutcomeSample;
     scenarioId: string;
+    cvGroupId: string;
     sortKey: string;
   }> = [];
 
@@ -1474,19 +1522,22 @@ export function mergePeerDinnerOutcomesIntoTrainingSamples(
       seenDedupKeys.add(dedupKey);
     }
 
-    // Group strictly by invocationId when present so grouped 5-fold CV has zero intra-invocation leakage
+    // Keep invocation-level scenarioId for ranking evaluation metrics (NDCG@3, top-1 accuracy),
+    // and assign a session-level cvGroupId so re-ranked invocations of the same session stay
+    // in the same CV fold with zero train/validation cross-session leakage.
     const scenarioId =
       outcome.scenarioId ??
       (outcome.invocationId
         ? `outcome-inv-${outcome.invocationId}`
         : `outcome-${outcome.sessionId}-${dedupKey ?? digest([outcome.sessionId, outcome.outcomeType, outcome.candidates]).slice(0, 12)}`);
+    const cvGroupId = outcome.sessionId ? `outcome-session-${outcome.sessionId}` : scenarioId;
     const sortKey = `${scenarioId}\u0000${dedupKey ?? ''}\u0000${outcome.outcomeType}\u0000${outcome.chosenTermsDigest ?? ''}`;
-    normalizedOutcomes.push({ idx, outcome, scenarioId, sortKey });
+    normalizedOutcomes.push({ idx, outcome, scenarioId, cvGroupId, sortKey });
   }
 
   normalizedOutcomes.sort((a, b) => a.sortKey.localeCompare(b.sortKey, 'en'));
 
-  for (const { idx, outcome, scenarioId } of normalizedOutcomes) {
+  for (const { idx, outcome, scenarioId, cvGroupId } of normalizedOutcomes) {
     const sortedByRank = [...outcome.candidates].sort(
       (a, b) => (a.rank ?? 999) - (b.rank ?? 999) || a.candidateIndex - b.candidateIndex,
     );
@@ -1527,6 +1578,7 @@ export function mergePeerDinnerOutcomesIntoTrainingSamples(
         const cand = sortedByRank[c]!;
         merged.push({
           scenarioId,
+          cvGroupId,
           candidateIndex: cand.candidateIndex,
           termsDigest: cand.termsDigest ?? digest([scenarioId, cand.candidateIndex, cand.features]),
           features: cand.features,
@@ -1541,6 +1593,7 @@ export function mergePeerDinnerOutcomesIntoTrainingSamples(
       outcomeScenariosAdded += 1;
       merged.push({
         scenarioId,
+        cvGroupId,
         candidateIndex: top.candidateIndex,
         termsDigest: top.termsDigest ?? digest([scenarioId, top.candidateIndex, top.features]),
         features: top.features,
@@ -1554,6 +1607,7 @@ export function mergePeerDinnerOutcomesIntoTrainingSamples(
       outcomeScenariosAdded += 1;
       merged.push({
         scenarioId,
+        cvGroupId,
         candidateIndex: top.candidateIndex,
         termsDigest: top.termsDigest ?? digest([scenarioId, top.candidateIndex, top.features]),
         features: top.features,
