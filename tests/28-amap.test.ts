@@ -24,6 +24,46 @@ import { document, fixture, principal, route } from './fixture.js';
 
 import { fakeAmap, testConnection, type Recorded } from './amap-fixture.js';
 
+test('only eligible member map reads can fall back from an expired personal binding to the platform connection', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'eigos-amap-expiry-'));
+  const f = await fixture();
+  try {
+    const path = await testConnection(directory);
+    const { owner, ...shared } = JSON.parse(await readFile(path, 'utf8'));
+    const beta = join(directory, 'beta.json');
+    const set = (file: string, config: unknown) => writeFile(file, JSON.stringify(config), { mode: 0o600 });
+    await set(beta, shared);
+    const expired = { ...shared, owner, expiresAt: new Date(0).toISOString() };
+    await set(path, expired);
+    const calls: Recorded[] = [];
+    let eligible = true;
+    const resolve = configuredAmap(path, fakeAmap(calls), { path: beta, eligible: async id => eligible && id === owner });
+    const ctx = { principal: { ...principal, memberAccess: true as const }, objects: new Objects(f.db, f.model, f.access), signal: AbortSignal.timeout(10000) };
+    const denied = /此账号尚未配置有效的高德/;
+    await assert.rejects(resolve({ ...ctx, principal }), denied);
+    await assert.rejects(configuredAmap(path)(ctx), denied);
+    const client = await resolve(ctx);
+    const lookup = () => client.web('/v3/place/text', { keywords: '餐厅' }, ctx.signal);
+    await lookup();
+    eligible = false;
+    await assert.rejects(lookup(), denied);
+    eligible = true;
+    await set(beta, { ...shared, expiresAt: expired.expiresAt });
+    await assert.rejects(resolve(ctx), denied);
+    await set(beta, shared);
+    await set(path, { ...expired, active: false });
+    await assert.rejects(resolve(ctx), denied);
+    await set(path, { ...expired, expiresAt: 'invalid' });
+    await assert.rejects(resolve(ctx), denied);
+    await set(path, { ...shared, owner });
+    await assert.rejects(lookup(), /高德来源权限已变化/);
+    assert.equal(calls.length, 1);
+  } finally {
+    await f.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('the original ride Action obtains missing endpoints and uses GCJ-02 before quoting a phone pickup', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'eigos-ride-pickup-'));
   const calls: Recorded[] = [];

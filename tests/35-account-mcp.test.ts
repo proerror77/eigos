@@ -9,6 +9,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { digest } from '../packages/core/identity.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { accountGroup, Accounts } from '../packages/runtime/accounts.js';
+import { portalEnv } from './account-env.js';
 import { accountGateway, type AccountGateway } from './account-harness.js';
 import { fixture, route } from './fixture.js';
 
@@ -262,6 +263,87 @@ test('invited accounts use OAuth and portable MCP/A2A access with shared Beta ca
     assert.equal((await g.form('revoke', bob.cookie)).status, 303);
     assert.equal((await g.call('/mcp', replacement)).status, 401);
     assert.equal((await a2a('GetTask', { id: a2aId }, replacement)).status, 401);
+  } finally {
+    for (const client of clients) await client.close();
+    await g.close();
+    await f.close();
+  }
+});
+
+test('an approved task-scoped catalog client discovers only its actual inquiry tools', async () => {
+  const f = await fixture(), clients: Client[] = [];
+  const owner = digest([portalEnv.OAUTH_ISSUER, 'personal', 'travel-pa']);
+  const g = await accountGateway({ ...f, source: async actor => {
+    assert.equal(actor, owner);
+    return f.provider.source;
+  } }, { signup: 'invite', env: { EIGOS_MCP_OPERATOR_CATALOG: 'existing-client:' + owner } });
+  try {
+    const connect = async (subject = 'travel-pa', scope = 'tasks:read tasks:write') => {
+      const token = await g.token(subject, { azp: 'existing-client', aud: g.config.PUBLIC_URL, scope });
+      const client = new Client({ name: 'fresh-pa', version: '1' });
+      clients.push(client);
+      await client.connect(new StreamableHTTPClientTransport(new URL(g.url + '/mcp'), {
+        requestInit: { headers: { Authorization: 'Bearer ' + token } },
+      }));
+      return client;
+    };
+    const grants = businessGrants(f.model);
+    await setGrants(f.db, owner, grants);
+    const names = async (client: Client) => (await client.listTools()).tools.map(tool => tool.name);
+    const absent = async (client: Client) => {
+      assert(!(await names(client)).some(name => ['discover_capabilities', 'describe_capability'].includes(name)));
+      await assert.rejects(client.callTool({ name: 'discover_capabilities', arguments: {} }), /Tool .* not found/);
+    };
+    const client = await connect();
+    await g.accounts.provision(owner);
+    await absent(client);
+    assert(await g.accounts.approve(owner));
+    await absent(await connect('travel-pa', 'tasks:read'));
+    const other = g.owner('other-pa');
+    await setGrants(f.db, other, grants);
+    await g.accounts.provision(other);
+    assert(await g.accounts.approve(other));
+    await absent(await connect('other-pa'));
+
+    const tools = await names(client);
+    assert(tools.includes('discover_capabilities') && tools.includes('describe_capability'));
+    assert(!tools.includes('action_SearchFliggyFlights'));
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert(!result.isError, JSON.stringify(result));
+      return JSON.parse((result.content as { text: string }[])[0]!.text);
+    };
+    const discover = await call('discover_capabilities', {});
+    assert.equal(discover.capabilities.length, 4);
+    const describe = (id: string) => call('describe_capability', { id });
+    for (const id of ['travel.flight.search', 'travel.hotel.search']) {
+      const travel = await describe(id);
+      assert.equal(travel.recipes.length, 1);
+      assert.equal(travel.recipes[0].tool, 'submit_task');
+      assert.deepEqual(travel.recipes[0].inputSchema.required.sort(), ['message', 'requestId']);
+      assert.match(travel.next, /get_task/);
+      assert(!JSON.stringify(travel).includes('complete_with_action'));
+    }
+    const [restaurant] = (await describe('dining.restaurant.search')).recipes;
+    assert.equal(restaurant.tool, 'search_restaurants');
+    assert.deepEqual(restaurant.inputSchema.required.sort(), ['city', 'query', 'requestId']);
+    const ride = await describe('mobility.ride.quote');
+    assert(!ride.next.includes('get_task'));
+    const quote = ride.recipes.find((item: { source: string }) => item.source === 'Didi');
+    assert.equal(quote.tool, 'complete_with_action');
+    assert.deepEqual(f.provider.calls, []);
+    const fare = await call(quote.tool, { requestId: 'travel-pa-fare', action: { ...quote.action, input: route }, read: quote.read });
+    assert.deepEqual(fare.evidence, ['fixture']);
+    assert.equal(f.provider.flags.orderCreates, 0);
+    const task = await call('submit_task', { requestId: 'travel-pa-task', message: '查询上海到北京的航班' });
+    assert.equal((await call('get_task', { taskId: task.id })).id, task.id);
+
+    await setGrants(f.db, owner, grants.filter(grant => grant.resource !== 'Eigos/source/Fliggy'));
+    assert.deepEqual((await describe('travel.flight.search')).recipes, []);
+    await g.accounts.revoke(owner);
+    await absent(client);
+    await g.accounts.suspend(owner, 'test');
+    await assert.rejects(names(client), /403|suspended/);
   } finally {
     for (const client of clients) await client.close();
     await g.close();

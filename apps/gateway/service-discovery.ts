@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { NotFound, PermissionDenied, requireScope } from '../../packages/core/identity.js';
 import { amapRide } from '../../packages/ontology/amap-ride.js';
-import { restaurantSearchType } from '../../packages/ontology/restaurant-services.js';
+import { restaurantSearchInput, restaurantSearchType } from '../../packages/ontology/restaurant-services.js';
 import { travelOfferSources } from '../../packages/ontology/services.js';
 import type { OntologyDocument } from '../../packages/ontology/schema.js';
+import { submitSchema } from '../../packages/runtime/tasks.js';
 import { Access } from '../../packages/runtime/access.js';
 import type { ConsumerMcpContext } from './mcp-consumer.js';
 
@@ -113,17 +114,41 @@ function recipe(document: OntologyDocument, route: Route) {
   };
 }
 
-type Context = Pick<ConsumerMcpContext, 'server' | 'db' | 'p' | 'response' | 'authorize' | 'metadata'>;
+// The legacy task client can only invoke ride Actions directly. Do not
+// suggest an Action for a trip request or promise a task ID for a direct read.
+function operatorRecipes(id: string, routes: NonNullable<ReturnType<typeof recipe>>[]) {
+  if (!routes.length) return [];
+  if (id === 'travel.flight.search' || id === 'travel.hotel.search') {
+    return [{ tool: 'submit_task', sources: routes.map(route => route.source),
+      inputSchema: z.toJSONSchema(submitSchema.pick({ requestId: true, message: true })) }];
+  }
+  if (id === 'dining.restaurant.search') {
+    return [{ tool: 'search_restaurants', source: 'Amap',
+      inputSchema: z.toJSONSchema(restaurantSearchInput.pick({ city: true, query: true, limit: true })
+        .extend({ requestId: submitSchema.shape.requestId, provider: z.literal('Amap').optional() }), { io: 'input' }) }];
+  }
+  return id === 'mobility.ride.quote' ? routes : [];
+}
 
-export function registerServiceDiscovery({ server, db, p, response, authorize, metadata }: Context) {
+function operatorInstructions(tool: string) {
+  const common = 'Use one stable requestId per inquiry. Report only observed results and supplier outcomes. Never book, order or pay.';
+  if (tool === 'submit_task') return `Send the inquiry as a natural-language message to submit_task. Include travel dates and locations. Poll get_task({taskId: returned id}) on the same task. ${common}`;
+  if (tool === 'search_restaurants') return `Call search_restaurants with city and query. Read its response directly. ${common}`;
+  return `Choose one recipe. Call complete_with_action with action: {interface: recipe.action.interface, input: values matching recipe.inputSchema}, and read: recipe.read. Read the quote directly. ${common}`;
+}
+
+export type DiscoveryContext = Pick<ConsumerMcpContext, 'server' | 'db' | 'p' | 'response' | 'authorize' | 'metadata'>;
+
+export function registerServiceDiscovery({ server, db, p, response, authorize, metadata }: DiscoveryContext, mode: 'member' | 'operator' = 'member') {
   const catalogue = async () => {
     requireScope(p, 'tasks:read');
     await db.transaction(client => authorize(client));
     const [access, model] = await Promise.all([Access.load(db, p), metadata.active('Eigos')]);
+    if (mode === 'operator') access.require('Eigos', 'view_definition', 'Eigos');
     const document = access.describe(model, true);
 
     const describe = (service: Service) => {
-      const recipes = service.routes.flatMap(route => {
+      const routes = service.routes.flatMap(route => {
         if (!p.scopes.includes('tasks:write')) return [];
         const details = recipe(document, route);
         if (!details) return [];
@@ -139,6 +164,7 @@ export function registerServiceDiscovery({ server, db, p, response, authorize, m
         return [details];
       });
       const { id, name, description } = service;
+      const recipes = mode === 'operator' ? operatorRecipes(id, routes) : routes;
       return {
         id, name, description,
         access: recipes.length ? 'permitted' : 'access_required',
@@ -174,9 +200,9 @@ export function registerServiceDiscovery({ server, db, p, response, authorize, m
     const result = describe(service);
     return {
       version, definition, ...result,
-      next: result.recipes.length
-        ? 'Choose one recipe. Call complete_with_action with a unique stable requestId, action: {interface: recipe.action.interface, input: values matching recipe.inputSchema}, and read: recipe.read. Poll get_task({taskId: returned id}) on that same task. Ask for missing details. If input-required, follow the original task request. Report supplier outcomes and evidence. Never book, order or pay.'
-        : 'No inquiry route is available to this account. Do not attempt execution.',
+      next: !result.recipes.length ? 'No inquiry route is available to this account. Do not attempt execution.'
+        : mode === 'operator' ? operatorInstructions(result.recipes[0]!.tool)
+        : 'Choose one recipe. Call complete_with_action with a unique stable requestId, action: {interface: recipe.action.interface, input: values matching recipe.inputSchema}, and read: recipe.read. Poll get_task({taskId: returned id}) on that same task. Ask for missing details. If input-required, follow the original task request. Report supplier outcomes and evidence. Never book, order or pay.',
     };
   }));
 }

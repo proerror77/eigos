@@ -38,7 +38,7 @@ import {
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
 import { orgScopedPeerCoordinationActions } from '../../packages/ontology/peer-a2a.js';
 import { ACTION_EFFECT_BY_NAME } from '../../packages/solutions/eigos/definition.js';
-import { registerServiceDiscovery } from './service-discovery.js';
+import { registerServiceDiscovery, type DiscoveryContext } from './service-discovery.js';
 import { publicError } from './public-error.js';
 
 /**
@@ -394,14 +394,14 @@ export interface ConsumerMcpContext {
   venueDiscovery?: VenueDiscoveryProvider;
 }
 
-function needsDynamicTools(body: unknown): boolean {
+function needsDynamicTools(body: unknown, matches: (name: string) => boolean): boolean {
   if (!body || typeof body !== 'object') return false;
-  if (Array.isArray(body)) return body.some(needsDynamicTools);
+  if (Array.isArray(body)) return body.some(item => needsDynamicTools(item, matches));
   const message = body as { method?: unknown; params?: { name?: unknown } };
   if (message.method === 'tools/list') return true;
   if (message.method === 'tools/call') {
     const name = message.params?.name;
-    return typeof name === 'string' && (name.startsWith('action_') || name.startsWith('function_'));
+    return typeof name === 'string' && matches(name);
   }
   return false;
 }
@@ -432,11 +432,30 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
   registerServiceDiscovery(ctx);
   registerPeerConsumerTools(ctx);
 
+  onToolRequest(server, name => name.startsWith('action_') || name.startsWith('function_'),
+    () => registerAuthorizedOntologyTools(ctx));
+}
+
+export function registerOperatorDiscovery(ctx: DiscoveryContext) {
+  onToolRequest(ctx.server, name => name === 'discover_capabilities' || name === 'describe_capability', async () => {
+    // Legacy operator grants can outlive account approval. Omit discovery on
+    // list and call in that case, without disabling the operator's other tools.
+    try {
+      await ctx.db.transaction(client => ctx.authorize(client));
+    } catch (error) {
+      if (error instanceof PermissionDenied) return;
+      throw error;
+    }
+    registerServiceDiscovery(ctx, 'operator');
+  });
+}
+
+function onToolRequest(server: McpServer, matches: (name: string) => boolean, register: () => Promise<void>) {
   let dynamicRegistered = false;
   const ensureDynamic = async () => {
     if (dynamicRegistered) return;
     dynamicRegistered = true;
-    await registerAuthorizedOntologyTools(ctx);
+    await register();
   };
 
   const originalConnect = server.connect.bind(server);
@@ -447,7 +466,7 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
     if (typeof candidate.handleRequest === 'function') {
       const originalHandle = candidate.handleRequest.bind(transport);
       candidate.handleRequest = async (req, res, parsedBody) => {
-        if (needsDynamicTools(parsedBody)) {
+        if (needsDynamicTools(parsedBody, matches)) {
           await ensureDynamic();
         }
         return originalHandle(req, res, parsedBody);

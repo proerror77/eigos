@@ -56,7 +56,9 @@ EIGOS Beta 账号采用两步极简接入流程：
 1. `discover_capabilities({})` 列出公开查询主题。传入 `query` 可按能力 ID 或中英文词语筛选，复合目标可以返回多项。没有匹配时可以省略 `query` 查看完整列表。该筛选面向查询，不能处理预订、下单、取消或支付。
 2. `describe_capability({id})` 按当前账号权限和有效发布返回可调用的 `recipes`。机票、酒店、餐厅和打车估价分别使用 `travel.flight.search`、`travel.hotel.search`、`dining.restaurant.search`、`mobility.ride.quote`。公开 Agent Card 的同名技能只说明服务范围。普通 Beta 账号没有打车估价试点授权时会看到 `access_required` 和空的 `recipes`。
 3. 两个发现工具不查询供应商、不创建任务。`permitted` 仅表示有可提交的查询契约，`supplierAvailability: unverified` 表示来源授权、可达性与实际结果仍待执行核实。不要据此声称有库存、已出票、已订座或已叫车。
-4. 用户确实要求查询时，选用一个返回的方案，按 `inputSchema` 填写 `action.input`，将 `action.interface` 和 `read` 原样传给 `complete_with_action`，同一次请求使用稳定的 `requestId`。用返回的 `id` 调用 `get_task({taskId: id})`。需要补充信息时继续原任务，向用户报告来源、实际结果及限制。
+4. 在成员连接中，用户确实要求查询时，选用一个返回的方案，按 `inputSchema` 填写 `action.input`，将 `action.interface` 和 `read` 原样传给 `complete_with_action`，同一次请求使用稳定的 `requestId`。用返回的 `id` 调用 `get_task({taskId: id})`。需要补充信息时继续原任务，向用户报告来源、实际结果及限制。
+
+已获准使用目录的旧版运营客户端也可在同一 `/mcp` 入口发现这些服务。服务端校验客户端与账号绑定、账号状态、任务权限及已发布的资源授权。请读取每项返回的 `tool` 和 `next`。机票和酒店通过 `submit_task` 提交自然语言需求并用原任务号读取结果，餐厅通过 `search_restaurants` 直接查询，打车通过 `complete_with_action` 直接估价。直接调用未返回任务号时，应读取本次响应。发现工具不会增加客户端的业务权限。新客户仍使用成员连接。
 
 ### 3. A2A 接入与发现
 
@@ -463,7 +465,7 @@ WHERE subject='group:eigos-accounts' ORDER BY permission, resource;
 
 ### Beta 默认只读服务
 
-客户验证登录并通过审核，启用 Agent 接入后，账号可使用平台启用的默认查询。通过邀请码开通的账号同样适用。飞猪默认模式是 FlyAI trial，支持航班和酒店查询。高德应用凭据仅用于天气、地点和餐厅搜索涉及的只读地图接口。已配置给该账号的专属连接优先，专属连接失效时要求恢复该连接。停用账号或撤销 Agent 接入会关闭默认查询。
+客户验证登录并通过审核，启用 Agent 接入后，账号可使用平台启用的默认查询。通过邀请码开通的账号同样适用。飞猪默认模式是 FlyAI trial，支持航班和酒店查询。高德应用凭据仅用于天气、地点和餐厅搜索涉及的只读地图接口。有效的专属连接优先。专属连接仍启用但已到期时，只有满足独立授权条件的查询才能改用有效的默认来源。高德共享查询还要求成员身份。明确停用、配置解析失败或存在重复绑定时不切换。订购、取消和支付不使用共享查询授权。连接到期的检查和提前七天提醒见[连接到期提醒](connection-expiry.md)。停用账号或撤销 Agent 接入会关闭默认查询。
 
 Gateway 和 Worker 由运营统一配置：
 
