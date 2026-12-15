@@ -112,6 +112,7 @@ const PEER_SYSTEM_GRANTS: ReadonlyArray<{ subject: string; resource: string; per
   { subject: PEER_SOLVER_ACTOR, resource: `Eigos/function/${peerCoordinationFunctionNames.computeProposals}`, permission: 'execute_function' },
   { subject: PEER_SOLVER_ACTOR, resource: `Eigos/function/${peerCoordinationFunctionNames.confirmProposal}`, permission: 'execute_function' },
   { subject: PEER_SOLVER_ACTOR, resource: `Eigos/function/${peerCoordinationFunctionNames.expireSession}`, permission: 'execute_function' },
+  { subject: PEER_SOLVER_ACTOR, resource: `Eigos/function/${peerCoordinationFunctionNames.rankDinnerProposals}`, permission: 'execute_function' },
 
   // Scoped guest BFF principal for `/c/:token`: strictly CoordinationSession + CoordinationParticipant only.
   { subject: PEER_GUEST_ACTOR, resource: 'Eigos', permission: 'view_definition' },

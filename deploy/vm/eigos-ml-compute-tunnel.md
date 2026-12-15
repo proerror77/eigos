@@ -1,6 +1,6 @@
 # Tokyo Production Runbook: `eigos-ml-compute` over Cloudflare Tunnel & `agentgateway`
 
-This runbook deploys the standalone EIGOS `MultiLegTrip` ML compute service (`eigos-multileg-replan-ranker`) on the Tokyo ECS origin and exposes it exclusively over HTTPS at `https://compute.eigos.mandonothing.com` through Cloudflare WAF / IP allowlist, Cloudflare Tunnel, and local `agentgateway`.
+This runbook deploys the standalone stateless multi-model EIGOS ML compute service (`eigos-multileg-replan-ranker` and `eigos-peer-dinner-ranker`) on the Tokyo ECS origin and exposes it exclusively over HTTPS at `https://compute.eigos.mandonothing.com` through Cloudflare WAF / IP allowlist, Cloudflare Tunnel, and local `agentgateway` (zero additional ports or tunnels).
 
 ## Traffic & Security Boundary
 
@@ -23,6 +23,7 @@ eigos-ml-compute.service (127.0.0.1:3271, loopback-only, read-only /var/lib/eigo
 
 - **Loopback only**: `eigos-ml-compute.service` binds strictly to `127.0.0.1:3271` with systemd `IPAddressDeny=any` + `IPAddressAllow=localhost`.
 - **Immutable artifacts**: `/var/lib/eigos/ml-artifacts/` is mounted read-only inside the service unit (`ProtectSystem=strict`, `ReadOnlyPaths=/var/lib/eigos/ml-artifacts`). The `/reload` handler enforces `fs.realpathSync` containment inside `EIGOS_ML_ARTIFACT_DIR` and fail-closed SHA-256 verification before atomically swapping the active model reference.
+- **Multi-model single-process routing (`127.0.0.1:3271`)**: Both `eigos-multileg-replan-ranker` (`/v1/models/multileg-replan-ranker/{predict,reload,healthz}`) and `eigos-peer-dinner-ranker` (`/v1/models/peer-dinner-ranker/{predict,reload,healthz}`) share the single `eigos-ml-compute.service` process, single-header `Authorization: Bearer <secretRef: eigos_ml_compute_token>`, and `https://compute.eigos.mandonothing.com` Cloudflare Tunnel with independent immutable artifact slots and zero cross-model reload interference. `GET /healthz` preserves backward-compatible top-level fields and exposes a per-model `models` digest map (and accepts `?model=peer-dinner-ranker` or `?model=multileg-replan-ranker`).
 - **Constant-time auth**: Every `/predict` and `/reload` call requires `Authorization: Bearer <EIGOS_ML_COMPUTE_TOKEN>` verified via `crypto.timingSafeEqual`.
 
 ---
@@ -69,6 +70,9 @@ EIGOS_ML_COMPUTE_PORT=3271
 EIGOS_ML_ARTIFACT_DIR=/var/lib/eigos/ml-artifacts
 EIGOS_ML_ARTIFACT_PATH=/var/lib/eigos/ml-artifacts/replan-ranker-v1.0.0.json
 EIGOS_ML_ARTIFACT_DIGEST=<V1_0_0_SHA256>
+# Optional startup preload for Peer A2A dinner ranker (also hot-loadable via POST /v1/models/peer-dinner-ranker/reload):
+# EIGOS_PEER_DINNER_ARTIFACT_PATH=/var/lib/eigos/ml-artifacts/peer-dinner-ranker-v1.0.0.json
+# EIGOS_PEER_DINNER_ARTIFACT_DIGEST=<PEER_V1_0_0_SHA256>
 EIGOS_ML_COMPUTE_TOKEN=${ML_COMPUTE_TOKEN}
 EOF
 sudo chown root:eigos /etc/eigos/ml-compute.env
@@ -188,3 +192,24 @@ When promoting a retrained artifact (`v1.1.0`) via MDN-Foundry v0.20.0 PR B lock
    ```
 4. Confirm `/reload` returns HTTP `200` with `activeArtifactDigest == <V1_1_0_SHA256>` and `/healthz` emits `x-mdn-active-model-digest: <V1_1_0_SHA256>`.
 5. On any integrity mismatch, path escape, or schema error, `/reload` returns `400`/`403`/`409` and leaves `v1.0.0` actively serving with zero downtime.
+
+---
+
+## 7. Multi-Model Coexistence: `eigos-peer-dinner-ranker` (Cross-User Peer A2A)
+
+`eigos-peer-dinner-ranker` reuses the exact same `https://compute.eigos.mandonothing.com` tunnel, `127.0.0.1:3271` listener, `/var/lib/eigos/ml-artifacts` directory, and `secretRef: "eigos_ml_compute_token"` (single-header Bearer auth):
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/models/peer-dinner-ranker/predict` | Scores strictly 10 anonymized aggregate dinner features (`zero PSP`); stamps `x-mdn-served-model-digest` |
+| `POST /v1/models/peer-dinner-ranker/reload` | Verifies SHA-256 + `realpathSync` containment and swaps only the `peer-dinner-ranker` slot (never touches `multileg-replan-ranker`) |
+| `GET /v1/models/peer-dinner-ranker/healthz` | Per-model health endpoint returning `x-mdn-active-model-digest` for Foundry `requireVerifiedReload: true` |
+
+Train, bootstrap, retrain from real `org:peer_dinner_ml` outcomes, or roll back via:
+
+```sh
+npx tsx scripts/ml/train-peer-dinner-ranker.ts --out /var/lib/eigos/ml-artifacts/peer-dinner-ranker-v1.0.0.json --version 1.0.0
+npx tsx scripts/ml/bootstrap-peer-dinner-ml-loop.ts bootstrap --gateway https://eigos.mandonothing.com --artifact-dir /var/lib/eigos/ml-artifacts
+npx tsx scripts/ml/bootstrap-peer-dinner-ml-loop.ts retrain --gateway https://eigos.mandonothing.com --artifact-dir /var/lib/eigos/ml-artifacts --version 1.1.0
+npx tsx scripts/ml/bootstrap-peer-dinner-ml-loop.ts rollback --gateway https://eigos.mandonothing.com
+```

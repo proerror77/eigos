@@ -324,12 +324,21 @@ function venueViolatesExclusion(venue: VenueCandidate, hardExclusions: readonly 
   return false;
 }
 
-interface RankedVenue {
+export interface RankedVenue {
   venue: VenueCandidate;
   summary: ProposalVenueSummary;
   matchedCuisines: string[];
   commuteSummary: ProposalCommuteSummary;
   score: number;
+}
+
+export interface GeneratedDinnerProposalCandidate {
+  candidateIndex: number;
+  slot: CandidateTimeSlot;
+  rankedVenue: RankedVenue;
+  proposal: DinnerProposal;
+  merged: MergedDietaryAndBudget;
+  activeParticipants: SolverParticipantInput[];
 }
 
 function buildCommuteSummary(
@@ -421,6 +430,7 @@ export function rankVenues(
       ...(venue.address ? { address: venue.address } : {}),
       cuisines: [...(venue.cuisines ?? [])],
       ...(venue.rating !== undefined ? { rating: venue.rating } : {}),
+      ...(venue.reviewCount !== undefined ? { reviewCount: venue.reviewCount } : {}),
       ...(venue.lat !== undefined ? { lat: venue.lat } : {}),
       ...(venue.lng !== undefined ? { lng: venue.lng } : {}),
       ...(venue.provider ? { provider: venue.provider } : {}),
@@ -478,11 +488,14 @@ export function computeProposalTermsDigest(input: {
 }
 
 /**
- * Pure deterministic Top-3 dinner proposal solver:
- * intersects free/busy windows, merges hard dietary exclusions and budget ceiling,
- * computes coarse midpoint, ranks filtered venues, and binds each proposal to a canonical SHA-256 termsDigest.
+ * Generates up to `maxCandidates` constraint-checked `(time slot × venue)` dinner proposal candidates
+ * with canonical SHA-256 `termsDigest` values and privacy-safe `DinnerProposal` views.
+ * Used by both deterministic offline Top-3 solving and governed ML Stage 2 ranking.
  */
-export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerProposal[] {
+export function generateDinnerProposalCandidates(
+  input: SolveDinnerProposalsInput,
+  maxCandidates = 9,
+): GeneratedDinnerProposalCandidate[] {
   const activeParticipants = input.participants.filter((p) => !p.declined);
   if (activeParticipants.length === 0) {
     throw new Conflict('Cannot compute dinner proposals because all participants declined');
@@ -544,12 +557,13 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
     );
   }
 
-  // Pair top venues & top time slots into up to 3 distinct proposals.
+  const limit = Math.max(1, Math.min(20, Math.floor(maxCandidates)));
   const pairs: Array<{ slot: CandidateTimeSlot; rankedVenue: RankedVenue }> = [];
   const usedPairs = new Set<string>();
 
-  // First pass: pair top-3 distinct venues with the best time slot.
-  for (let i = 0; i < Math.min(3, rankedVenues.length); i++) {
+  // First pass: pair top venues with the best time slot.
+  const firstSlotVenueLimit = Math.min(limit, rankedVenues.length, Math.max(3, Math.ceil(limit / 2)));
+  for (let i = 0; i < firstSlotVenueLimit; i++) {
     const slot = slots[0]!;
     const rankedVenue = rankedVenues[i]!;
     const pairKey = `${slot.startMs}:${rankedVenue.summary.id}`;
@@ -558,9 +572,9 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
       pairs.push({ slot, rankedVenue });
     }
   }
-  // Second pass: if fewer than 3 proposals and additional time slots exist, offer alternative time slots.
-  for (let s = 1; s < slots.length && pairs.length < 3; s++) {
-    for (let v = 0; v < rankedVenues.length && pairs.length < 3; v++) {
+  // Second pass: expand across alternative time slots × top venues up to `limit`.
+  for (let s = 1; s < slots.length && pairs.length < limit; s++) {
+    for (let v = 0; v < rankedVenues.length && pairs.length < limit; v++) {
       const slot = slots[s]!;
       const rankedVenue = rankedVenues[v]!;
       const pairKey = `${slot.startMs}:${rankedVenue.summary.id}`;
@@ -570,8 +584,18 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
       }
     }
   }
+  // Third pass: fill remaining slots on best time slot if more venues exist.
+  for (let v = firstSlotVenueLimit; v < rankedVenues.length && pairs.length < limit; v++) {
+    const slot = slots[0]!;
+    const rankedVenue = rankedVenues[v]!;
+    const pairKey = `${slot.startMs}:${rankedVenue.summary.id}`;
+    if (!usedPairs.has(pairKey)) {
+      usedPairs.add(pairKey);
+      pairs.push({ slot, rankedVenue });
+    }
+  }
 
-  return pairs.slice(0, 3).map(({ slot, rankedVenue }, proposalIndex) => {
+  return pairs.slice(0, limit).map(({ slot, rankedVenue }, candidateIndex) => {
     const start = new Date(slot.startMs).toISOString();
     const end = new Date(slot.endMs).toISOString();
     const estimatedPerPersonMinor = rankedVenue.venue.estimatedPerPersonMinor;
@@ -590,8 +614,8 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
       currency,
     });
 
-    return {
-      proposalIndex,
+    const proposal: DinnerProposal = {
+      proposalIndex: candidateIndex,
       termsDigest,
       start,
       end,
@@ -606,7 +630,28 @@ export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerPr
       missingParticipants: slot.missingLabels,
       commuteSummary: rankedVenue.commuteSummary,
     };
+
+    return {
+      candidateIndex,
+      slot,
+      rankedVenue,
+      proposal,
+      merged,
+      activeParticipants,
+    };
   });
+}
+
+/**
+ * Pure deterministic Top-3 dinner proposal solver:
+ * intersects free/busy windows, merges hard dietary exclusions and budget ceiling,
+ * computes coarse midpoint, ranks filtered venues, and binds each proposal to a canonical SHA-256 termsDigest.
+ */
+export function solveDinnerProposals(input: SolveDinnerProposalsInput): DinnerProposal[] {
+  return generateDinnerProposalCandidates(input, 3).map((entry, proposalIndex) => ({
+    ...entry.proposal,
+    proposalIndex,
+  }));
 }
 
 /** Builds the shared Route 1 restaurant handoff (zero participant private origin areas). */

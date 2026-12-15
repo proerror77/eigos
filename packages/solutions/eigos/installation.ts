@@ -14,6 +14,7 @@ import { multiLegTripAccountResources } from '../../ontology/multi-leg-trip.js';
 import {
   coordinationParticipantType,
   coordinationSessionType,
+  operatorOnlyPeerCoordinationFunctions,
   peerConnectionType,
   peerCoordinationAccountResources,
   peerProfileType,
@@ -78,6 +79,16 @@ export async function syncPeerCoordinationAccountGrants(db: Database, activated:
      ON CONFLICT DO NOTHING`,
     ['group:' + accountActionsGroup, JSON.stringify(grants)],
   );
+  const excludedFunctionResources = [...operatorOnlyPeerCoordinationFunctions].map(
+    (name) => `Eigos/function/${name}`,
+  );
+  if (excludedFunctionResources.length > 0) {
+    await db.query(
+      `DELETE FROM ${db.schema}.resource_grants
+       WHERE subject = $1 AND resource = ANY($2::text[])`,
+      ['group:' + accountActionsGroup, excludedFunctionResources],
+    );
+  }
 }
 
 async function syncEigosAccountGrantsAfterActivation(db: Database, activated: Ontology): Promise<void> {

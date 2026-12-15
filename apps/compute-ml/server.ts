@@ -17,27 +17,54 @@ import {
   verifyArtifactIntegrity,
   type ReplanRankerArtifact,
 } from '../../packages/capabilities/scheduling/multi-leg-replan-model.js';
+import {
+  peerDinnerScoreRequestSchema,
+  peerDinnerScoreResponseSchema,
+  scorePeerDinnerCandidates,
+  verifyPeerDinnerArtifactIntegrity,
+  type PeerDinnerRankerArtifact,
+} from '../../packages/capabilities/peer-a2a/dinner-ranker-model.js';
 
 export const DEFAULT_COMPUTE_ML_HOST = '127.0.0.1';
 export const DEFAULT_COMPUTE_ML_PORT = 3271;
 export const DEFAULT_MAX_BODY_BYTES = 512 * 1024;
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+
 export const PREDICT_ROUTE = '/v1/models/multileg-replan-ranker/predict';
 export const RELOAD_ROUTE = '/v1/models/multileg-replan-ranker/reload';
+export const MULTILEG_HEALTH_ROUTE = '/v1/models/multileg-replan-ranker/healthz';
+
+export const PEER_DINNER_PREDICT_ROUTE = '/v1/models/peer-dinner-ranker/predict';
+export const PEER_DINNER_RELOAD_ROUTE = '/v1/models/peer-dinner-ranker/reload';
+export const PEER_DINNER_HEALTH_ROUTE = '/v1/models/peer-dinner-ranker/healthz';
+
 export const HEALTH_ROUTE = '/healthz';
+
+export const MODEL_KEY_MULTILEG = 'multileg-replan-ranker';
+export const MODEL_KEY_PEER_DINNER = 'peer-dinner-ranker';
 
 export interface ComputeMlServerConfig {
   host?: string;
   port?: number;
   artifactDir: string;
-  artifactPath: string;
+  artifactPath?: string;
   expectedArtifactDigest?: string;
+  peerDinnerArtifactPath?: string;
+  expectedPeerDinnerArtifactDigest?: string;
   authToken?: string;
   allowUnauthenticatedDev?: boolean;
   maxBodyBytes?: number;
+  keepAliveTimeoutMs?: number;
 }
 
 export interface ActiveModelState {
   artifact: ReplanRankerArtifact;
+  artifactPath: string;
+  loadedAt: string;
+}
+
+export interface ActivePeerDinnerModelState {
+  artifact: PeerDinnerRankerArtifact;
   artifactPath: string;
   loadedAt: string;
 }
@@ -48,6 +75,7 @@ export interface ComputeMlServerHandle {
   port: number;
   baseUrl: string;
   getActiveModel: () => ActiveModelState;
+  getActivePeerDinnerModel: () => ActivePeerDinnerModelState | null;
   close: () => Promise<void>;
 }
 
@@ -190,12 +218,11 @@ export function resolveArtifactPathWithinDir(
   return realTarget;
 }
 
-export function loadVerifiedArtifactFromDisk(
+function readJsonArtifactFile(
   artifactDirRealPath: string,
   rawPathOrUri: string,
-  expectedDigest?: string,
   artifactDirLexicalPath?: string,
-): { artifact: ReplanRankerArtifact; resolvedPath: string } {
+): { parsedJson: unknown; resolvedPath: string } {
   const resolvedPath = resolveArtifactPathWithinDir(artifactDirRealPath, rawPathOrUri, artifactDirLexicalPath);
   let rawText: string;
   try {
@@ -208,9 +235,8 @@ export function loadVerifiedArtifactFromDisk(
     );
   }
 
-  let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(rawText);
+    return { parsedJson: JSON.parse(rawText), resolvedPath };
   } catch (err) {
     throw new HttpRouteError(
       400,
@@ -218,9 +244,46 @@ export function loadVerifiedArtifactFromDisk(
       `Artifact JSON parse error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
 
+export function loadVerifiedArtifactFromDisk(
+  artifactDirRealPath: string,
+  rawPathOrUri: string,
+  expectedDigest?: string,
+  artifactDirLexicalPath?: string,
+): { artifact: ReplanRankerArtifact; resolvedPath: string } {
+  const { parsedJson, resolvedPath } = readJsonArtifactFile(
+    artifactDirRealPath,
+    rawPathOrUri,
+    artifactDirLexicalPath,
+  );
   try {
     const artifact = verifyArtifactIntegrity(parsedJson, expectedDigest);
+    return { artifact, resolvedPath };
+  } catch (err) {
+    if (err instanceof ArtifactIntegrityError) {
+      throw new HttpRouteError(409, err.code, err.message);
+    }
+    if (err instanceof InvalidInput) {
+      throw new HttpRouteError(400, 'artifact_schema_invalid', err.message);
+    }
+    throw err;
+  }
+}
+
+export function loadVerifiedPeerDinnerArtifactFromDisk(
+  artifactDirRealPath: string,
+  rawPathOrUri: string,
+  expectedDigest?: string,
+  artifactDirLexicalPath?: string,
+): { artifact: PeerDinnerRankerArtifact; resolvedPath: string } {
+  const { parsedJson, resolvedPath } = readJsonArtifactFile(
+    artifactDirRealPath,
+    rawPathOrUri,
+    artifactDirLexicalPath,
+  );
+  try {
+    const artifact = verifyPeerDinnerArtifactIntegrity(parsedJson, expectedDigest);
     return { artifact, resolvedPath };
   } catch (err) {
     if (err instanceof ArtifactIntegrityError) {
@@ -342,10 +405,114 @@ function unwrapPredictPayload(
   return { payload: rawBody, invocationId: headerInvocationId, bodyModelArtifactDigest: null };
 }
 
+function extractReloadExpectedDigest(
+  req: IncomingMessage,
+  body: z.infer<typeof reloadRequestSchema>,
+): string | undefined {
+  const bodyArtifactDigest = body.artifactDigest ?? undefined;
+  const bodyExpectedDigest = body.expectedDigest ?? undefined;
+  const headerDigestRaw = req.headers['x-mdn-model-artifact-digest'];
+  const headerDigest =
+    typeof headerDigestRaw === 'string' && headerDigestRaw.trim().length > 0
+      ? headerDigestRaw.trim()
+      : undefined;
+
+  if (
+    bodyArtifactDigest &&
+    bodyExpectedDigest &&
+    !timingSafeHexEquals(bodyArtifactDigest, bodyExpectedDigest)
+  ) {
+    throw new HttpRouteError(
+      400,
+      'conflicting_expected_digests',
+      'artifactDigest and expectedDigest both supplied with different values',
+    );
+  }
+  const expectedDigest = bodyExpectedDigest ?? bodyArtifactDigest ?? headerDigest;
+  if (headerDigest && expectedDigest && !timingSafeHexEquals(headerDigest, expectedDigest)) {
+    throw new HttpRouteError(
+      409,
+      'conflicting_expected_digests',
+      'Header x-mdn-model-artifact-digest does not match reload payload artifactDigest',
+    );
+  }
+  return expectedDigest;
+}
+
+function assertPredictHeaderDigestMatches(req: IncomingMessage, activeDigest: string): void {
+  const expectedHeader = req.headers['x-mdn-model-artifact-digest'];
+  if (typeof expectedHeader === 'string' && expectedHeader.trim().length > 0) {
+    if (!timingSafeHexEquals(expectedHeader, activeDigest)) {
+      throw new HttpRouteError(
+        409,
+        'model_artifact_digest_mismatch',
+        `Header x-mdn-model-artifact-digest '${expectedHeader.trim()}' does not match active artifact '${activeDigest}'`,
+        {
+          details: {
+            expectedDigest: expectedHeader.trim(),
+            activeArtifactDigest: activeDigest,
+          },
+          extraHeaders: {
+            'x-mdn-active-model-digest': activeDigest,
+          },
+        },
+      );
+    }
+  }
+}
+
+function assertPredictBodyDigestMatches(bodyModelArtifactDigest: string | null, activeDigest: string): void {
+  if (bodyModelArtifactDigest !== null && !timingSafeHexEquals(bodyModelArtifactDigest, activeDigest)) {
+    throw new HttpRouteError(
+      409,
+      'model_artifact_digest_mismatch',
+      `Body modelArtifactDigest '${bodyModelArtifactDigest}' does not match active artifact '${activeDigest}'`,
+      {
+        details: {
+          expectedDigest: bodyModelArtifactDigest,
+          activeArtifactDigest: activeDigest,
+        },
+        extraHeaders: {
+          'x-mdn-active-model-digest': activeDigest,
+        },
+      },
+    );
+  }
+}
+
+function formatModelHealthSummary(
+  slot: {
+    active: {
+      artifact: {
+        artifactDigest: string;
+        modelName: string;
+        modelVersion: string;
+        featureSpecDigest: string;
+      };
+      loadedAt: string;
+    } | null;
+    requestCount: number;
+    reloadCount: number;
+  },
+) {
+  if (!slot.active) return null;
+  const a = slot.active.artifact;
+  return {
+    activeArtifactDigest: a.artifactDigest,
+    active_artifact_digest: a.artifactDigest,
+    modelName: a.modelName,
+    modelVersion: a.modelVersion,
+    featureSpecDigest: a.featureSpecDigest,
+    loadedAt: slot.active.loadedAt,
+    requestCount: slot.requestCount,
+    reloadCount: slot.reloadCount,
+  };
+}
+
 /**
- * Creates and starts the standalone EIGOS MultiLegTrip ML Compute HTTP service.
- * Ready for Foundry ComputeRegistry inference + MDN-Foundry v0.20.0 PR B lock-free
- * two-phase reloadUrl -> healthUrl -> atomic bind_endpoint_model cutover.
+ * Creates and starts the standalone stateless EIGOS ML Compute HTTP service supporting
+ * multi-model routing (`multileg-replan-ranker` + `peer-dinner-ranker`) on a single port (`3271`).
+ * Fully compatible with MDN-Foundry v0.20.0 PR B lock-free two-phase `reloadUrl` -> `healthUrl` -> atomic cutover.
  */
 export async function startComputeMlServer(
   config: ComputeMlServerConfig,
@@ -353,10 +520,15 @@ export async function startComputeMlServer(
   const host = config.host ?? DEFAULT_COMPUTE_ML_HOST;
   const port = config.port ?? DEFAULT_COMPUTE_ML_PORT;
   const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const keepAliveTimeoutMs = config.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
   const authToken = config.authToken?.trim() ?? '';
 
   if (!authToken && !config.allowUnauthenticatedDev) {
     throw new InvalidInput('EIGOS_ML_COMPUTE_TOKEN is required unless allowUnauthenticatedDev is explicitly enabled');
+  }
+
+  if (!config.artifactPath && !config.peerDinnerArtifactPath) {
+    throw new InvalidInput('At least one of artifactPath or peerDinnerArtifactPath is required');
   }
 
   if (!config.artifactDir || !existsSync(config.artifactDir)) {
@@ -368,26 +540,60 @@ export async function startComputeMlServer(
     throw new InvalidInput(`Allowlisted artifact path is not a directory: ${artifactDirRealPath}`);
   }
 
-  // Fail closed at startup if initial artifact is outside allowlist, malformed, or digest mismatches
-  const initial = loadVerifiedArtifactFromDisk(
-    artifactDirRealPath,
-    config.artifactPath,
-    config.expectedArtifactDigest,
-    artifactDirLexicalPath,
-  );
+  // Fail closed at startup if any configured initial artifact is outside allowlist, malformed, or digest mismatches
+  const initialMultileg = config.artifactPath
+    ? loadVerifiedArtifactFromDisk(
+        artifactDirRealPath,
+        config.artifactPath,
+        config.expectedArtifactDigest,
+        artifactDirLexicalPath,
+      )
+    : null;
 
+  const initialPeerDinner = config.peerDinnerArtifactPath
+    ? loadVerifiedPeerDinnerArtifactFromDisk(
+        artifactDirRealPath,
+        config.peerDinnerArtifactPath,
+        config.expectedPeerDinnerArtifactDigest,
+        artifactDirLexicalPath,
+      )
+    : null;
+
+  const nowIso = new Date().toISOString();
   const state: {
-    active: ActiveModelState;
-    requestCount: number;
-    reloadCount: number;
+    multileg: {
+      active: ActiveModelState | null;
+      requestCount: number;
+      reloadCount: number;
+    };
+    peerDinner: {
+      active: ActivePeerDinnerModelState | null;
+      requestCount: number;
+      reloadCount: number;
+    };
   } = {
-    active: {
-      artifact: initial.artifact,
-      artifactPath: initial.resolvedPath,
-      loadedAt: new Date().toISOString(),
+    multileg: {
+      active: initialMultileg
+        ? {
+            artifact: initialMultileg.artifact,
+            artifactPath: initialMultileg.resolvedPath,
+            loadedAt: nowIso,
+          }
+        : null,
+      requestCount: 0,
+      reloadCount: 0,
     },
-    requestCount: 0,
-    reloadCount: 0,
+    peerDinner: {
+      active: initialPeerDinner
+        ? {
+            artifact: initialPeerDinner.artifact,
+            artifactPath: initialPeerDinner.resolvedPath,
+            loadedAt: nowIso,
+          }
+        : null,
+      requestCount: 0,
+      reloadCount: 0,
+    },
   };
 
   const requireAuth = (req: IncomingMessage): void => {
@@ -397,6 +603,104 @@ export async function startComputeMlServer(
     }
   };
 
+  const buildModelsMap = () => ({
+    [MODEL_KEY_MULTILEG]: formatModelHealthSummary(state.multileg),
+    [MODEL_KEY_PEER_DINNER]: formatModelHealthSummary(state.peerDinner),
+  });
+
+  const writeHealthResponse = (
+    res: ServerResponse,
+    selectedSlot: {
+      active: {
+        artifact: {
+          artifactDigest: string;
+          modelName: string;
+          modelVersion: string;
+          featureSpecDigest: string;
+        };
+        loadedAt: string;
+      } | null;
+      requestCount: number;
+      reloadCount: number;
+    },
+    modelLabel: string,
+  ): void => {
+    const active = selectedSlot.active;
+    if (!active) {
+      throw new HttpRouteError(503, 'model_not_loaded', `Model '${modelLabel}' is not currently loaded`, {
+        details: { models: buildModelsMap() },
+      });
+    }
+    const digestHex = active.artifact.artifactDigest;
+    writeJson(
+      res,
+      200,
+      {
+        ok: true,
+        healthy: true,
+        status: 'ok',
+        activeArtifactDigest: digestHex,
+        active_artifact_digest: digestHex,
+        active_model_digest: digestHex,
+        active_candidate_digest: digestHex,
+        modelArtifactDigest: digestHex,
+        artifactDigest: digestHex,
+        modelName: active.artifact.modelName,
+        modelVersion: active.artifact.modelVersion,
+        featureSpecDigest: active.artifact.featureSpecDigest,
+        loadedAt: active.loadedAt,
+        requestCount: selectedSlot.requestCount,
+        reloadCount: selectedSlot.reloadCount,
+        models: buildModelsMap(),
+      },
+      {
+        'x-mdn-active-model-digest': digestHex,
+        'x-eigos-model-name': active.artifact.modelName,
+        'x-eigos-model-version': active.artifact.modelVersion,
+      },
+    );
+  };
+
+  const buildReloadResponseBody = (
+    body: z.infer<typeof reloadRequestSchema>,
+    artifact: {
+      artifactDigest: string;
+      modelName: string;
+      modelVersion: string;
+      featureSpecDigest: string;
+    },
+    loadedAt: string,
+  ) => ({
+    ok: true,
+    healthy: true,
+    status: 'reloaded',
+    activeArtifactDigest: artifact.artifactDigest,
+    active_artifact_digest: artifact.artifactDigest,
+    active_model_digest: artifact.artifactDigest,
+    loaded_model_digest: artifact.artifactDigest,
+    artifactDigest: artifact.artifactDigest,
+    modelArtifactDigest: artifact.artifactDigest,
+    modelName: artifact.modelName,
+    modelVersion: artifact.modelVersion,
+    featureSpecDigest: artifact.featureSpecDigest,
+    loadedAt,
+    transition: body.transition ?? null,
+    idempotencyKey: body.idempotencyKey ?? null,
+    models: buildModelsMap(),
+    ...(body.endpointRid ? { endpointRid: body.endpointRid } : {}),
+    ...(body.endpointId ? { endpointId: body.endpointId } : {}),
+    ...(body.endpointName ? { endpointName: body.endpointName } : {}),
+    ...(body.endpointVersion ? { endpointVersion: body.endpointVersion } : {}),
+    ...(body.modelArtifactRid ? { modelArtifactRid: body.modelArtifactRid } : {}),
+    ...(body.bundleDigest ? { bundleDigest: body.bundleDigest } : {}),
+    ...(body.apolloDeliveryId ? { apolloDeliveryId: body.apolloDeliveryId } : {}),
+    ...(body.expectedBindingId !== undefined ? { expectedBindingId: body.expectedBindingId } : {}),
+    ...(body.expectedBindingSequence !== undefined
+      ? { expectedBindingSequence: body.expectedBindingSequence }
+      : {}),
+    ...(body.transitionLeaseId !== undefined ? { transitionLeaseId: body.transitionLeaseId } : {}),
+  });
+
   const server = createServer((req, res) => {
     void (async () => {
       const startedNs = process.hrtime.bigint();
@@ -405,39 +709,44 @@ export async function startComputeMlServer(
         const pathname = url.pathname;
         const method = (req.method ?? 'GET').toUpperCase();
 
-        // 1. GET /healthz (healthUrl) — unauthenticated read-only metadata, zero secrets
+        // 1. Health endpoints (unauthenticated read-only metadata, zero secrets)
         if (pathname === HEALTH_ROUTE) {
           if (method !== 'GET') {
             throw new HttpRouteError(405, 'method_not_allowed', 'Use GET for /healthz');
           }
-          const active = state.active;
-          const digestHex = active.artifact.artifactDigest;
-          writeJson(
-            res,
-            200,
-            {
-              ok: true,
-              healthy: true,
-              status: 'ok',
-              activeArtifactDigest: digestHex,
-              active_artifact_digest: digestHex,
-              active_model_digest: digestHex,
-              active_candidate_digest: digestHex,
-              modelArtifactDigest: digestHex,
-              artifactDigest: digestHex,
-              modelName: active.artifact.modelName,
-              modelVersion: active.artifact.modelVersion,
-              featureSpecDigest: active.artifact.featureSpecDigest,
-              loadedAt: active.loadedAt,
-              requestCount: state.requestCount,
-              reloadCount: state.reloadCount,
-            },
-            {
-              'x-mdn-active-model-digest': digestHex,
-              'x-eigos-model-name': active.artifact.modelName,
-              'x-eigos-model-version': active.artifact.modelVersion,
-            },
-          );
+          const requestedModel = url.searchParams.get('model')?.trim();
+          if (requestedModel === MODEL_KEY_PEER_DINNER) {
+            writeHealthResponse(res, state.peerDinner, MODEL_KEY_PEER_DINNER);
+            return;
+          }
+          if (requestedModel === MODEL_KEY_MULTILEG) {
+            writeHealthResponse(res, state.multileg, MODEL_KEY_MULTILEG);
+            return;
+          }
+          if (requestedModel) {
+            throw new HttpRouteError(404, 'unknown_model', `Unknown model query parameter '${requestedModel}'`);
+          }
+          if (state.multileg.active) {
+            writeHealthResponse(res, state.multileg, MODEL_KEY_MULTILEG);
+          } else {
+            writeHealthResponse(res, state.peerDinner, MODEL_KEY_PEER_DINNER);
+          }
+          return;
+        }
+
+        if (pathname === MULTILEG_HEALTH_ROUTE) {
+          if (method !== 'GET') {
+            throw new HttpRouteError(405, 'method_not_allowed', `Use GET for ${MULTILEG_HEALTH_ROUTE}`);
+          }
+          writeHealthResponse(res, state.multileg, MODEL_KEY_MULTILEG);
+          return;
+        }
+
+        if (pathname === PEER_DINNER_HEALTH_ROUTE) {
+          if (method !== 'GET') {
+            throw new HttpRouteError(405, 'method_not_allowed', `Use GET for ${PEER_DINNER_HEALTH_ROUTE}`);
+          }
+          writeHealthResponse(res, state.peerDinner, MODEL_KEY_PEER_DINNER);
           return;
         }
 
@@ -448,49 +757,20 @@ export async function startComputeMlServer(
           }
           requireAuth(req);
 
-          // Atomic snapshot of currently active model before serving request
-          const active = state.active;
-          const activeDigest = active.artifact.artifactDigest;
-
-          // Fail-closed digest check to make silent model drift impossible
-          const expectedHeader = req.headers['x-mdn-model-artifact-digest'];
-          if (typeof expectedHeader === 'string' && expectedHeader.trim().length > 0) {
-            if (!timingSafeHexEquals(expectedHeader, activeDigest)) {
-              throw new HttpRouteError(
-                409,
-                'model_artifact_digest_mismatch',
-                `Header x-mdn-model-artifact-digest '${expectedHeader.trim()}' does not match active artifact '${activeDigest}'`,
-                {
-                  details: {
-                    expectedDigest: expectedHeader.trim(),
-                    activeArtifactDigest: activeDigest,
-                  },
-                  extraHeaders: {
-                    'x-mdn-active-model-digest': activeDigest,
-                  },
-                },
-              );
-            }
+          const active = state.multileg.active;
+          if (!active) {
+            throw new HttpRouteError(
+              503,
+              'model_not_loaded',
+              `Model '${MODEL_KEY_MULTILEG}' is not loaded; call ${RELOAD_ROUTE} first`,
+            );
           }
+          const activeDigest = active.artifact.artifactDigest;
+          assertPredictHeaderDigestMatches(req, activeDigest);
 
           const rawBody = await readJsonBody(req, maxBodyBytes);
           const { payload, invocationId, bodyModelArtifactDigest } = unwrapPredictPayload(rawBody, req);
-          if (bodyModelArtifactDigest !== null && !timingSafeHexEquals(bodyModelArtifactDigest, activeDigest)) {
-            throw new HttpRouteError(
-              409,
-              'model_artifact_digest_mismatch',
-              `Body modelArtifactDigest '${bodyModelArtifactDigest}' does not match active artifact '${activeDigest}'`,
-              {
-                details: {
-                  expectedDigest: bodyModelArtifactDigest,
-                  activeArtifactDigest: activeDigest,
-                },
-                extraHeaders: {
-                  'x-mdn-active-model-digest': activeDigest,
-                },
-              },
-            );
-          }
+          assertPredictBodyDigestMatches(bodyModelArtifactDigest, activeDigest);
 
           const parsedReq = replanScoreRequestSchema.safeParse(payload);
           if (!parsedReq.success) {
@@ -518,7 +798,7 @@ export async function startComputeMlServer(
           const rankedCandidates = scoreReplanCandidates(active.artifact, candidates);
           const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
           const latencyMs = Math.round(elapsedMs * 1000) / 1000;
-          state.requestCount += 1;
+          state.multileg.requestCount += 1;
 
           const responsePayload = replanScoreResponseSchema.parse({
             modelName: active.artifact.modelName,
@@ -540,7 +820,7 @@ export async function startComputeMlServer(
           return;
         }
 
-        // 3. POST /v1/models/multileg-replan-ranker/reload (MDN-Foundry v0.20.0 PR B reloadUrl)
+        // 3. POST /v1/models/multileg-replan-ranker/reload
         if (pathname === RELOAD_ROUTE) {
           if (method !== 'POST') {
             throw new HttpRouteError(405, 'method_not_allowed', `Use POST for ${RELOAD_ROUTE}`);
@@ -565,39 +845,9 @@ export async function startComputeMlServer(
             );
           }
 
-          const bodyArtifactDigest = body.artifactDigest ?? undefined;
-          const bodyExpectedDigest = body.expectedDigest ?? undefined;
-          const headerDigestRaw = req.headers['x-mdn-model-artifact-digest'];
-          const headerDigest =
-            typeof headerDigestRaw === 'string' && headerDigestRaw.trim().length > 0
-              ? headerDigestRaw.trim()
-              : undefined;
+          const expectedDigest = extractReloadExpectedDigest(req, body);
 
-          if (
-            bodyArtifactDigest &&
-            bodyExpectedDigest &&
-            !timingSafeHexEquals(bodyArtifactDigest, bodyExpectedDigest)
-          ) {
-            throw new HttpRouteError(
-              400,
-              'conflicting_expected_digests',
-              'artifactDigest and expectedDigest both supplied with different values',
-            );
-          }
-          const expectedDigest = bodyExpectedDigest ?? bodyArtifactDigest ?? headerDigest;
-          if (
-            headerDigest &&
-            expectedDigest &&
-            !timingSafeHexEquals(headerDigest, expectedDigest)
-          ) {
-            throw new HttpRouteError(
-              409,
-              'conflicting_expected_digests',
-              'Header x-mdn-model-artifact-digest does not match reload payload artifactDigest',
-            );
-          }
-
-          // Validate completely BEFORE mutating state.active (fail closed, preserve prior active artifact!)
+          // Validate completely BEFORE mutating state.multileg.active (fail closed, preserve prior active artifact!)
           const loaded = loadVerifiedArtifactFromDisk(
             artifactDirRealPath,
             pathOrUri,
@@ -621,52 +871,152 @@ export async function startComputeMlServer(
           }
 
           const loadedAt = new Date().toISOString();
-          state.active = {
+          state.multileg.active = {
             artifact: loaded.artifact,
             artifactPath: loaded.resolvedPath,
             loadedAt,
           };
-          state.reloadCount += 1;
+          state.multileg.reloadCount += 1;
 
-          const newDigest = loaded.artifact.artifactDigest;
-          writeJson(
-            res,
-            200,
-            {
-              ok: true,
-              healthy: true,
-              status: 'reloaded',
-              activeArtifactDigest: newDigest,
-              active_artifact_digest: newDigest,
-              active_model_digest: newDigest,
-              loaded_model_digest: newDigest,
-              artifactDigest: newDigest,
-              modelArtifactDigest: newDigest,
-              modelName: loaded.artifact.modelName,
-              modelVersion: loaded.artifact.modelVersion,
-              featureSpecDigest: loaded.artifact.featureSpecDigest,
-              loadedAt,
-              transition: body.transition ?? null,
-              idempotencyKey: body.idempotencyKey ?? null,
-              ...(body.endpointRid ? { endpointRid: body.endpointRid } : {}),
-              ...(body.endpointId ? { endpointId: body.endpointId } : {}),
-              ...(body.endpointName ? { endpointName: body.endpointName } : {}),
-              ...(body.endpointVersion ? { endpointVersion: body.endpointVersion } : {}),
-              ...(body.modelArtifactRid ? { modelArtifactRid: body.modelArtifactRid } : {}),
-              ...(body.bundleDigest ? { bundleDigest: body.bundleDigest } : {}),
-              ...(body.apolloDeliveryId ? { apolloDeliveryId: body.apolloDeliveryId } : {}),
-              ...(body.expectedBindingId !== undefined ? { expectedBindingId: body.expectedBindingId } : {}),
-              ...(body.expectedBindingSequence !== undefined
-                ? { expectedBindingSequence: body.expectedBindingSequence }
-                : {}),
-              ...(body.transitionLeaseId !== undefined ? { transitionLeaseId: body.transitionLeaseId } : {}),
-            },
-            {
-              'x-mdn-active-model-digest': newDigest,
-              'x-eigos-model-name': loaded.artifact.modelName,
-              'x-eigos-model-version': loaded.artifact.modelVersion,
-            },
+          writeJson(res, 200, buildReloadResponseBody(body, loaded.artifact, loadedAt), {
+            'x-mdn-active-model-digest': loaded.artifact.artifactDigest,
+            'x-eigos-model-name': loaded.artifact.modelName,
+            'x-eigos-model-version': loaded.artifact.modelVersion,
+          });
+          return;
+        }
+
+        // 4. POST /v1/models/peer-dinner-ranker/predict
+        if (pathname === PEER_DINNER_PREDICT_ROUTE) {
+          if (method !== 'POST') {
+            throw new HttpRouteError(405, 'method_not_allowed', `Use POST for ${PEER_DINNER_PREDICT_ROUTE}`);
+          }
+          requireAuth(req);
+
+          const active = state.peerDinner.active;
+          if (!active) {
+            throw new HttpRouteError(
+              503,
+              'model_not_loaded',
+              `Model '${MODEL_KEY_PEER_DINNER}' is not loaded; call ${PEER_DINNER_RELOAD_ROUTE} first`,
+            );
+          }
+          const activeDigest = active.artifact.artifactDigest;
+          assertPredictHeaderDigestMatches(req, activeDigest);
+
+          const rawBody = await readJsonBody(req, maxBodyBytes);
+          const { payload, invocationId, bodyModelArtifactDigest } = unwrapPredictPayload(rawBody, req);
+          assertPredictBodyDigestMatches(bodyModelArtifactDigest, activeDigest);
+
+          const parsedReq = peerDinnerScoreRequestSchema.safeParse(payload);
+          if (!parsedReq.success) {
+            throw new HttpRouteError(400, 'invalid_predict_request', 'Invalid peer dinner prediction request payload', {
+              details: parsedReq.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+            });
+          }
+
+          const scoreReq = parsedReq.data;
+          if (
+            scoreReq.featureSpecDigest !== undefined &&
+            !timingSafeHexEquals(scoreReq.featureSpecDigest, active.artifact.featureSpecDigest)
+          ) {
+            throw new HttpRouteError(
+              409,
+              'feature_spec_digest_mismatch',
+              `Request featureSpecDigest '${scoreReq.featureSpecDigest}' does not match active model '${active.artifact.featureSpecDigest}'`,
+            );
+          }
+
+          const rankedCandidates = scorePeerDinnerCandidates(active.artifact, scoreReq.candidates);
+          const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1_000_000;
+          const latencyMs = Math.round(elapsedMs * 1000) / 1000;
+          state.peerDinner.requestCount += 1;
+
+          const top = rankedCandidates[0]!;
+          const responsePayload = peerDinnerScoreResponseSchema.parse({
+            modelName: active.artifact.modelName,
+            modelVersion: active.artifact.modelVersion,
+            modelArtifactDigest: activeDigest,
+            featureSpecDigest: active.artifact.featureSpecDigest,
+            invocationId: scoreReq.invocationId ?? invocationId,
+            rankedCandidates,
+            topCandidateIndex: top.candidateIndex,
+            topTermsDigest: top.termsDigest,
+            latencyMs,
+          });
+
+          writeJson(res, 200, responsePayload, {
+            'x-mdn-served-model-digest': activeDigest,
+            'x-eigos-model-name': active.artifact.modelName,
+            'x-eigos-model-version': active.artifact.modelVersion,
+            'x-eigos-model-artifact-digest': activeDigest,
+          });
+          return;
+        }
+
+        // 5. POST /v1/models/peer-dinner-ranker/reload
+        if (pathname === PEER_DINNER_RELOAD_ROUTE) {
+          if (method !== 'POST') {
+            throw new HttpRouteError(405, 'method_not_allowed', `Use POST for ${PEER_DINNER_RELOAD_ROUTE}`);
+          }
+          requireAuth(req);
+
+          const rawBody = await readJsonBody(req, maxBodyBytes);
+          const parsedReload = reloadRequestSchema.safeParse(rawBody);
+          if (!parsedReload.success) {
+            throw new HttpRouteError(400, 'invalid_reload_request', 'Invalid reload request payload', {
+              details: parsedReload.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+            });
+          }
+
+          const body = parsedReload.data;
+          const pathOrUri = body.artifactPath ?? body.artifactUri ?? undefined;
+          if (!pathOrUri) {
+            throw new HttpRouteError(
+              400,
+              'missing_artifact_location',
+              'Provide artifactPath or artifactUri to reload an immutable artifact',
+            );
+          }
+
+          const expectedDigest = extractReloadExpectedDigest(req, body);
+
+          // Validate completely BEFORE mutating state.peerDinner.active (never touches state.multileg!)
+          const loaded = loadVerifiedPeerDinnerArtifactFromDisk(
+            artifactDirRealPath,
+            pathOrUri,
+            expectedDigest,
+            artifactDirLexicalPath,
           );
+
+          if (body.modelName && loaded.artifact.modelName !== body.modelName) {
+            throw new HttpRouteError(
+              409,
+              'artifact_metadata_mismatch',
+              `Loaded artifact modelName '${loaded.artifact.modelName}' does not match requested '${body.modelName}'`,
+            );
+          }
+          if (body.modelVersion && loaded.artifact.modelVersion !== body.modelVersion) {
+            throw new HttpRouteError(
+              409,
+              'artifact_metadata_mismatch',
+              `Loaded artifact modelVersion '${loaded.artifact.modelVersion}' does not match requested '${body.modelVersion}'`,
+            );
+          }
+
+          const loadedAt = new Date().toISOString();
+          state.peerDinner.active = {
+            artifact: loaded.artifact,
+            artifactPath: loaded.resolvedPath,
+            loadedAt,
+          };
+          state.peerDinner.reloadCount += 1;
+
+          writeJson(res, 200, buildReloadResponseBody(body, loaded.artifact, loadedAt), {
+            'x-mdn-active-model-digest': loaded.artifact.artifactDigest,
+            'x-eigos-model-name': loaded.artifact.modelName,
+            'x-eigos-model-version': loaded.artifact.modelVersion,
+          });
           return;
         }
 
@@ -701,6 +1051,9 @@ export async function startComputeMlServer(
     })();
   });
 
+  server.keepAliveTimeout = keepAliveTimeoutMs;
+  server.headersTimeout = Math.max(keepAliveTimeoutMs + 1_000, 10_000);
+
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);
     server.listen(port, host, () => {
@@ -719,7 +1072,13 @@ export async function startComputeMlServer(
     host: addr.address,
     port: addr.port,
     baseUrl: `http://${addr.address}:${addr.port}`,
-    getActiveModel: () => state.active,
+    getActiveModel: () => {
+      if (!state.multileg.active) {
+        throw new Conflict(`Model '${MODEL_KEY_MULTILEG}' is not loaded`);
+      }
+      return state.multileg.active;
+    },
+    getActivePeerDinnerModel: () => state.peerDinner.active,
     close: () =>
       new Promise<void>((resolveClose, rejectClose) => {
         server.close((err) => {

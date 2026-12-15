@@ -117,12 +117,14 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         publicUrl: config.PUBLIC_URL,
         allowLoopbackHttp: db.sandboxEnabled,
         venueDiscovery: sharedVenueDiscovery,
+        getFunctions: () => capabilities.functions,
       });
       const ownerPeerA2A = (owner: string) =>
         config.EIGOS_AMAP_CONNECTION_FILE
           ? new PeerA2AService(db, {
               publicUrl: config.PUBLIC_URL,
               allowLoopbackHttp: db.sandboxEnabled,
+              getFunctions: () => capabilities.functions,
               venueDiscovery: createLiveVenueDiscoveryProvider({
                 connectionFile: config.EIGOS_AMAP_CONNECTION_FILE,
                 connectionOwner: owner,

@@ -15,7 +15,10 @@ import { digest } from '../packages/core/identity.js';
 import { businessAgentProfiles } from '../packages/ontology/agent-profiles.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { networkContract } from '../packages/ontology/network-contract.js';
-import { orgScopedPeerCoordinationActions } from '../packages/ontology/peer-a2a.js';
+import {
+  operatorOnlyPeerCoordinationFunctions,
+  orgScopedPeerCoordinationActions,
+} from '../packages/ontology/peer-a2a.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { taskCatalogueScope } from '../packages/runtime/agent-catalogue.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
@@ -232,8 +235,8 @@ test('P0-1: Consumer MCP exposes real typed JSON schemas and accurate destructiv
       openWorldHint: false,
     });
 
-    // 5b. Consumer /mcp must NOT expose the 8 org-scoped Peer A2A action_* tools (which fail 403 without forOrganization),
-    //     while keeping owner-scoped action_UpsertPeerProfile and all 12 dedicated peer_* MCP tools available.
+    // 5b. Consumer /mcp must NOT expose the 8 org-scoped Peer A2A action_* tools (which fail 403 without forOrganization)
+    //     or operator/solver-only ML ranking Functions, while keeping owner-scoped action_UpsertPeerProfile and all 12 dedicated peer_* MCP tools available.
     for (const excluded of orgScopedPeerCoordinationActions) {
       assert.equal(
         byName.has(`action_${excluded}`),
@@ -241,8 +244,30 @@ test('P0-1: Consumer MCP exposes real typed JSON schemas and accurate destructiv
         `Org-scoped Peer A2A tool action_${excluded} must not be exposed on consumer /mcp`,
       );
     }
+    for (const excludedFn of operatorOnlyPeerCoordinationFunctions) {
+      assert.equal(
+        byName.has(`function_${excludedFn}`),
+        false,
+        `Operator/solver-only Peer A2A tool function_${excludedFn} must not be exposed on consumer /mcp`,
+      );
+    }
     assert.ok(byName.has('action_UpsertPeerProfile'), 'Owner-scoped action_UpsertPeerProfile must remain available');
-    assert.ok(byName.has('peer_propose_dinner'), 'Dedicated peer_* consumer MCP tools must remain available');
+    for (const peerTool of [
+      'peer_register_profile',
+      'peer_create_invite',
+      'peer_accept_invite',
+      'peer_request_connection',
+      'peer_respond_connection',
+      'peer_discover_agents',
+      'peer_propose_dinner',
+      'peer_list_coordinations',
+      'peer_respond_coordination',
+      'peer_compute_proposals',
+      'peer_confirm_coordination',
+      'peer_cancel_coordination',
+    ]) {
+      assert.ok(byName.has(peerTool), `Dedicated consumer MCP tool ${peerTool} must remain available`);
+    }
 
     // 6. Zero consumer action_* / function_* tools degrade published schemas to untyped records or leak `$schema`.
     const actionDefByName = new Map(businessDefinition.actionTypes.map(a => [a.apiName, a]));

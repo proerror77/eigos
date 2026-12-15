@@ -394,6 +394,7 @@ export const businessAgentProfiles: AgentProfile[] = [
     interfaces: ['NetCommitment'],
     links: [coordinationSessionParticipantsLink],
     actions: Object.values(peerCoordinationActions),
+    functions: [],
     instructions: [
       {
         action: peerCoordinationActions.upsertProfile,
@@ -405,7 +406,7 @@ export const businessAgentProfiles: AgentProfile[] = [
       },
       {
         action: peerCoordinationActions.proposeDinner,
-        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP).',
+        text: 'Consumer PAs must call peer_propose_dinner, peer_list_coordinations, peer_respond_coordination, and peer_compute_proposals to manage multi-party CoordinationSession workflows inside coord_<sessionId> Organizations under Foundry Property Security Policies (PSP). When eigos-peer-dinner-ranker is active, peer_compute_proposals delegates server-side ranking through the internal solver using strictly 10 anonymized aggregate features.',
       },
       {
         action: peerCoordinationActions.confirmProposal,
