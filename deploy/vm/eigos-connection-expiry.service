@@ -1,0 +1,15 @@
+[Unit]
+Description=Check EIGOS connection expiration dates
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.local/share/eigos/primary/ontology-runtime/server.env
+ExecStart=/usr/local/bin/node %h/.local/share/eigos/maintenance/connection-expiry.mjs
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=eigos-connection-expiry
+SyslogLevelPrefix=yes
+SuccessExitStatus=1
+NoNewPrivileges=yes
+UMask=0077
+TimeoutStartSec=30

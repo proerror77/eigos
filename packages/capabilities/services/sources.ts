@@ -109,10 +109,13 @@ export function configuredServices(path?: string, flyAIRead?: FlyAIRead, catalog
   const select = async (owner: string, provider: ServiceName): Promise<z.infer<typeof connection>> => {
     const entries = (await load()).filter((c) => c.owner === owner && c.provider === provider);
     if (entries.length > 1) throw new SourceReadFailure('Ambiguous service connection', { unavailable: true });
-    if (entries[0]) return entries[0];
-    if (provider === 'Fliggy' && beta && Date.parse(beta.trialUntil) > Date.now() && await beta.eligible(owner)) {
+    const own = entries[0];
+    // An explicit disable blocks fallback. Only time expiry permits a separately authorized trial.
+    const allowTrial = !own || (own.active && Date.parse(own.expiresAt) <= Date.now());
+    if (provider === 'Fliggy' && allowTrial && beta && Date.parse(beta.trialUntil) > Date.now() && await beta.eligible(owner)) {
       return { owner, provider, mode: 'trial', bindingId: 'beta-flyai-trial', active: true, expiresAt: beta.trialUntil };
     }
+    if (own) return own;
     throw new ServiceAuthorizationRequired('SERVICE_AUTHORIZATION_REQUIRED: no owner connection');
   };
   return async (owner, provider) => {

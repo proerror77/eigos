@@ -34,7 +34,7 @@ const hotelItem = (id: string, price: string) => ({
   shId: id, name: 'Fixture ' + id, address: 'Synthetic address', price, detailUrl: 'https://router.feizhu.com/hotel',
 });
 
-test('only an active invited account without an override receives the default FlyAI trial', async () => {
+test('only an active invited account without a current override receives the default FlyAI trial', async () => {
   const f = await fixture(), directory = await mkdtemp(join(tmpdir(), 'eigos-beta-flyai-'));
   const file = join(directory, 'services.json');
   const owner = 'b'.repeat(64), email = 'flyai-beta@example.test';
@@ -62,10 +62,30 @@ test('only an active invited account without an override receives the default Fl
     }
     assert.deepEqual(calls, ['search-flight', 'search-hotel']);
     await assert.rejects(resolve(owner, 'RollingGo'), /no owner connection/);
-    await writeFile(file, JSON.stringify([{ owner, provider: 'Fliggy', mode: 'trial', bindingId: 'disabled', active: false, expiresAt: until }]));
+    const own = { owner, provider: 'Fliggy', mode: 'trial', bindingId: 'own', active: true, expiresAt: until };
+    const expired = { ...own, expiresAt: new Date(0).toISOString() };
+    const set = (...bindings: unknown[]) => writeFile(file, JSON.stringify(bindings));
+    await set(expired);
+    const fallback = await resolve(owner, 'Fliggy');
+    assert.equal(fallback.bindingId, source.bindingId);
+    await fallback.read(flight, AbortSignal.timeout(2000));
+    const expiredTrial = configuredServices(file, trial, undefined, {}, { trialUntil: expired.expiresAt, eligible: async () => true });
+    await assert.rejects(expiredTrial(owner, 'Fliggy'));
+    await set(own);
+    assert.match((await resolve(owner, 'Fliggy')).bindingId, /^own:/);
+    await assert.rejects(fallback.read(hotel, AbortSignal.timeout(2000)), /expired or was revoked/);
+    await set(expired, own);
+    await assert.rejects(resolve(owner, 'Fliggy'), /Ambiguous/);
+    await set({ ...expired, expiresAt: 'invalid' });
+    await assert.rejects(resolve(owner, 'Fliggy'), /configuration is unavailable/);
+    await set({ ...expired, active: false });
     await assert.rejects(resolve(owner, 'Fliggy'), /expired or was revoked/);
-    await writeFile(file, '[]');
+    await set(expired);
     await accounts.revoke(owner);
+    await assert.rejects(resolve(owner, 'Fliggy'));
+    await assert.rejects(fallback.read(flight, AbortSignal.timeout(2000)));
+    assert.deepEqual(calls, ['search-flight', 'search-hotel', 'search-flight']);
+    await set();
     await assert.rejects(source.assertCurrent(), /no owner connection/);
   } finally {
     await f.close();

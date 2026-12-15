@@ -30,7 +30,7 @@ export interface DidiPATokenOptions {
   fetcher?: typeof fetch;
   environment?: DidiBinding['environment'];
   fixture?: boolean;
-  accountCredentials?: Pick<DidiAccountCredentials, 'read'>;
+  accountCredentials?: Pick<DidiAccountCredentials, 'read'> & Partial<Pick<DidiAccountCredentials, 'status'>>;
   accountPortalUrl?: string;
 }
 
@@ -78,6 +78,30 @@ export async function authorizeDidiPA(
   return reply.response;
 }
 
+// A direct quote has no Worker task. Pin its source across the Action and result
+// read, without making a personal connection available to orders or other tasks.
+interface AccountQuote {
+  owner: string;
+  authorize: () => Promise<void>;
+  source?: Promise<DidiSource>;
+}
+const accountQuote = new AsyncLocalStorage<AccountQuote>();
+
+export async function withDidiAccountQuote<T>(owner: string, authorize: () => Promise<void>, quote: () => Promise<T>) {
+  await authorize();
+  const scope: AccountQuote = { owner, authorize };
+  const result = await accountQuote.run(scope, quote);
+  await authorize();
+  return result;
+}
+
+function personalBinding(owner: string, keySha256: string, environment: DidiBinding['environment']) {
+  const bindingId = digest(['didi-pa-token', owner, keySha256]);
+  const authorityId = digest(['didi-pa-token-authority', owner, keySha256]);
+  const binding: DidiBinding = { bindingId, keyFile: 'pa-delegated', keySha256, environment };
+  return { binding, bindingId, authorityId };
+}
+
 /** Uses the user's encrypted /account-bound DiDi MCP key when configured, or requests one via didi.authorize so EIGOS executes quoting and ordering directly. */
 export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false, options: DidiPATokenOptions = {}): DidiPASourceResolver {
   const connectorsByTask = new WeakMap<Task, Map<string, DidiMcpConnector>>();
@@ -87,8 +111,40 @@ export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false,
   const fixture = options.fixture ?? false;
   const readAccountToken = async (owner: string) => (await options.accountCredentials?.read(owner))?.token;
 
+  const quoteSource = async ({ owner, authorize }: AccountQuote): Promise<DidiSource> => {
+    const credentials = options.accountCredentials;
+    const saved = await credentials?.read(owner);
+    if (!saved) {
+      if ((await credentials?.status?.(owner))?.configured)
+        throw new Conflict('Restore the DiDi connection in your EIGOS account');
+      const direct = await fallback(owner);
+      return {
+        bindingId: direct.bindingId, authorityId: direct.authorityId, connector: direct.connector,
+        async assertCurrent() { await authorize(); await direct.assertCurrent(); },
+      };
+    }
+    const { keySha256, updatedAt } = saved;
+    const { binding, bindingId, authorityId } = personalBinding(owner, keySha256, environment);
+    const readCredential = async () => {
+      await authorize();
+      const current = await credentials?.read(owner);
+      if (!current || current.keySha256 !== keySha256 || current.updatedAt !== updatedAt)
+        throw new Conflict('DiDi account connection changed during the quote');
+      return validateDidiCredential(current.token, keySha256);
+    };
+    return {
+      bindingId, authorityId, connector: new DidiMcpConnector(binding, fetcher, fixture, readCredential),
+      async assertCurrent() { await readCredential(); },
+    };
+  };
+
   const resolve: SourceResolver = async (owner, order) => {
     const execution = currentTaskExecution.getStore();
+    const quote = accountQuote.getStore();
+    if (quote && !execution) {
+      if (owner !== quote.owner || order) throw new Conflict('DiDi quote scope mismatch');
+      return quote.source ??= quoteSource(quote);
+    }
     if (!execution?.task.input.memberAccess || execution.task.owner !== owner || execution.task.cognitive_context)
       return fallback(owner, order);
     const { task, tasks } = execution;
@@ -144,9 +200,7 @@ export function withDidiPAReads(fallback: SourceResolver, ordersEnabled = false,
       token = await pending;
     }
     const keySha256 = createHash('sha256').update(token).digest('hex');
-    const bindingId = digest(['didi-pa-token', owner, keySha256]);
-    const authorityId = digest(['didi-pa-token-authority', owner, keySha256]);
-    const binding: DidiBinding = { bindingId, keyFile: 'pa-delegated', keySha256, environment };
+    const { binding, bindingId, authorityId } = personalBinding(owner, keySha256, environment);
     const readCredential = async () => validateDidiCredential(token, keySha256);
     let taskConnectors = connectorsByTask.get(task);
     if (!taskConnectors) {

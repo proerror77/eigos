@@ -1,0 +1,10 @@
+[Unit]
+Description=Check EIGOS connection expiration every morning
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+Persistent=yes
+Unit=eigos-connection-expiry.service
+
+[Install]
+WantedBy=timers.target

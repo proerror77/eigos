@@ -113,7 +113,12 @@ function configuredAmapSource(path: string | undefined, sourceName: 'Amap' | 'Am
         return undefined;
       }
       const expiresAtMs = Date.parse(parsed.expiresAt);
-      if (!parsed.active || expiresAtMs <= Date.now()) throw new Error('Invalid Amap binding');
+      if (!parsed.active) throw new Error('Invalid Amap binding');
+      if (expiresAtMs <= Date.now()) {
+        // Only the member read resolver has a separately authorized platform binding.
+        if (source === 'own') return undefined;
+        throw new Error('Invalid Amap binding');
+      }
       const rawKey = await readPrivateSourceFile(parsed.keyFile);
       const key = rawKey.trim();
       if (!/^[A-Za-z0-9_-]{16,128}$/.test(key) || createHash('sha256').update(key).digest('hex') !== parsed.keySha256)

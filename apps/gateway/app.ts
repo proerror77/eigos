@@ -7,6 +7,7 @@ import { HotelWorkflows } from '../../packages/capabilities/services/hotel-workf
 import { amendMapPlace } from '../../packages/capabilities/amap/task-correction.js';
 import { configuredCapabilities } from '../../packages/capabilities/index.js';
 import { configuredDidiAccountCredentials } from '../../packages/capabilities/didi/account-credentials.js';
+import { withDidiAccountQuote } from '../../packages/capabilities/didi/pa-read.js';
 import type { SourceResolver } from '../../packages/capabilities/didi/functions.js';
 import { PeerA2AService, createLiveVenueDiscoveryProvider } from '../../packages/capabilities/peer-a2a/index.js';
 import { z } from 'zod';
@@ -25,7 +26,7 @@ import { auth0Management, type Auth0Management } from './auth0-management.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { createHostApp, type BusinessAdapter, type HostAppOptions } from './host.js';
 import { eigosAgentCard } from './a2a-eigos.js';
-import { mountBuilderMcp, registerConsumerMcpTools } from './mcp-consumer.js';
+import { mountBuilderMcp, registerConsumerMcpTools, registerOperatorDiscovery } from './mcp-consumer.js';
 import { registerRideCard, rideCardInstructions } from './ride-card.js';
 
 const didiQuote = {
@@ -46,7 +47,7 @@ const rideQuoteRequestSchema = completeWithActionRequestSchema.pick({ requestId:
     z.strictObject({ function: z.literal(amapQuote.read), resultParameter: z.literal(amapQuote.parameter) }),
   ]),
 });
-const rideQuoteInstructions = `For fare-only queries with known pickup, destination and city, use complete_with_action in the current conversation. Use DiDi for an unspecified provider and ${amapRide.interface}.estimate when the user requests Amap. Pass the confirmed venue names and report the provider result. If the Action needs a more specific place, ask for it before retrying. Use submit_task for general or incomplete travel requests.`;
+const rideQuoteInstructions = `When available, start with discover_capabilities and describe_capability for flight, hotel, restaurant and ride fare inquiries. For fare-only queries with known pickup, destination and city, use complete_with_action in the current conversation. Use DiDi for an unspecified provider and ${amapRide.interface}.estimate when the user requests Amap. Pass the confirmed venue names and report the provider result. If the Action needs a more specific place, ask for it before retrying. Use submit_task for general or incomplete travel requests.`;
 
 const paTravelInstructions = [
   'For user-authorized travel reminders, keep the object reference from StartCalendarJourney or StartFlightWatch.',
@@ -189,14 +190,24 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Result permissions changed');
         return result;
       };
+      // Keep the existing operator catalog's client/owner boundary. The host checks
+      // the legacy OAuth audience and both task scopes before entering this path.
+      const catalogQuote = quoteOnly && config.OAUTH_MEMBER_MCP_CLIENT_ID && !p.memberAudience && p.clientId &&
+        config.EIGOS_MCP_OPERATOR_CATALOG === `${p.clientId}:${p.owner}`;
+      const withQuoteSource = <T>(read: () => Promise<T>) =>
+        catalogQuote && config.EIGOS_DIDI_PA_READS_ENABLED === 'true'
+          ? withDidiAccountQuote(p.owner, () => db.transaction(client => authorize(client)), read)
+          : read();
       registerRideCard(server, {
         task: async id => {
           if (member) await db.transaction(client => authorize(client));
           return publicTask(await tasks.get(p, id));
         },
-        quote: request => readRideCardFunction('readRideEstimates', { request }),
+        quote: request => withQuoteSource(() => readRideCardFunction('readRideEstimates', { request })),
         watch: watch => readRideCardFunction('readDidiRideWatch', { watch }),
       });
+      if (catalogQuote)
+        registerOperatorDiscovery({ server, db, metadata, p, response, authorize });
       if (quoteOnly) server.registerTool('complete_with_action', {
         description: `Return a DiDi or Amap fare estimate in one call for named places and known cities. Use RideInquiry for DiDi and ${amapRide.interface} for Amap.`,
         inputSchema: rideQuoteRequestSchema,
@@ -204,7 +215,7 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         const contract = input.action.interface.type === amapRide.interface ? amapQuote : didiQuote;
         if (input.read.function !== contract.read || input.read.resultParameter !== contract.parameter)
           throw new InvalidInput('Use the read Function published for this ride quote Action');
-        return completeQuote(input);
+        return contract === didiQuote ? withQuoteSource(() => completeQuote(input)) : completeQuote(input);
       }));
       if (member) {
         registerConsumerMcpTools({
