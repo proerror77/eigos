@@ -7,6 +7,7 @@ import { fakeAmap, testConnection, type Recorded } from './amap-fixture.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { digest } from '../packages/core/identity.js';
+import { DidiAccountCredentials } from '../packages/capabilities/didi/account-credentials.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { accountGroup, Accounts } from '../packages/runtime/accounts.js';
 import { portalEnv } from './account-env.js';
@@ -348,6 +349,58 @@ test('an approved task-scoped catalog client discovers only its actual inquiry t
     for (const client of clients) await client.close();
     await g.close();
     await f.close();
+  }
+});
+
+test('a catalog quote card reads its original account-bound fare and rejects rotation and revocation', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = digest([portalEnv.OAUTH_ISSUER, 'personal', 'card-rider']);
+  const credentials = new DidiAccountCredentials(f.db, portalEnv.EIGOS_PORTAL_SECRET);
+  const key = 'synthetic-catalog-rider-key';
+  // The PA resolver captures this transport when the gateway is constructed.
+  const transport = t.mock.method(globalThis, 'fetch', async (url: URL | string | Request, init?: RequestInit) => {
+    assert.equal(new URL(String(url)).searchParams.get('key'), key);
+    return f.provider.fetcher(url, init);
+  });
+  const g = await accountGateway(f, { signup: 'invite', env: {
+    EIGOS_MCP_OPERATOR_CATALOG: 'existing-client:' + owner, EIGOS_DIDI_PA_READS_ENABLED: 'true',
+    EIGOS_ACCOUNT_CREDENTIALS_SECRET: portalEnv.EIGOS_PORTAL_SECRET,
+  } });
+  transport.mock.restore();
+  const client = new Client({ name: 'catalog-card', version: '1' });
+  try {
+    await setGrants(f.db, owner, businessGrants(f.model));
+    await g.accounts.provision(owner);
+    assert(await g.accounts.approve(owner));
+    const bind = (token: string) => f.db.withOwner(owner, () => credentials.save(owner, token));
+    await bind(key);
+    const token = await g.token('card-rider', { azp: 'existing-client', aud: g.config.PUBLIC_URL, scope: 'tasks:read tasks:write' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(g.url + '/mcp'), {
+      requestInit: { headers: { Authorization: 'Bearer ' + token } },
+    }));
+    const result = await client.callTool({ name: 'complete_with_action', arguments: {
+      requestId: 'catalog-bound-fare',
+      action: { interface: { type: 'RideInquiry', action: 'estimate', implementation: 'RideRequest' }, input: route },
+      read: { function: 'readRideEstimates', resultParameter: 'request' },
+    } });
+    assert(!result.isError, JSON.stringify(result.content));
+    const fare = JSON.parse((result.content as { text: string }[])[0]!.text);
+    const card = () => client.callTool({ name: 'show_didi_ride', arguments: { quote: fare.request } });
+    const original = await card();
+    assert(!original.isError, JSON.stringify(original.content));
+    assert.partialDeepStrictEqual(original.structuredContent, { kind: 'quote', origin: fare.route.origin.name,
+      destination: fare.route.destination.name, prices: [{ name: fare.estimates[0].properties.name }] });
+    await bind('synthetic-rotated-key');
+    assert.equal((await card()).isError, true);
+    await bind(key);
+    await g.accounts.revoke(owner);
+    assert.equal((await card()).isError, true);
+    assert.deepEqual(f.provider.calls, ['maps_textsearch', 'maps_textsearch', 'taxi_estimate']);
+    assert.equal(f.provider.flags.orderCreates, 0);
+  } finally {
+    await client.close();
+    await g.close();
   }
 });
 

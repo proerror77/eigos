@@ -190,18 +190,22 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         if (!await access.canReturn(access.dataRequirements())) throw new PermissionDenied('Result permissions changed');
         return result;
       };
+      // Keep the existing operator catalog's client/owner boundary. The host checks
+      // the legacy OAuth audience and both task scopes before entering this path.
+      const catalogQuote = quoteOnly && config.OAUTH_MEMBER_MCP_CLIENT_ID && !p.memberAudience && p.clientId &&
+        config.EIGOS_MCP_OPERATOR_CATALOG === `${p.clientId}:${p.owner}`;
+      const withQuoteSource = <T>(read: () => Promise<T>) =>
+        catalogQuote && config.EIGOS_DIDI_PA_READS_ENABLED === 'true'
+          ? withDidiAccountQuote(p.owner, () => db.transaction(client => authorize(client)), read)
+          : read();
       registerRideCard(server, {
         task: async id => {
           if (member) await db.transaction(client => authorize(client));
           return publicTask(await tasks.get(p, id));
         },
-        quote: request => readRideCardFunction('readRideEstimates', { request }),
+        quote: request => withQuoteSource(() => readRideCardFunction('readRideEstimates', { request })),
         watch: watch => readRideCardFunction('readDidiRideWatch', { watch }),
       });
-      // Keep the existing operator catalog's client/owner boundary. The host checks
-      // the legacy OAuth audience and both task scopes before entering this path.
-      const catalogQuote = quoteOnly && config.OAUTH_MEMBER_MCP_CLIENT_ID && !p.memberAudience && p.clientId &&
-        config.EIGOS_MCP_OPERATOR_CATALOG === `${p.clientId}:${p.owner}`;
       if (catalogQuote)
         registerOperatorDiscovery({ server, db, metadata, p, response, authorize });
       if (quoteOnly) server.registerTool('complete_with_action', {
@@ -211,9 +215,7 @@ function buildEigosApp(config: EigosGatewayConfig, db: Database, capabilities: i
         const contract = input.action.interface.type === amapRide.interface ? amapQuote : didiQuote;
         if (input.read.function !== contract.read || input.read.resultParameter !== contract.parameter)
           throw new InvalidInput('Use the read Function published for this ride quote Action');
-        if (contract === didiQuote && catalogQuote && config.EIGOS_DIDI_PA_READS_ENABLED === 'true')
-          return withDidiAccountQuote(p.owner, () => db.transaction(client => authorize(client)), () => completeQuote(input));
-        return completeQuote(input);
+        return contract === didiQuote ? withQuoteSource(() => completeQuote(input)) : completeQuote(input);
       }));
       if (member) {
         registerConsumerMcpTools({
