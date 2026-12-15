@@ -181,6 +181,46 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
       assert(!toolByName.has(forbidden), `Unauthorized or editing tool leaked to Beta MCP: ${forbidden}`);
     }
 
+    // Discover through the same account connection. Public topics do not imply invocation grants.
+    const discover = async (query?: string) => parseToolJson(await betaMcp.callTool({
+      name: 'discover_capabilities', arguments: query ? { query } : {},
+    })).capabilities as { id: string; access: string; supplierAvailability: string }[];
+    const describe = async (id: string) => parseToolJson(await betaMcp.callTool({
+      name: 'describe_capability', arguments: { id },
+    }));
+    for (const name of ['discover_capabilities', 'describe_capability']) {
+      assert.equal(toolByName.get(name)?.annotations?.readOnlyHint, true);
+    }
+    const ids = ['travel.flight.search', 'travel.hotel.search', 'dining.restaurant.search', 'mobility.ride.quote'];
+    const all = await discover();
+    assert.deepEqual(all.map(item => item.id), ids);
+    assert(all.every(item => skillIds.has(item.id) && item.supplierAvailability === 'unverified'));
+    assert.deepEqual(all.map(item => item.access), ['permitted', 'permitted', 'permitted', 'access_required']);
+    for (const text of [
+      '帮我安排下周飞东京，在银座住两晚，晚上四个人想吃寿司，再看看打车多少钱',
+      '我12月23日从北京飞上海，当天入住，1个人住两晚，想在浦东找家咖啡店，再看看上海市虹桥火车站到上海市前滩太古里的打车费用',
+      'Fly to Tokyo, stay two nights in Ginza, find a sushi restaurant and estimate a taxi fare',
+    ]) assert.deepEqual(await discover(text), all);
+    assert.deepEqual(await discover('机票比价'), [all[0]]);
+    assert.deepEqual(await discover('酒店比价'), [all[1]]);
+    assert.deepEqual(await discover('飞猪酒店'), [all[1]]);
+    assert.deepEqual(await discover('住在附近，晚餐想吃寿司'), [all[2]]);
+    for (const [index, id] of ids.entries()) assert.deepEqual(await discover(id), [all[index]]);
+    for (const unrelated of ['出行', '夜晚', 'check flight status', '查询酒店退款', 'buy a watch', '帮我取消酒店订单', 'book a flight', '我的机票出票了吗']) {
+      assert.deepEqual(await discover(unrelated), []);
+    }
+    const blocked = await describe('mobility.ride.quote');
+    assert.deepEqual(blocked.recipes, []);
+    assert(!JSON.stringify(blocked).includes('EstimateRide'));
+    assert((await betaMcp.callTool({ name: 'describe_capability', arguments: { id: 'BookDidiImmediateRide' } })).isError);
+    const [flightRecipe] = (await describe('travel.flight.search')).recipes;
+    assert(flightRecipe.inputSchema.required.includes('departureDate'));
+    assert((await describe('travel.hotel.search')).recipes[0].inputSchema.required.includes('nights'));
+    assert(!('providers' in (await describe('dining.restaurant.search')).recipes[0].inputSchema.properties));
+    assert.equal(sourceReaders.length, 0);
+    assert.equal(amapCalls.length, 0);
+    assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.tasks`)).rowCount, 0);
+
     // 5. Invoke authorized read-only function_<apiName> directly via MCP (Amap place search).
     const mapRead = await betaMcp.callTool({
       name: 'function_searchMapPlaces',
@@ -204,6 +244,17 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     const actionDone = parseToolJson(await betaMcp.callTool({ name: 'get_task', arguments: { taskId: actionTask.id } }));
     assert.equal(actionDone.state, 'completed', JSON.stringify(actionDone));
     assert.deepEqual(sourceReaders, [gateway.owner('beta-user')]);
+
+    const recipeTask = parseToolJson(await betaMcp.callTool({
+      name: flightRecipe.tool,
+      arguments: { requestId: 'discover-flight-1', action: { ...flightRecipe.action, input: flightInput }, read: flightRecipe.read },
+    }));
+    assert.equal(recipeTask.state, 'submitted', JSON.stringify(recipeTask));
+    assert(await f.worker.runOne());
+    const recipeDone = parseToolJson(await betaMcp.callTool({ name: 'get_task', arguments: { taskId: recipeTask.id } }));
+    assert.equal(recipeDone.state, 'completed', JSON.stringify(recipeDone));
+    assert.equal(recipeDone.id, recipeTask.id);
+    assert(JSON.stringify(recipeDone.result).includes('CA1502'));
 
     // 7. Cross-protocol A2A -> MCP: submit via A2A SendMessage, read via MCP get_task, cancel via MCP cancel_task.
     const a2aSend = await a2a('SendMessage', {
@@ -268,6 +319,8 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     assert(builderTools.includes('describe_ontology'));
     assert(builderTools.includes('ontology_list_branches'));
     assert(builderTools.includes('ontology_machinery_processes'));
+    assert(!builderTools.includes('discover_capabilities'));
+    assert(!builderTools.includes('describe_capability'));
     assert(!builderTools.includes('submit_task'));
     assert(!builderTools.includes('apply_ontology_action'));
     assert(!builderTools.includes('cancel_task'));

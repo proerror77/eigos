@@ -14,7 +14,7 @@ import { fixture, route } from './fixture.js';
 
 const accountMcpTools = [
   'action_FindRestaurants', 'action_SearchFliggyFlights', 'action_SearchFliggyHotels',
-  'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_ontology', 'execute_ontology',
+  'apply_ontology_action', 'cancel_task', 'claim_task_dispatch', 'complete_with_action', 'describe_capability', 'describe_ontology', 'discover_capabilities', 'execute_ontology',
   'function_readFliggyFlights', 'function_readFliggyHotels', 'function_readMapPlace', 'function_readRestaurantSearch',
   'function_readServiceSearch', 'function_readServiceSearchPages', 'function_readWeather', 'function_searchMapPlaces',
   'get_task',

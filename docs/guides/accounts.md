@@ -47,6 +47,15 @@ EIGOS Beta 账号采用两步极简接入流程：
   - **工具集合**：按账号授权暴露 `describe_ontology`、`query_ontology`、`execute_ontology`、已授权的 Beta 业务工具（`action_*` / `function_*` 与共享查询）、`submit_task`、`get_task`、`cancel_task`、`respond_to_task`（以及按权限暴露的 `apply_ontology_action` / `complete_with_action`）。消费者入口绝不暴露建模或未授权工具。
 - **运营者建模入口 `https://<gateway>/mcp/builder`**：仅限具备 Ontology 定义/建模权限的运营者使用；普通 Beta / 账号令牌访问 `/mcp/builder` 返回 `403`。
 
+#### 用个人助手发现服务
+
+客户只需在自己的 PA 上连接一次 `/mcp`，使用成员 OAuth 或账号接入令牌。例如可以问「下周飞东京，在银座住两晚，想吃寿司，还想查打车费。先看看有哪些查询能做，不要预订」。PA 不需要事先知道供应商或内部操作名称。
+
+1. `discover_capabilities({})` 列出公开查询主题。传入 `query` 可按能力 ID 或中英文词语筛选，复合目标可以返回多项。没有匹配时可以省略 `query` 查看完整列表。该筛选面向查询，不能处理预订、下单、取消或支付。
+2. `describe_capability({id})` 按当前账号权限和有效发布返回可调用的 `recipes`。机票、酒店、餐厅和打车估价分别使用 `travel.flight.search`、`travel.hotel.search`、`dining.restaurant.search`、`mobility.ride.quote`。公开 Agent Card 的同名技能只说明服务范围。普通 Beta 账号没有打车估价试点授权时会看到 `access_required` 和空的 `recipes`。
+3. 两个发现工具不查询供应商、不创建任务。`permitted` 仅表示有可提交的查询契约，`supplierAvailability: unverified` 表示来源授权、可达性与实际结果仍待执行核实。不要据此声称有库存、已出票、已订座或已叫车。
+4. 用户确实要求查询时，选用一个返回的方案，按 `inputSchema` 填写 `action.input`，将 `action.interface` 和 `read` 原样传给 `complete_with_action`，同一次请求使用稳定的 `requestId`。用返回的 `id` 调用 `get_task({taskId: id})`。需要补充信息时继续原任务，向用户报告来源、实际结果及限制。
+
 ### 3. A2A 接入与发现
 
 - **Agent Card**：`GET /.well-known/agent-card.json` 动态根据已发布的 EIGOS 能力与 Beta 查询生成 `skills`（覆盖天气、地点、餐厅、机票、酒店、打车估价、日程规划等），并声明 `/a2a` 实际接受的 `bearer` 安全方案（`eigos_agent_*` 永久接入令牌或第一方 OAuth 2.0 JWT；在 Foundry 网关支持 `/a2a` 成员 OAuth 前不对外宣称 A2A OAuth 授权流）。
