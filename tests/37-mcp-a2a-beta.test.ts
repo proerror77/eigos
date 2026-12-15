@@ -213,6 +213,8 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
       'Fly to Tokyo, stay two nights in Ginza, find a sushi restaurant and estimate a taxi fare',
     ]) assert.deepEqual(await discover(text), all);
     assert.deepEqual(await discover('机票比价'), [all[0]]);
+    assert.deepEqual(await discover('不要查询酒店，只帮我看机票'), [all[0]]);
+    assert.deepEqual(await discover('check my flight status and find a hotel'), [all[1]]);
     assert.deepEqual(await discover('酒店比价'), [all[1]]);
     assert.deepEqual(await discover('飞猪酒店'), [all[1]]);
     assert.deepEqual(await discover('找能免费取消的酒店'), [all[1]]);

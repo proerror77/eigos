@@ -80,7 +80,9 @@ export function matchInquiries(query?: string) {
   // Refundable offers and explicit no-purchase instructions are search qualifiers.
   const requests = text
     .replace(/免费取消|可取消|(?:不需要|不要|不用|不必|不)(?:出票|退票|退款|取消|改签)|\bfree cancellation\b/gu, '')
-    .split(/[，,；;。！？!?]|然后|顺便|再帮我|\band then\b/u).filter(part =>
+    .split(/[，,；;。！？!?]|然后|顺便|再帮我|\b(?:and then|and|but)\b(?=\s+(?:find|search|show|check|compare|estimate|quote|book|cancel|skip|do not)\b)/u)
+    .filter(part =>
+      !/(?:不要|不用|不必|别|无需)(?:再|帮我)?(?:查|找|搜|看|比价|估价)|\b(?:skip|exclude|(?:do not|don’t|don't) (?:find|search|check|show|estimate))\b/u.test(part) &&
       !/订单|出票|退票|退款|取消|改签|\b(?:status|refund|cancel|reschedule)\b/u.test(part) &&
       (!/预订|预定|[订买购][个一两家间张票房酒机餐座位]|叫车|下单|付款|支付|\b(?:book|reserve|pay|purchase|buy)\b/u.test(part) ||
        /只查|查询|搜[索一下]|多少钱|比价|估价|不[要用]?(?:预订|下单|付款)|\b(?:search|find|estimate|quote|compare)\b/u.test(part)));
