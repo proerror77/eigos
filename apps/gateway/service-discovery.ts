@@ -77,10 +77,13 @@ export function matchInquiries(query?: string) {
   if (!query) return inquiryServices;
   const text = query.normalize('NFKC').trim().toLowerCase();
   // Do not substitute an inquiry for a transaction or an existing order status.
-  const requests = text.split(/[，,；;。！？!?]|然后|顺便|再帮我|\band then\b/u).filter(part =>
-    !/订单|出票|退票|退款|取消|改签|\b(?:status|refund|cancel|reschedule)\b/u.test(part) &&
-    (!/预订|预定|订[个一两家间张]*[酒机餐]|订座|订位|叫车|下单|付款|支付|\b(?:book|reserve|pay|purchase)\b/u.test(part) ||
-    /只查|查询|搜[索一下]|多少钱|比价|估价|不[要用]?(?:预订|下单|付款)|\b(?:search|find|estimate|quote|compare)\b/u.test(part)));
+  // Refundable offers and explicit no-purchase instructions are search qualifiers.
+  const requests = text
+    .replace(/免费取消|可取消|(?:不需要|不要|不用|不必|不)(?:出票|退票|退款|取消|改签)|\bfree cancellation\b/gu, '')
+    .split(/[，,；;。！？!?]|然后|顺便|再帮我|\band then\b/u).filter(part =>
+      !/订单|出票|退票|退款|取消|改签|\b(?:status|refund|cancel|reschedule)\b/u.test(part) &&
+      (!/预订|预定|[订买购][个一两家间张票房酒机餐座位]|叫车|下单|付款|支付|\b(?:book|reserve|pay|purchase|buy)\b/u.test(part) ||
+       /只查|查询|搜[索一下]|多少钱|比价|估价|不[要用]?(?:预订|下单|付款)|\b(?:search|find|estimate|quote|compare)\b/u.test(part)));
   return inquiryServices.filter(service => text === service.id || requests.some(part => service.matches.test(part)));
 }
 
@@ -94,10 +97,10 @@ function recipe(document: OntologyDocument, route: Route) {
       action.effects?.length || action.rules?.length || !read || read.edits ||
       !Object.hasOwn(read.parameters.properties ?? {}, route.parameter)) return;
 
-  // A member can search restaurants through Amap only. Omit the optional provider override.
+  // The member route authorizes Amap city search, not arbitrary providers or nearby search.
   const inputSchema = structuredClone(constraint.parameters);
   if (route.action === 'FindRestaurants' && typeof inputSchema.properties === 'object' && inputSchema.properties) {
-    Reflect.deleteProperty(inputSchema.properties, 'providers');
+    for (const field of ['providers', 'center', 'radiusMeters']) Reflect.deleteProperty(inputSchema.properties, field);
   }
   return {
     tool: 'complete_with_action',

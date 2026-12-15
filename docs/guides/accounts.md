@@ -51,6 +51,8 @@ EIGOS Beta 账号采用两步极简接入流程：
 
 客户只需在自己的 PA 上连接一次 `/mcp`，使用成员 OAuth 或账号接入令牌。例如可以问「下周飞东京，在银座住两晚，想吃寿司，还想查打车费。先看看有哪些查询能做，不要预订」。PA 不需要事先知道供应商或内部操作名称。
 
+有些客户端会在提交查询或读取任务时要求确认，因为查询会在 EIGOS 保存任务和结果。核对本次请求只包含查询或估价后再确认。若客户端不支持交互确认，请先检查其工具授权设置。通用操作工具也能执行其他获授权的业务，不要为查询放开全部操作。
+
 1. `discover_capabilities({})` 列出公开查询主题。传入 `query` 可按能力 ID 或中英文词语筛选，复合目标可以返回多项。没有匹配时可以省略 `query` 查看完整列表。该筛选面向查询，不能处理预订、下单、取消或支付。
 2. `describe_capability({id})` 按当前账号权限和有效发布返回可调用的 `recipes`。机票、酒店、餐厅和打车估价分别使用 `travel.flight.search`、`travel.hotel.search`、`dining.restaurant.search`、`mobility.ride.quote`。公开 Agent Card 的同名技能只说明服务范围。普通 Beta 账号没有打车估价试点授权时会看到 `access_required` 和空的 `recipes`。
 3. 两个发现工具不查询供应商、不创建任务。`permitted` 仅表示有可提交的查询契约，`supplierAvailability: unverified` 表示来源授权、可达性与实际结果仍待执行核实。不要据此声称有库存、已出票、已订座或已叫车。

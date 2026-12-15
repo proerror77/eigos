@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { digest } from '../packages/core/identity.js';
+import { fliggyFlightObservation, fliggyHotelObservation } from '../packages/ontology/service-contracts.js';
 import { businessGrants, setGrants, syncAccountGrants } from '../packages/runtime/access.js';
 import { accountGateway, type AccountGateway } from './account-harness.js';
 import { fakeAmap, testConnection, type Recorded } from './amap-fixture.js';
@@ -16,9 +17,12 @@ const parseToolJson = (result: { content?: unknown }) =>
 test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mcp/builder isolation', async () => {
   const departureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   const flightInput = { origin: 'SHA', destination: 'PEK', departureDate, limit: 1 };
+  const hotelInput = { place: '上海', checkIn: departureDate, nights: 2, adults: 1, limit: 1 };
   const sourceReaders: string[] = [];
   const amapCalls: Recorded[] = [];
   const folder = await mkdtemp(join(tmpdir(), 'eigos-beta-mcp-a2a-'));
+  const betaConnection = join(folder, 'beta-amap.json');
+  const amapFetch = fakeAmap(amapCalls);
   let g: AccountGateway | undefined;
 
   const f = await fixture({
@@ -34,7 +38,12 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
       async assertCurrent() {},
       async read(input) {
         sourceReaders.push(actor);
-        const items = [{
+        const hotel = 'checkIn' in input;
+        const items = hotel ? [{
+          nativeId: 'synthetic-hotel-beta', name: '合成海棠酒店', address: '上海市浦东新区',
+          checkIn: hotelInput.checkIn, nights: hotelInput.nights, adults: hotelInput.adults,
+          priceDisplay: '458 CNY', amount: 458, currency: 'CNY', priceKind: 'reference', occupancyVerified: false,
+        }] : [{
           nativeId: 'synthetic-flight-beta',
           name: 'CA1502',
           url: 'https://example.test/synthetic-flight-beta',
@@ -51,7 +60,7 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
             }],
           }],
         }];
-        return {
+        return (hotel ? fliggyHotelObservation : fliggyFlightObservation).parse({
           provider: 'Fliggy',
           accessMode: 'trial',
           bindingId: 'synthetic-fliggy-beta',
@@ -63,22 +72,24 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
           expiresAt: new Date(Date.now() + 180000).toISOString(),
           inputDigest: digest(input),
           contentDigest: digest({ items, complete: false, cursor: null }),
-        };
+        });
       },
     };
+  }, undefined, undefined, {
+    amapFetch,
+    betaAmap: { path: betaConnection, eligible: async owner => owner === g?.owner('beta-user') },
   });
 
   const clients: Client[] = [];
   try {
     const connection = await testConnection(folder);
-    const betaConnection = join(folder, 'beta-amap.json');
     const { owner: _owner, ...shared } = JSON.parse(await readFile(connection, 'utf8'));
     await writeFile(betaConnection, JSON.stringify(shared), { mode: 0o600 });
 
     const gateway = g = await accountGateway(f, {
       signup: 'invite',
       env: { EIGOS_BETA_AMAP_CONNECTION_FILE: betaConnection },
-      amapFetch: fakeAmap(amapCalls),
+      amapFetch,
     });
 
     const connect = async (path: string, accessToken: string) => {
@@ -204,9 +215,11 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     assert.deepEqual(await discover('机票比价'), [all[0]]);
     assert.deepEqual(await discover('酒店比价'), [all[1]]);
     assert.deepEqual(await discover('飞猪酒店'), [all[1]]);
+    assert.deepEqual(await discover('找能免费取消的酒店'), [all[1]]);
+    assert.deepEqual(await discover('查询机票和酒店但不要出票'), [all[0], all[1]]);
     assert.deepEqual(await discover('住在附近，晚餐想吃寿司'), [all[2]]);
     for (const [index, id] of ids.entries()) assert.deepEqual(await discover(id), [all[index]]);
-    for (const unrelated of ['出行', '夜晚', 'check flight status', '查询酒店退款', 'buy a watch', '帮我取消酒店订单', 'book a flight', '我的机票出票了吗']) {
+    for (const unrelated of ['出行', '夜晚', 'check flight status', '查询酒店退款', 'buy a watch', 'buy a flight', '帮我订一间上海的酒店', '帮我取消酒店订单', 'book a flight', '我的机票出票了吗']) {
       assert.deepEqual(await discover(unrelated), []);
     }
     const blocked = await describe('mobility.ride.quote');
@@ -215,8 +228,12 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     assert((await betaMcp.callTool({ name: 'describe_capability', arguments: { id: 'BookDidiImmediateRide' } })).isError);
     const [flightRecipe] = (await describe('travel.flight.search')).recipes;
     assert(flightRecipe.inputSchema.required.includes('departureDate'));
-    assert((await describe('travel.hotel.search')).recipes[0].inputSchema.required.includes('nights'));
-    assert(!('providers' in (await describe('dining.restaurant.search')).recipes[0].inputSchema.properties));
+    const [hotelRecipe] = (await describe('travel.hotel.search')).recipes;
+    const [restaurantRecipe] = (await describe('dining.restaurant.search')).recipes;
+    assert(hotelRecipe.inputSchema.required.includes('nights'));
+    for (const field of ['providers', 'center', 'radiusMeters']) {
+      assert(!(field in restaurantRecipe.inputSchema.properties));
+    }
     assert.equal(sourceReaders.length, 0);
     assert.equal(amapCalls.length, 0);
     assert.equal((await f.db.query(`SELECT 1 FROM ${f.schema}.tasks`)).rowCount, 0);
@@ -245,16 +262,23 @@ test('Beta MCP consumer tools, A2A AgentCard/PRM, cross-protocol cancel, and /mc
     assert.equal(actionDone.state, 'completed', JSON.stringify(actionDone));
     assert.deepEqual(sourceReaders, [gateway.owner('beta-user')]);
 
-    const recipeTask = parseToolJson(await betaMcp.callTool({
-      name: flightRecipe.tool,
-      arguments: { requestId: 'discover-flight-1', action: { ...flightRecipe.action, input: flightInput }, read: flightRecipe.read },
-    }));
-    assert.equal(recipeTask.state, 'submitted', JSON.stringify(recipeTask));
-    assert(await f.worker.runOne());
-    const recipeDone = parseToolJson(await betaMcp.callTool({ name: 'get_task', arguments: { taskId: recipeTask.id } }));
-    assert.equal(recipeDone.state, 'completed', JSON.stringify(recipeDone));
-    assert.equal(recipeDone.id, recipeTask.id);
-    assert(JSON.stringify(recipeDone.result).includes('CA1502'));
+    for (const [recipe, input, expected] of [
+      [flightRecipe, flightInput, 'CA1502'],
+      [hotelRecipe, hotelInput, '合成海棠酒店'],
+      [restaurantRecipe, { query: '咖啡', city: '上海市', limit: 1 }, '咖啡店'],
+    ] as const) {
+      const recipeTask = parseToolJson(await betaMcp.callTool({
+        name: recipe.tool,
+        arguments: { requestId: 'discover-' + recipe.action.interface.type, action: { ...recipe.action, input }, read: recipe.read },
+      }));
+      assert.equal(recipeTask.state, 'submitted', JSON.stringify(recipeTask));
+      assert(await f.worker.runOne());
+      const done = parseToolJson(await betaMcp.callTool({ name: 'get_task', arguments: { taskId: recipeTask.id } }));
+      assert.equal(done.state, 'completed', JSON.stringify(done));
+      assert.equal(done.id, recipeTask.id);
+      assert(JSON.stringify(done.result).includes(expected), JSON.stringify(done.result));
+    }
+    assert.deepEqual(amapCalls.map(c => c.name), ['/v3/place/text', '/v3/place/text']);
 
     // 7. Cross-protocol A2A -> MCP: submit via A2A SendMessage, read via MCP get_task, cancel via MCP cancel_task.
     const a2aSend = await a2a('SendMessage', {
