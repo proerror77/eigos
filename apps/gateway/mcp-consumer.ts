@@ -38,6 +38,7 @@ import {
 import { mapPlaceResult } from '../../packages/ontology/maps.js';
 import { orgScopedPeerCoordinationActions } from '../../packages/ontology/peer-a2a.js';
 import { ACTION_EFFECT_BY_NAME } from '../../packages/solutions/eigos/definition.js';
+import { registerServiceDiscovery } from './service-discovery.js';
 import { publicError } from './public-error.js';
 
 /**
@@ -428,6 +429,7 @@ export function registerConsumerMcpTools(ctx: ConsumerMcpContext): void {
     return publicTask(await tasks.cancel(p, taskId));
   }));
 
+  registerServiceDiscovery(ctx);
   registerPeerConsumerTools(ctx);
 
   let dynamicRegistered = false;

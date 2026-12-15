@@ -1,3 +1,4 @@
+import { inquiryServices } from './service-discovery.js';
 import { AgentCard } from '@a2a-js/sdk';
 import { businessAgentProfiles, type AgentProfile } from '../../packages/ontology/agent-profiles.js';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
@@ -130,6 +131,9 @@ export function eigosAgentCard(publicUrl: string, capabilities?: InstalledRuntim
   for (const profile of businessAgentProfiles) {
     const skill = summarizeProfile(profile);
     skillsById.set(skill.id, skill);
+  }
+  for (const { id, name, description, tags } of inquiryServices) {
+    skillsById.set(id, { id, name, description, tags });
   }
   for (const extra of capabilities?.publicSkills ?? []) {
     if (!skillsById.has(extra.id)) {

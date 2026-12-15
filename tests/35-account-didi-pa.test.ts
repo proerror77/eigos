@@ -249,10 +249,14 @@ test('EIGOS requests the DiDi MCP token from the invited PA, runs the fare quote
     assert(search.resources.some((x: { apiName: string }) => x.apiName === 'EstimateRide'));
     const targeted = await call('describe_ontology', { names: ['EstimateRide', 'BookDidiImmediateRide'] });
     assert.deepEqual(targeted.resources.map((x: { apiName: string }) => x.apiName), ['EstimateRide']);
-    const args = { requestId: randomUUID(),
-      action: { interface: { type: 'RideInquiry', action: 'estimate', implementation: 'RideRequest' }, input: route },
-      read: { function: 'readRideEstimates', resultParameter: 'request' },
-    };
+    const quote = await call('describe_capability', { id: 'mobility.ride.quote' });
+    assert.equal(quote.access, 'permitted');
+    assert.equal(quote.supplierAvailability, 'unverified');
+    assert.equal(quote.recipes.length, 1);
+    const [recipe] = quote.recipes;
+    assert.deepEqual(recipe.action.interface, { type: 'RideInquiry', action: 'estimate', implementation: 'RideRequest' });
+    assert.deepEqual(recipe.read, { function: 'readRideEstimates', resultParameter: 'request' });
+    const args = { requestId: randomUUID(), action: { ...recipe.action, input: route }, read: recipe.read };
     const submitted = await call('complete_with_action', args);
     assert.equal(submitted.state, 'submitted');
     assert.equal((await call('complete_with_action', args)).id, submitted.id);
